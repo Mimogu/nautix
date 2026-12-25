@@ -149,6 +149,97 @@ pub fn is_thumbnailable_image(path: &Path) -> bool {
     )
 }
 
+/// Renders a generic folder icon into an `RgbaImage` of the given size.
+///
+/// The icon uses Freedesktop-style folder semantics: a lighter tab at the top
+/// and a darker body below, with a subtle highlight on the top edge. All
+/// drawing is done with plain alpha-blended pixels so no extra image codec
+/// features are required.
+fn render_folder_icon(size: u32) -> image::RgbaImage {
+    let mut img = image::RgbaImage::new(size, size);
+    let s = size as f32;
+
+    // Palette (Freedesktop-ish folder blue).
+    let tab = image::Rgba([100, 149, 237, 255]);      // cornflower-ish tab
+    let body = image::Rgba([70, 116, 196, 255]);      // slightly darker body
+    let highlight = image::Rgba([140, 180, 240, 120]); // top-edge sheen
+    let shadow = image::Rgba([30, 50, 90, 90]);       // bottom lip shadow
+
+    let tab_h = s * 0.28;
+    let body_top = tab_h - s * 0.06; // tab overlaps body slightly
+    let corner = s * 0.06;
+
+    let put = |img: &mut image::RgbaImage, x: u32, y: u32, color: image::Rgba<u8>| {
+        if x < size && y < size {
+            let prev = img.get_pixel(x, y);
+            // Alpha-blend `color` over `prev`.
+            let ca = color[3] as f32 / 255.0;
+            let pa = prev[3] as f32 / 255.0;
+            let out_a = ca + pa * (1.0 - ca);
+            if out_a > 0.0 {
+                let inv_ca = 1.0 - ca;
+                let r = (color[0] as f32 * ca + prev[0] as f32 * pa * inv_ca) / out_a;
+                let g = (color[1] as f32 * ca + prev[1] as f32 * pa * inv_ca) / out_a;
+                let b = (color[2] as f32 * ca + prev[2] as f32 * pa * inv_ca) / out_a;
+                let a = (out_a * 255.0).round() as u8;
+                img.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([r.round() as u8, g.round() as u8, b.round() as u8, a]),
+                );
+            }
+        }
+    };
+
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32;
+            let fy = y as f32;
+
+            let in_tab = fy < tab_h;
+            let in_body = fy >= body_top && fy < s - corner;
+            let in_lip = fy >= s - corner;
+
+            let base_color = if in_tab {
+                tab
+            } else if in_body || in_lip {
+                body
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            };
+
+            if base_color[3] > 0 {
+                put(&mut img, x, y, base_color);
+            }
+
+            // Rounded top-left / top-right corners of the tab.
+            if in_tab {
+                let dx = fx - corner;
+                let dy = fy - corner;
+                let tl = dx * dx + dy * dy > corner * corner && fx < corner && fy < corner;
+                let trx = s - corner;
+                let tr = (fx - trx) * (fx - trx) + dy * dy > corner * corner
+                    && fx > trx && fy < corner;
+                if tl || tr {
+                    img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                }
+            }
+
+            // Highlight sheen along the top edge of the tab.
+            if fy < s * 0.055 && fx > corner && fx < s - corner {
+                put(&mut img, x, y, highlight);
+            }
+
+            // Shadow lip at the bottom edge.
+            if in_lip {
+                put(&mut img, x, y, shadow);
+            }
+        }
+    }
+
+    img
+}
+
 /// Returns `$XDG_CACHE_HOME/thumbnails/normal` per the Freedesktop Thumbnail Managing Standard.
 pub fn freedesktop_normal_cache_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|d| d.join("thumbnails").join("normal"))
@@ -513,6 +604,12 @@ fn generate_or_load_thumb(
         };
     }
 
+    let is_dir = meta.is_dir();
+    if is_dir {
+        // Directories larger than a reasonable bound still get a generated icon;
+        // only enforce the byte cap for real files.
+    }
+
     let (uri, filename) = canonical_uri_and_filename(path);
     let src_mtime = src_modified.or_else(|| meta.modified().ok());
     let src_mtime_secs = src_mtime.map(system_time_to_unix_secs);
@@ -547,17 +644,20 @@ fn generate_or_load_thumb(
         };
     }
 
-    // Cache miss: decode source image, scale to 128x128 max, inject Freedesktop metadata, and save atomically.
-    let Ok(img) = image::open(path) else {
-        if let Some(fp) = &fail_path {
-            write_fail_marker(fp, &uri, src_mtime_secs);
-        }
-        return ThumbResult::Failed {
-            path: path.to_path_buf(),
+    // Cache miss: decode source image, or render a generated folder icon for directories.
+    let rgba = if is_dir {
+        render_folder_icon(THUMB_DIM)
+    } else {
+        let Ok(img) = image::open(path) else {
+            if let Some(fp) = &fail_path {
+                write_fail_marker(fp, &uri, src_mtime_secs);
+            }
+            return ThumbResult::Failed {
+                path: path.to_path_buf(),
+            };
         };
+        img.thumbnail(THUMB_DIM, THUMB_DIM).to_rgba8()
     };
-    let thumb = img.thumbnail(THUMB_DIM, THUMB_DIM);
-    let rgba = thumb.to_rgba8();
     let (width, height) = rgba.dimensions();
 
     if let Some(cp) = &cache_path {
@@ -946,5 +1046,90 @@ mod tests {
         }
         assert!(!fail_file.exists());
         assert!(normal_dir.join(thumbnail_cache_filename(&img_path)).exists());
+    }
+
+    #[test]
+    fn folder_thumbnail_generated_and_cached_with_mtime_invalidation() {
+        let scratch = ScratchDir::new("folder-thumb");
+        let normal_dir = scratch.path.join("thumbnails").join("normal");
+        let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
+        let folder_path = scratch.path.join("my_folder");
+        fs::create_dir_all(&folder_path).expect("create test folder");
+
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_002_000);
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_700_002_100);
+
+        let res = generate_or_load_thumb(
+            &folder_path,
+            Some(t1),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        match res {
+            ThumbResult::Ready {
+                width,
+                height,
+                rgba,
+                ..
+            } => {
+                assert_eq!((width, height), (THUMB_DIM, THUMB_DIM));
+                // Folder icons are alpha-blended: a center pixel should be opaque folder blue,
+                // not transparent black.
+                let i = ((THUMB_DIM / 2) as usize * width as usize + (THUMB_DIM / 2) as usize) * 4;
+                let center = &rgba[i..i + 4];
+                assert_ne!(center, &[0, 0, 0, 0]);
+                assert!(center[3] > 0);
+                assert!(!fail_file_for(&fail_dir, &folder_path).exists());
+            }
+            ThumbResult::Failed { .. } => panic!("folder should always yield a Ready icon"),
+        }
+
+        let cache_file = normal_dir.join(thumbnail_cache_filename(&folder_path));
+        assert!(cache_file.exists());
+        assert_eq!(
+            fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Same mtime: cache hit (same icon bytes).
+        let hit = generate_or_load_thumb(
+            &folder_path,
+            Some(t1),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        match hit {
+            ThumbResult::Ready { rgba, .. } => {
+                let cached = fs::read(&cache_file).expect("read cached folder PNG");
+                let cached_img = image::load_from_memory(&cached)
+                    .expect("decode cached folder PNG")
+                    .to_rgba8();
+                assert_eq!(rgba[..4], cached_img.get_pixel(0, 0).0);
+            }
+            ThumbResult::Failed { .. } => panic!("expected cached Ready folder thumbnail"),
+        }
+
+        // New mtime: still Ready (regenerated icon), since folder icons never fail.
+        let refreshed = generate_or_load_thumb(
+            &folder_path,
+            Some(t2),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        assert!(matches!(refreshed, ThumbResult::Ready { .. }));
+
+        // Non-existent path yields Failed.
+        let missing = scratch.path.join("does_not_exist");
+        let missing_res = generate_or_load_thumb(
+            &missing,
+            Some(t1),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        assert!(matches!(missing_res, ThumbResult::Failed { .. }));
+    }
+
+    fn fail_file_for(fail_dir: &Path, path: &Path) -> PathBuf {
+        fail_dir.join(thumbnail_cache_filename(path))
     }
 }

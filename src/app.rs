@@ -1786,12 +1786,75 @@ impl RustFmApp {
                                     }
                                 }
                             } else if entry.is_dir {
-                                paint_badge(
-                                    ui,
-                                    thumb_box,
-                                    "DIR",
-                                    egui::Color32::from_rgb(80, 140, 220),
-                                );
+                                let current_modified = entry.modified;
+                                let should_reload = match self.thumbs.get(&entry.path) {
+                                    Some(CachedThumb { modified, state }) => {
+                                        *modified != current_modified
+                                            && !matches!(state, ThumbState::Loading)
+                                    }
+                                    None => false,
+                                };
+                                if should_reload {
+                                    self.thumbs.remove(&entry.path);
+                                }
+                                match self.thumbs.get(&entry.path) {
+                                    Some(CachedThumb {
+                                        state: ThumbState::Ready(tex),
+                                        ..
+                                    }) => {
+                                        let tex_size = tex.resolution_vec2();
+                                        let scale = (thumb_box.width() / tex_size.x)
+                                            .min(thumb_box.height() / tex_size.y)
+                                            .min(1.0);
+                                        let draw_size = tex_size * scale;
+                                        let img_rect = egui::Rect::from_center_size(
+                                            thumb_box.center(),
+                                            draw_size,
+                                        );
+                                        ui.painter().image(
+                                            tex.id(),
+                                            img_rect,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+                                    Some(CachedThumb {
+                                        state: ThumbState::Loading,
+                                        ..
+                                    }) => {
+                                        ui.painter().text(
+                                            thumb_box.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "...",
+                                            egui::FontId::proportional(14.0),
+                                            ui.visuals().weak_text_color(),
+                                        );
+                                    }
+                                    Some(CachedThumb {
+                                        state: ThumbState::Failed,
+                                        ..
+                                    }) => {
+                                        paint_badge(
+                                            ui,
+                                            thumb_box,
+                                            "DIR",
+                                            egui::Color32::from_rgb(80, 140, 220),
+                                        );
+                                    }
+                                    None => {
+                                        thumb_requests.push((entry.path.clone(), entry.modified));
+                                        ui.painter().text(
+                                            thumb_box.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "...",
+                                            egui::FontId::proportional(14.0),
+                                            ui.visuals().weak_text_color(),
+                                        );
+                                    }
+                                }
                             } else {
                                 let ext = entry
                                     .path
