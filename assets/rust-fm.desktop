@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=rust-fm
+GenericName=File Manager
+Comment=Fast native Linux GUI file manager written in Rust
+Exec=rust-fm %F
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupWMClass=rust-fm

@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
+use std::time::SystemTime;
 
 use crate::drives::{DriveEntry, DriveEvent, DriveWorker};
 use crate::fs_ops::{
@@ -35,6 +36,13 @@ struct Clipboard {
 #[derive(Clone)]
 struct DragPayload {
     paths: Vec<PathBuf>,
+}
+
+/// A cached thumbnail paired with the source file's modification time so
+/// externally edited images are re-requested when they change on disk.
+struct CachedThumb {
+    modified: Option<SystemTime>,
+    state: ThumbState,
 }
 
 enum ThumbState {
@@ -120,11 +128,15 @@ pub struct RustFmApp {
     preview_worker: PreviewWorker,
     preview_gen: u64,
     preview_path: Option<PathBuf>,
+    preview_modified: Option<SystemTime>,
     preview_data: PreviewData,
     preview_texture: Option<egui::TextureHandle>,
 
     thumb_worker: ThumbnailWorker,
-    thumbs: HashMap<PathBuf, ThumbState>,
+    thumbs: HashMap<PathBuf, CachedThumb>,
+    last_grid_cols: usize,
+    scroll_to_selection: bool,
+    prev_title: Option<String>,
 }
 
 impl RustFmApp {
@@ -159,10 +171,14 @@ impl RustFmApp {
             preview_worker,
             preview_gen: 0,
             preview_path: None,
+            preview_modified: None,
             preview_data: PreviewData::Empty,
             preview_texture: None,
             thumb_worker,
             thumbs: HashMap::new(),
+            last_grid_cols: 1,
+            scroll_to_selection: false,
+            prev_title: None,
         };
 
         app.reload_entries();
@@ -316,8 +332,12 @@ impl RustFmApp {
     }
 
     fn clear_preview(&mut self) {
+        if self.preview_path.is_none() && matches!(self.preview_data, PreviewData::Empty) {
+            return;
+        }
         self.preview_gen += 1;
         self.preview_path = None;
+        self.preview_modified = None;
         self.preview_data = PreviewData::Empty;
         self.preview_texture = None;
     }
@@ -334,11 +354,16 @@ impl RustFmApp {
         if !self.show_preview {
             return;
         }
-        if self.preview_path.as_ref() == Some(&path) {
+        let disk_modified = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        if self.preview_path.as_ref() == Some(&path)
+            && self.preview_modified == disk_modified
+            && !matches!(self.preview_data, PreviewData::Empty)
+        {
             return;
         }
         self.preview_gen += 1;
         self.preview_path = Some(path.clone());
+        self.preview_modified = disk_modified;
         self.preview_data = PreviewData::Loading;
         self.preview_texture = None;
         self.preview_worker.request(self.preview_gen, path);
@@ -350,6 +375,9 @@ impl RustFmApp {
             && res.generation == self.preview_gen
             && self.preview_path.as_ref() == Some(&res.path)
         {
+            self.preview_modified = std::fs::metadata(&res.path)
+                .ok()
+                .and_then(|m| m.modified().ok());
             match res.data {
                 PreviewData::Image {
                     width,
@@ -380,9 +408,49 @@ impl RustFmApp {
         }
 
         // 2. Thumbnail worker
+        let active_dir = self.tab().current_dir.clone();
         for thumb in self.thumb_worker.drain() {
-            if self.thumbs.len() >= MAX_CACHED_THUMBS {
-                self.thumbs.clear();
+            // Smart eviction: cap the cache without ever wiping in-flight
+            // `Loading` entries and without thrashing the active tab's dir.
+            while self.thumbs.len() >= MAX_CACHED_THUMBS {
+                let victim = self
+                    .thumbs
+                    .iter()
+                    .filter(|(p, c)| {
+                        let not_loading = !matches!(c.state, ThumbState::Loading);
+                        let not_active_dir = p.parent() != Some(active_dir.as_path());
+                        not_loading && not_active_dir
+                    })
+                    .min_by_key(|(_, c)| match c.state {
+                        ThumbState::Failed => 0,
+                        ThumbState::Ready(_) => 1,
+                        ThumbState::Loading => 2,
+                    })
+                    .map(|(p, _)| p.clone());
+                if let Some(victim) = victim {
+                    self.thumbs.remove(&victim);
+                } else {
+                    // Fall back: evict any non-Loading entry once we exceed
+                    // 2 * MAX_CACHED_THUMBS, but never an in-flight Loading one.
+                    if self.thumbs.len() <= 2 * MAX_CACHED_THUMBS {
+                        break;
+                    }
+                    let victim = self
+                        .thumbs
+                        .iter()
+                        .filter(|(_, c)| !matches!(c.state, ThumbState::Loading))
+                        .min_by_key(|(_, c)| match c.state {
+                            ThumbState::Failed => 0,
+                            ThumbState::Ready(_) => 1,
+                            ThumbState::Loading => 2,
+                        })
+                        .map(|(p, _)| p.clone());
+                    if let Some(victim) = victim {
+                        self.thumbs.remove(&victim);
+                    } else {
+                        break;
+                    }
+                }
             }
             match thumb {
                 ThumbResult::Ready {
@@ -395,15 +463,45 @@ impl RustFmApp {
                         [width as usize, height as usize],
                         &rgba,
                     );
+                    let known_modified = self
+                        .thumbs
+                        .get(&path)
+                        .and_then(|c| c.modified)
+                        .or_else(|| {
+                            std::fs::metadata(&path)
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                        });
                     let tex = ctx.load_texture(
                         format!("thumb-{}", path.display()),
                         color_img,
                         egui::TextureOptions::LINEAR,
                     );
-                    self.thumbs.insert(path, ThumbState::Ready(tex));
+                    self.thumbs.insert(
+                        path,
+                        CachedThumb {
+                            modified: known_modified,
+                            state: ThumbState::Ready(tex),
+                        },
+                    );
                 }
                 ThumbResult::Failed { path } => {
-                    self.thumbs.insert(path, ThumbState::Failed);
+                    let known_modified = self
+                        .thumbs
+                        .get(&path)
+                        .and_then(|c| c.modified)
+                        .or_else(|| {
+                            std::fs::metadata(&path)
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                        });
+                    self.thumbs.insert(
+                        path,
+                        CachedThumb {
+                            modified: known_modified,
+                            state: ThumbState::Failed,
+                        },
+                    );
                 }
             }
         }
@@ -411,6 +509,20 @@ impl RustFmApp {
         // 3. Live folder watcher
         if self.watcher.poll_changed() {
             self.reload_entries();
+            // Live preview refresh: clear if the previewed file was deleted,
+            // or force-refresh when its on-disk mtime changed.
+            if let Some(path) = self.preview_path.clone() {
+                if !path.exists() {
+                    self.clear_preview();
+                } else if let Ok(modified) = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    && self.preview_modified != Some(modified)
+                {
+                    self.preview_modified = Some(modified);
+                    self.preview_path = None;
+                    self.request_preview_for(path);
+                }
+            }
         }
 
         // 4. UDisks2 drive worker
@@ -743,6 +855,24 @@ impl RustFmApp {
             if i.key_pressed(egui::Key::ArrowUp) {
                 actions.arrow_up = true;
             }
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                actions.arrow_left = true;
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                actions.arrow_right = true;
+            }
+            if i.key_pressed(egui::Key::Home) {
+                actions.home = true;
+            }
+            if i.key_pressed(egui::Key::End) {
+                actions.end = true;
+            }
+            if i.key_pressed(egui::Key::PageUp) {
+                actions.page_up = true;
+            }
+            if i.key_pressed(egui::Key::PageDown) {
+                actions.page_down = true;
+            }
             if i.key_pressed(egui::Key::Enter) {
                 actions.open = true;
             }
@@ -815,7 +945,48 @@ impl RustFmApp {
         if actions.up {
             self.go_up();
         }
+        let grid_step = if self.view_mode == ViewMode::Grid {
+            self.last_grid_cols.max(1)
+        } else {
+            1
+        };
         if actions.arrow_down && !self.tab().entries.is_empty() {
+            let len = self.tab().entries.len();
+            let next = self
+                .tab()
+                .last_selected_idx
+                .map(|idx| (idx + grid_step).min(len - 1))
+                .unwrap_or(0);
+            self.select_row(next, egui::Modifiers::NONE);
+            self.scroll_to_selection = true;
+        }
+        if actions.arrow_up && !self.tab().entries.is_empty() {
+            let prev = self
+                .tab()
+                .last_selected_idx
+                .map(|idx| idx.saturating_sub(grid_step))
+                .unwrap_or(0);
+            self.select_row(prev, egui::Modifiers::NONE);
+            self.scroll_to_selection = true;
+        }
+        if actions.arrow_left
+            && !self.tab().entries.is_empty()
+            && self.view_mode == ViewMode::Grid
+            && !ctx.input(|i| i.modifiers.alt)
+        {
+            let prev = self
+                .tab()
+                .last_selected_idx
+                .map(|idx| idx.saturating_sub(1))
+                .unwrap_or(0);
+            self.select_row(prev, egui::Modifiers::NONE);
+            self.scroll_to_selection = true;
+        }
+        if actions.arrow_right
+            && !self.tab().entries.is_empty()
+            && self.view_mode == ViewMode::Grid
+            && !ctx.input(|i| i.modifiers.alt)
+        {
             let len = self.tab().entries.len();
             let next = self
                 .tab()
@@ -823,14 +994,37 @@ impl RustFmApp {
                 .map(|idx| (idx + 1).min(len - 1))
                 .unwrap_or(0);
             self.select_row(next, egui::Modifiers::NONE);
+            self.scroll_to_selection = true;
         }
-        if actions.arrow_up && !self.tab().entries.is_empty() {
+        if actions.home && !self.tab().entries.is_empty() {
+            self.select_row(0, egui::Modifiers::NONE);
+            self.scroll_to_selection = true;
+        }
+        if actions.end && !self.tab().entries.is_empty() {
+            let len = self.tab().entries.len();
+            self.select_row(len - 1, egui::Modifiers::NONE);
+            self.scroll_to_selection = true;
+        }
+        if actions.page_up && !self.tab().entries.is_empty() {
+            let step = 15 * grid_step;
             let prev = self
                 .tab()
                 .last_selected_idx
-                .map(|idx| idx.saturating_sub(1))
+                .map(|idx| idx.saturating_sub(step))
                 .unwrap_or(0);
             self.select_row(prev, egui::Modifiers::NONE);
+            self.scroll_to_selection = true;
+        }
+        if actions.page_down && !self.tab().entries.is_empty() {
+            let step = 15 * grid_step;
+            let len = self.tab().entries.len();
+            let next = self
+                .tab()
+                .last_selected_idx
+                .map(|idx| (idx + step).min(len - 1))
+                .unwrap_or(0);
+            self.select_row(next, egui::Modifiers::NONE);
+            self.scroll_to_selection = true;
         }
         if actions.open
             && let Some(entry) = self.primary_selected_entry().cloned()
@@ -1018,13 +1212,18 @@ impl RustFmApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.toggle_value(&mut self.show_preview, "Preview");
+                let preview_toggled_on = ui.toggle_value(&mut self.show_preview, "Preview").clicked()
+                    && self.show_preview;
 
                 let prev_hidden = self.show_hidden;
                 ui.toggle_value(&mut self.show_hidden, "Hidden")
                     .on_hover_text("Show hidden dotfiles (Ctrl+H)");
                 if self.show_hidden != prev_hidden {
                     self.reload_entries();
+                }
+
+                if preview_toggled_on {
+                    self.sync_preview_to_selection();
                 }
 
                 ui.selectable_value(&mut self.view_mode, ViewMode::Grid, "Grid")
@@ -1273,10 +1472,26 @@ impl RustFmApp {
         let size_w = 84.0;
         let name_w = (avail - perms_w - mod_w - size_w - 32.0).max(160.0);
 
+        let row_step = row_height + ui.spacing().item_spacing.y;
+
         egui::ScrollArea::vertical()
             .id_salt(("file_list", self.tab().id))
             .auto_shrink([false, false])
             .show_rows(ui, row_height, total_rows, |ui, row_range| {
+                if self.scroll_to_selection {
+                    if let Some(sel_idx) = self.tabs[self.active_tab].last_selected_idx {
+                        let origin_y = ui.max_rect().top() - row_range.start as f32 * row_step;
+                        let target_y = origin_y + sel_idx as f32 * row_step;
+                        ui.scroll_to_rect(
+                            egui::Rect::from_x_y_ranges(
+                                ui.max_rect().x_range(),
+                                target_y..=(target_y + row_height),
+                            ),
+                            None,
+                        );
+                    }
+                    self.scroll_to_selection = false;
+                }
                 for idx in row_range {
                     let entry = &self.tabs[self.active_tab].entries[idx];
                     let is_selected = self.tabs[self.active_tab].selected.contains(&entry.path);
@@ -1412,6 +1627,7 @@ impl RustFmApp {
 
         let total_entries = self.tab().entries.len();
         let total_rows = total_entries.div_ceil(cols);
+        self.last_grid_cols = cols;
 
         let mut clicked_row: Option<(usize, egui::Modifiers)> = None;
         let mut open_row: Option<FileEntry> = None;
@@ -1420,10 +1636,29 @@ impl RustFmApp {
         let mut thumb_requests: Vec<(PathBuf, Option<std::time::SystemTime>)> = Vec::new();
         let ctrl_held = ui.input(|i| i.modifiers.ctrl);
 
+        let prev_spacing_y = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = spacing;
+        let grid_row_step = tile_h + spacing;
+
         egui::ScrollArea::vertical()
             .id_salt(("thumb_grid", self.tab().id))
             .auto_shrink([false, false])
-            .show_rows(ui, tile_h + spacing, total_rows, |ui, row_range| {
+            .show_rows(ui, tile_h, total_rows, |ui, row_range| {
+                if self.scroll_to_selection {
+                    if let Some(sel_idx) = self.tabs[self.active_tab].last_selected_idx {
+                        let target_grid_row = sel_idx / cols;
+                        let origin_y = ui.max_rect().top() - row_range.start as f32 * grid_row_step;
+                        let target_y = origin_y + target_grid_row as f32 * grid_row_step;
+                        ui.scroll_to_rect(
+                            egui::Rect::from_x_y_ranges(
+                                ui.max_rect().x_range(),
+                                target_y..=(target_y + tile_h),
+                            ),
+                            None,
+                        );
+                    }
+                    self.scroll_to_selection = false;
+                }
                 for grid_row in row_range {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = spacing;
@@ -1481,8 +1716,22 @@ impl RustFmApp {
                             );
 
                             if !entry.is_dir && is_thumbnailable_image(&entry.path) {
+                                let current_modified = entry.modified;
+                                let should_reload = match self.thumbs.get(&entry.path) {
+                                    Some(CachedThumb { modified, state }) => {
+                                        *modified != current_modified
+                                            && !matches!(state, ThumbState::Loading)
+                                    }
+                                    None => false,
+                                };
+                                if should_reload {
+                                    self.thumbs.remove(&entry.path);
+                                }
                                 match self.thumbs.get(&entry.path) {
-                                    Some(ThumbState::Ready(tex)) => {
+                                    Some(CachedThumb {
+                                        state: ThumbState::Ready(tex),
+                                        ..
+                                    }) => {
                                         let tex_size = tex.resolution_vec2();
                                         let scale = (thumb_box.width() / tex_size.x)
                                             .min(thumb_box.height() / tex_size.y)
@@ -1502,7 +1751,10 @@ impl RustFmApp {
                                             egui::Color32::WHITE,
                                         );
                                     }
-                                    Some(ThumbState::Loading) => {
+                                    Some(CachedThumb {
+                                        state: ThumbState::Loading,
+                                        ..
+                                    }) => {
                                         ui.painter().text(
                                             thumb_box.center(),
                                             egui::Align2::CENTER_CENTER,
@@ -1511,8 +1763,16 @@ impl RustFmApp {
                                             ui.visuals().weak_text_color(),
                                         );
                                     }
-                                    Some(ThumbState::Failed) => {
-                                        paint_badge(ui, thumb_box, "IMG", egui::Color32::from_rgb(160, 140, 220));
+                                    Some(CachedThumb {
+                                        state: ThumbState::Failed,
+                                        ..
+                                    }) => {
+                                        paint_badge(
+                                            ui,
+                                            thumb_box,
+                                            "IMG",
+                                            egui::Color32::from_rgb(160, 140, 220),
+                                        );
                                     }
                                     None => {
                                         thumb_requests.push((entry.path.clone(), entry.modified));
@@ -1583,12 +1843,18 @@ impl RustFmApp {
                             });
                         }
                     });
-                    ui.add_space(spacing);
                 }
             });
+        ui.spacing_mut().item_spacing.y = prev_spacing_y;
 
         for (path, modified) in thumb_requests {
-            self.thumbs.insert(path.clone(), ThumbState::Loading);
+            self.thumbs.insert(
+                path.clone(),
+                CachedThumb {
+                    modified,
+                    state: ThumbState::Loading,
+                },
+            );
             self.thumb_worker.request(path, modified);
         }
 
@@ -1755,8 +2021,7 @@ impl RustFmApp {
                     let tex_size = tex.resolution_vec2();
                     let scale = (avail.x / tex_size.x)
                         .min(avail.y / tex_size.y)
-                        .min(1.0)
-                        .max(0.05);
+                        .clamp(0.05, 1.0);
                     ui.image((tex.id(), tex_size * scale));
                 }
             }
@@ -2010,8 +2275,14 @@ struct ShortcutActions {
     back: bool,
     forward: bool,
     up: bool,
+    arrow_left: bool,
+    arrow_right: bool,
     arrow_down: bool,
     arrow_up: bool,
+    home: bool,
+    end: bool,
+    page_up: bool,
+    page_down: bool,
     open: bool,
 }
 
@@ -2113,6 +2384,14 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 impl eframe::App for RustFmApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        // Update the Wayland window title only when it actually changes.
+        let title = format!("{} — rust-fm", self.tab().title());
+        if self.prev_title.as_ref() != Some(&title) {
+            self.prev_title = Some(title.clone());
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+
         self.poll_background_workers(&ctx);
         self.handle_os_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);

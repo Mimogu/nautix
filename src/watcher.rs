@@ -1,3 +1,4 @@
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -5,11 +6,17 @@ use std::time::Duration;
 use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
 
+fn dir_identity(dir: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(dir).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
 /// Watches the currently active directory using OS kernel events (inotify on Linux)
 /// with a 200 ms debounce window and wakes egui automatically when changes occur.
 pub struct FolderWatcher {
     debouncer: Option<Debouncer<RecommendedWatcher>>,
     watched_dir: Option<PathBuf>,
+    watched_id: Option<(u64, u64)>,
     rx: Receiver<()>,
 }
 
@@ -30,13 +37,19 @@ impl FolderWatcher {
         Self {
             debouncer,
             watched_dir: None,
+            watched_id: None,
             rx,
         }
     }
 
-    /// Switches the watch target to `dir` (non-recursive).
+    /// Switches the watch target to `dir` (non-recursive), re-watching if the
+    /// directory at the same path was deleted and recreated (different `(dev, ino)`).
     pub fn watch_dir(&mut self, dir: &Path) {
-        if self.watched_dir.as_deref() == Some(dir) {
+        let current_id = dir_identity(dir);
+        if self.watched_dir.as_deref() == Some(dir)
+            && current_id.is_some()
+            && self.watched_id == current_id
+        {
             return;
         }
         let Some(debouncer) = self.debouncer.as_mut() else {
@@ -44,6 +57,7 @@ impl FolderWatcher {
         };
 
         if let Some(prev) = self.watched_dir.take() {
+            self.watched_id = None;
             let _ = debouncer.watcher().unwatch(&prev);
         }
 
@@ -53,6 +67,7 @@ impl FolderWatcher {
             .is_ok()
         {
             self.watched_dir = Some(dir.to_path_buf());
+            self.watched_id = dir_identity(dir);
         }
     }
 
@@ -67,5 +82,78 @@ impl FolderWatcher {
 
     pub fn is_active(&self) -> bool {
         self.debouncer.is_some() && self.watched_dir.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = PathBuf::from("/var/tmp/pip-scratch/opencode").join(format!(
+            "rust-fm-watcher-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("failed to create test dir");
+        dir
+    }
+
+    fn wait_for_change(watcher: &FolderWatcher, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if watcher.poll_changed() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        watcher.poll_changed()
+    }
+
+    #[test]
+    fn watcher_detects_new_file_within_600ms() {
+        let dir = unique_test_dir("create");
+        let mut watcher = FolderWatcher::new(egui::Context::default());
+        watcher.watch_dir(&dir);
+        assert!(watcher.is_active(), "watcher should be active");
+        let _ = watcher.poll_changed();
+
+        std::fs::write(dir.join("hello.txt"), b"hello").expect("failed to write test file");
+
+        let detected = wait_for_change(&watcher, Duration::from_millis(600));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(detected, "FolderWatcher did not detect new file within 600ms");
+    }
+
+    #[test]
+    fn watcher_self_heals_when_directory_is_recreated_at_same_path() {
+        let dir = unique_test_dir("recreate");
+        let mut watcher = FolderWatcher::new(egui::Context::default());
+        watcher.watch_dir(&dir);
+        let original_id = watcher.watched_id;
+        assert!(original_id.is_some());
+
+        std::fs::remove_dir_all(&dir).expect("failed to remove test dir");
+        std::fs::create_dir_all(&dir).expect("failed to recreate test dir");
+
+        // Re-invoking watch_dir on the same path must re-register the recreated inode.
+        watcher.watch_dir(&dir);
+        assert!(watcher.is_active(), "watcher should remain active after recreate");
+        let _ = watcher.poll_changed();
+
+        std::fs::write(dir.join("after_recreate.txt"), b"ok")
+            .expect("failed to write file after recreate");
+
+        let detected = wait_for_change(&watcher, Duration::from_millis(600));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            detected,
+            "FolderWatcher did not detect file written after directory recreation"
+        );
     }
 }

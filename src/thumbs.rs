@@ -1,11 +1,38 @@
 use std::fs;
+use std::io::{Cursor, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_THUMB_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const THUMB_DIM: u32 = 128;
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const FAIL_APP_DIR: &str = "rust-fm";
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
 
 pub struct ThumbRequest {
     pub path: PathBuf,
@@ -38,12 +65,48 @@ impl ThumbnailWorker {
             .name("rust-fm-thumbs".to_owned())
             .spawn(move || {
                 let cache_dir = freedesktop_normal_cache_dir();
+                let fail_dir = freedesktop_fail_cache_dir();
                 if let Some(dir) = &cache_dir {
-                    let _ = fs::create_dir_all(dir);
+                    let _ = ensure_dir_0700(dir);
+                }
+                if let Some(dir) = &fail_dir {
+                    let _ = ensure_dir_0700(dir);
                 }
 
-                while let Ok(req) = req_rx.recv() {
-                    let result = generate_or_load_thumb(&req.path, req.modified, cache_dir.as_deref());
+                let mut pending: Vec<ThumbRequest> = Vec::new();
+                loop {
+                    if pending.is_empty() {
+                        match req_rx.recv() {
+                            Ok(req) => enqueue_dedup(&mut pending, req),
+                            Err(_) => break,
+                        }
+                    }
+
+                    let mut disconnected = false;
+                    loop {
+                        match req_rx.try_recv() {
+                            Ok(req) => enqueue_dedup(&mut pending, req),
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if disconnected {
+                        break;
+                    }
+
+                    let Some(req) = pending.pop() else {
+                        continue;
+                    };
+
+                    let result = generate_or_load_thumb(
+                        &req.path,
+                        req.modified,
+                        cache_dir.as_deref(),
+                        fail_dir.as_deref(),
+                    );
                     if res_tx.send(result).is_err() {
                         break;
                     }
@@ -71,6 +134,11 @@ impl ThumbnailWorker {
     }
 }
 
+fn enqueue_dedup(pending: &mut Vec<ThumbRequest>, req: ThumbRequest) {
+    pending.retain(|queued| queued.path != req.path);
+    pending.push(req);
+}
+
 pub fn is_thumbnailable_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -84,6 +152,11 @@ pub fn is_thumbnailable_image(path: &Path) -> bool {
 /// Returns `$XDG_CACHE_HOME/thumbnails/normal` per the Freedesktop Thumbnail Managing Standard.
 pub fn freedesktop_normal_cache_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|d| d.join("thumbnails").join("normal"))
+}
+
+/// Returns `$XDG_CACHE_HOME/thumbnails/fail/rust-fm` per the Freedesktop Thumbnail Managing Standard.
+fn freedesktop_fail_cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|d| d.join("thumbnails").join("fail").join(FAIL_APP_DIR))
 }
 
 /// Encodes a canonical file path as a `file://` URI per RFC 3986 / Freedesktop spec.
@@ -102,18 +175,332 @@ pub fn canonical_file_uri(path: &Path) -> String {
     uri
 }
 
-/// Computes the `<md5>.png` cache filename for a file path per Freedesktop Thumbnail Managing Standard.
-pub fn thumbnail_cache_filename(path: &Path) -> String {
+fn canonical_uri_and_filename(path: &Path) -> (String, String) {
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let uri = canonical_file_uri(&canon);
     let digest = md5::compute(uri.as_bytes());
-    format!("{digest:x}.png")
+    let filename = format!("{digest:x}.png");
+    (uri, filename)
+}
+
+#[cfg(test)]
+pub fn thumbnail_cache_filename(path: &Path) -> String {
+    canonical_uri_and_filename(path).1
+}
+
+fn ensure_dir_0700(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+
+    let mut cur = dir.parent();
+    while let Some(parent) = cur {
+        let Some(name) = parent.file_name().and_then(|n| n.to_str()) else {
+            break;
+        };
+        if name == "fail" || name == "thumbnails" {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            if name == "thumbnails" {
+                break;
+            }
+            cur = parent.parent();
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn write_bytes_atomic_0600(dest: &Path, data: &[u8]) -> std::io::Result<()> {
+    let Some(parent) = dest.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination path has no parent directory",
+        ));
+    };
+    ensure_dir_0700(parent)?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".rust-fm-{}-{seq}-{nanos}.png",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(data)?;
+        file.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+fn system_time_to_unix_secs(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => {
+            let d = e.duration();
+            let secs = d.as_secs() as i64;
+            if d.subsec_nanos() > 0 {
+                -(secs + 1)
+            } else {
+                -secs
+            }
+        }
+    }
+}
+
+fn crc32_ieee(parts: &[&[u8]]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for part in parts {
+        for &b in *part {
+            let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ CRC32_TABLE[idx];
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn append_png_text_chunk(out: &mut Vec<u8>, keyword: &str, value: &str) {
+    let kw = keyword.as_bytes();
+    let val = value.as_bytes();
+    if kw.is_empty() || kw.len() > 79 || kw.contains(&0) || val.contains(&0) {
+        return;
+    }
+    let Some(data_len) = kw
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_add(val.len()))
+    else {
+        return;
+    };
+    let Ok(len_u32) = u32::try_from(data_len) else {
+        return;
+    };
+    if len_u32 > 0x7FFF_FFFF {
+        return;
+    }
+
+    let chunk_type = b"tEXt";
+    let crc = crc32_ieee(&[chunk_type, kw, &[0u8], val]);
+
+    out.extend_from_slice(&len_u32.to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(kw);
+    out.push(0u8);
+    out.extend_from_slice(val);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn inject_png_text_chunks(png: &[u8], entries: &[(&str, &str)]) -> Option<Vec<u8>> {
+    if png.len() < PNG_SIGNATURE.len() || png[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+        return None;
+    }
+
+    let extra_cap: usize = entries
+        .iter()
+        .map(|(k, v)| 12 + k.len() + 1 + v.len())
+        .sum();
+    let mut out = Vec::with_capacity(png.len().saturating_add(extra_cap));
+    out.extend_from_slice(&PNG_SIGNATURE);
+
+    let mut offset = PNG_SIGNATURE.len();
+    while offset < png.len() {
+        let header_end = offset.checked_add(8)?;
+        if header_end > png.len() {
+            return None;
+        }
+        let len = u32::from_be_bytes(png[offset..offset + 4].try_into().ok()?) as usize;
+        let chunk_type = &png[offset + 4..offset + 8];
+        let data_end = header_end.checked_add(len)?;
+        let chunk_end = data_end.checked_add(4)?;
+        if chunk_end > png.len() {
+            return None;
+        }
+
+        if chunk_type == b"IEND" {
+            for &(k, v) in entries {
+                append_png_text_chunk(&mut out, k, v);
+            }
+            out.extend_from_slice(&png[offset..chunk_end]);
+            return Some(out);
+        }
+
+        let skip_existing = if chunk_type == b"tEXt" {
+            let data = &png[header_end..data_end];
+            data.iter()
+                .position(|&b| b == 0)
+                .and_then(|nul| std::str::from_utf8(&data[..nul]).ok())
+                .is_some_and(|kw| entries.iter().any(|&(k, _)| k == kw))
+        } else {
+            false
+        };
+
+        if !skip_existing {
+            out.extend_from_slice(&png[offset..chunk_end]);
+        }
+        offset = chunk_end;
+    }
+
+    None
+}
+
+fn decode_latin1(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        s.to_owned()
+    } else {
+        bytes.iter().map(|&b| b as char).collect()
+    }
+}
+
+fn read_png_text_chunks(png: &[u8]) -> Option<Vec<(String, String)>> {
+    if png.len() < PNG_SIGNATURE.len() || png[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+        return None;
+    }
+
+    let mut chunks = Vec::new();
+    let mut offset = PNG_SIGNATURE.len();
+    while offset < png.len() {
+        let header_end = offset.checked_add(8)?;
+        if header_end > png.len() {
+            return None;
+        }
+        let len = u32::from_be_bytes(png[offset..offset + 4].try_into().ok()?) as usize;
+        let chunk_type = &png[offset + 4..offset + 8];
+        let data_end = header_end.checked_add(len)?;
+        let chunk_end = data_end.checked_add(4)?;
+        if chunk_end > png.len() {
+            return None;
+        }
+
+        if chunk_type == b"tEXt" {
+            let data = &png[header_end..data_end];
+            let stored_crc = u32::from_be_bytes(png[data_end..chunk_end].try_into().ok()?);
+            if stored_crc == crc32_ieee(&[chunk_type, data])
+                && let Some(nul) = data.iter().position(|&b| b == 0)
+            {
+                let key = decode_latin1(&data[..nul]);
+                let val = decode_latin1(&data[nul + 1..]);
+                chunks.push((key, val));
+            }
+        }
+
+        if chunk_type == b"IEND" {
+            return Some(chunks);
+        }
+
+        offset = chunk_end;
+    }
+
+    None
+}
+
+fn png_text_value<'a>(chunks: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    chunks
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn is_cache_fresh_bytes(
+    png_bytes: &[u8],
+    cache_mtime: Option<SystemTime>,
+    src_modified: Option<SystemTime>,
+) -> bool {
+    let Some(chunks) = read_png_text_chunks(png_bytes) else {
+        return false;
+    };
+
+    if let Some(mtime_str) = png_text_value(&chunks, "Thumb::MTime") {
+        let Ok(thumb_secs) = mtime_str.trim().parse::<i64>() else {
+            return false;
+        };
+        return match src_modified {
+            Some(src_m) => thumb_secs == system_time_to_unix_secs(src_m),
+            None => true,
+        };
+    }
+
+    let Some(cm) = cache_mtime else {
+        return false;
+    };
+    match src_modified {
+        Some(src_m) => cm >= src_m,
+        None => true,
+    }
+}
+
+fn is_fail_marker_fresh(fail_path: &Path, src_modified: Option<SystemTime>) -> bool {
+    let Some(src_m) = src_modified else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(fail_path) else {
+        return false;
+    };
+    if meta.len() > MAX_THUMB_FILE_BYTES {
+        return false;
+    }
+    let Ok(bytes) = fs::read(fail_path) else {
+        return false;
+    };
+    let Some(chunks) = read_png_text_chunks(&bytes) else {
+        return false;
+    };
+    let Some(mtime_str) = png_text_value(&chunks, "Thumb::MTime") else {
+        return false;
+    };
+    let Ok(fail_secs) = mtime_str.trim().parse::<i64>() else {
+        return false;
+    };
+    fail_secs == system_time_to_unix_secs(src_m)
+}
+
+fn write_fail_marker(fail_path: &Path, uri: &str, src_mtime_secs: Option<i64>) {
+    let blank = image::DynamicImage::ImageRgba8(image::RgbaImage::new(1, 1));
+    let mut png_bytes = Vec::new();
+    if blank
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .is_err()
+    {
+        return;
+    }
+
+    let mtime_str = src_mtime_secs.map(|s| s.to_string());
+    let mut entries: Vec<(&str, &str)> = vec![("Thumb::URI", uri)];
+    if let Some(m) = &mtime_str {
+        entries.push(("Thumb::MTime", m.as_str()));
+    }
+
+    if let Some(injected) = inject_png_text_chunks(&png_bytes, &entries) {
+        let _ = write_bytes_atomic_0600(fail_path, &injected);
+    }
 }
 
 fn generate_or_load_thumb(
     path: &Path,
     src_modified: Option<SystemTime>,
     cache_dir: Option<&Path>,
+    fail_dir: Option<&Path>,
 ) -> ThumbResult {
     let Ok(meta) = fs::metadata(path) else {
         return ThumbResult::Failed {
@@ -126,12 +513,20 @@ fn generate_or_load_thumb(
         };
     }
 
-    let cache_path = cache_dir.map(|dir| dir.join(thumbnail_cache_filename(path)));
+    let (uri, filename) = canonical_uri_and_filename(path);
+    let src_mtime = src_modified.or_else(|| meta.modified().ok());
+    let src_mtime_secs = src_mtime.map(system_time_to_unix_secs);
 
-    // Try Freedesktop thumbnail cache hit first if it is at least as fresh as the source file.
+    let cache_path = cache_dir.map(|dir| dir.join(&filename));
+    let fail_path = fail_dir.map(|dir| dir.join(&filename));
+
+    // Try Freedesktop thumbnail cache hit first if fresh via Thumb::MTime (or mtime fallback).
     if let Some(cp) = &cache_path
-        && is_cache_fresh(cp, src_modified.or_else(|| meta.modified().ok()))
-        && let Ok(img) = image::open(cp)
+        && let Ok(cache_meta) = fs::metadata(cp)
+        && cache_meta.len() <= MAX_THUMB_FILE_BYTES
+        && let Ok(bytes) = fs::read(cp)
+        && is_cache_fresh_bytes(&bytes, cache_meta.modified().ok(), src_mtime)
+        && let Ok(img) = image::load_from_memory(&bytes)
     {
         let rgba = img.to_rgba8();
         let (width, height) = rgba.dimensions();
@@ -143,31 +538,52 @@ fn generate_or_load_thumb(
         };
     }
 
-    // Cache miss: decode source image, scale to 128x128 max, and save atomically to cache.
+    // Skip re-decoding corrupt files while a matching fail marker is current.
+    if let Some(fp) = &fail_path
+        && is_fail_marker_fresh(fp, src_mtime)
+    {
+        return ThumbResult::Failed {
+            path: path.to_path_buf(),
+        };
+    }
+
+    // Cache miss: decode source image, scale to 128x128 max, inject Freedesktop metadata, and save atomically.
     let Ok(img) = image::open(path) else {
+        if let Some(fp) = &fail_path {
+            write_fail_marker(fp, &uri, src_mtime_secs);
+        }
         return ThumbResult::Failed {
             path: path.to_path_buf(),
         };
     };
     let thumb = img.thumbnail(THUMB_DIM, THUMB_DIM);
+    let rgba = thumb.to_rgba8();
+    let (width, height) = rgba.dimensions();
 
-    if let Some(cp) = &cache_path
-        && let Some(parent) = cp.parent()
-    {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp = parent.join(format!(".rust-fm-{}-{nanos}.png", std::process::id()));
-        if thumb.save(&tmp).is_ok() {
-            let _ = fs::rename(&tmp, cp);
-        } else {
-            let _ = fs::remove_file(&tmp);
+    if let Some(cp) = &cache_path {
+        let mut png_bytes = Vec::new();
+        if rgba
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .is_ok()
+        {
+            let mtime_str = src_mtime_secs.map(|s| s.to_string());
+            let size_str = meta.len().to_string();
+            let mut entries: Vec<(&str, &str)> = vec![("Thumb::URI", uri.as_str())];
+            if let Some(m) = &mtime_str {
+                entries.push(("Thumb::MTime", m.as_str()));
+            }
+            entries.push(("Thumb::Size", size_str.as_str()));
+
+            if let Some(injected) = inject_png_text_chunks(&png_bytes, &entries) {
+                let _ = write_bytes_atomic_0600(cp, &injected);
+            }
         }
     }
 
-    let rgba = thumb.to_rgba8();
-    let (width, height) = rgba.dimensions();
+    if let Some(fp) = &fail_path {
+        let _ = fs::remove_file(fp);
+    }
+
     ThumbResult::Ready {
         path: path.to_path_buf(),
         width,
@@ -176,22 +592,46 @@ fn generate_or_load_thumb(
     }
 }
 
-fn is_cache_fresh(cache_path: &Path, src_modified: Option<SystemTime>) -> bool {
-    let Ok(cache_meta) = fs::metadata(cache_path) else {
-        return false;
-    };
-    let Ok(cache_mtime) = cache_meta.modified() else {
-        return false;
-    };
-    match src_modified {
-        Some(src_m) => cache_mtime >= src_m,
-        None => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    struct ScratchDir {
+        path: PathBuf,
+    }
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            let base = PathBuf::from("/var/tmp/pip-scratch/opencode");
+            fs::create_dir_all(&base).expect("create scratch base");
+            let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = base.join(format!(
+                "rust-fm-thumbs-test-{label}-{}-{seq}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create test scratch dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn make_solid_png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+        let mut bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("encode test PNG");
+        bytes
+    }
 
     #[test]
     fn encodes_freedesktop_file_uri_and_md5() {
@@ -201,5 +641,310 @@ mod tests {
         let name = thumbnail_cache_filename(Path::new("/nonexistent/test.png"));
         assert!(name.ends_with(".png"));
         assert_eq!(name.len(), 36); // 32 hex chars + ".png"
+    }
+
+    #[test]
+    fn crc32_matches_ieee_vectors() {
+        assert_eq!(crc32_ieee(&[b"123456789"]), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(&[b"IEND"]), 0xAE42_6082);
+    }
+
+    #[test]
+    fn lifo_dedup_queue_replaces_older_and_pops_newest_first() {
+        let t1 = UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = UNIX_EPOCH + Duration::from_secs(200);
+        let mut pending = Vec::new();
+
+        enqueue_dedup(
+            &mut pending,
+            ThumbRequest {
+                path: PathBuf::from("/img/a.png"),
+                modified: Some(t1),
+            },
+        );
+        enqueue_dedup(
+            &mut pending,
+            ThumbRequest {
+                path: PathBuf::from("/img/b.png"),
+                modified: Some(t1),
+            },
+        );
+        enqueue_dedup(
+            &mut pending,
+            ThumbRequest {
+                path: PathBuf::from("/img/c.png"),
+                modified: Some(t1),
+            },
+        );
+        // Newer request for a.png replaces the older queued duplicate and moves to top (LIFO).
+        enqueue_dedup(
+            &mut pending,
+            ThumbRequest {
+                path: PathBuf::from("/img/a.png"),
+                modified: Some(t2),
+            },
+        );
+
+        assert_eq!(pending.len(), 3);
+
+        let first = pending.pop().unwrap();
+        assert_eq!(first.path, PathBuf::from("/img/a.png"));
+        assert_eq!(first.modified, Some(t2));
+
+        let second = pending.pop().unwrap();
+        assert_eq!(second.path, PathBuf::from("/img/c.png"));
+
+        let third = pending.pop().unwrap();
+        assert_eq!(third.path, PathBuf::from("/img/b.png"));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn png_text_inject_extract_and_decode_with_image_crate() {
+        let raw = make_solid_png_bytes(4, 3, [12, 34, 56, 255]);
+        let injected = inject_png_text_chunks(
+            &raw,
+            &[
+                ("Thumb::URI", "file:///tmp/sample%201.png"),
+                ("Thumb::MTime", "1735123456"),
+                ("Thumb::Size", "4242"),
+            ],
+        )
+        .expect("inject tEXt chunks");
+
+        let chunks = read_png_text_chunks(&injected).expect("read tEXt chunks");
+        assert_eq!(
+            png_text_value(&chunks, "Thumb::URI"),
+            Some("file:///tmp/sample%201.png")
+        );
+        assert_eq!(png_text_value(&chunks, "Thumb::MTime"), Some("1735123456"));
+        assert_eq!(png_text_value(&chunks, "Thumb::Size"), Some("4242"));
+
+        // Verify the injected PNG is fully valid and decodable by the `image` crate.
+        let decoded = image::load_from_memory(&injected)
+            .expect("decode injected PNG")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (4, 3));
+        assert_eq!(decoded.get_pixel(0, 0).0, [12, 34, 56, 255]);
+
+        // Re-injecting an existing key replaces it cleanly.
+        let updated = inject_png_text_chunks(&injected, &[("Thumb::MTime", "1735999999")])
+            .expect("re-inject Thumb::MTime");
+        let updated_chunks = read_png_text_chunks(&updated).expect("read updated chunks");
+        assert_eq!(
+            png_text_value(&updated_chunks, "Thumb::MTime"),
+            Some("1735999999")
+        );
+        assert_eq!(
+            updated_chunks
+                .iter()
+                .filter(|(k, _)| k == "Thumb::MTime")
+                .count(),
+            1
+        );
+
+        // Invalid/truncated PNG input returns None.
+        assert!(inject_png_text_chunks(b"not a png", &[("Thumb::MTime", "1")]).is_none());
+        assert!(read_png_text_chunks(&injected[..16]).is_none());
+    }
+
+    #[test]
+    fn cache_permissions_and_mtime_invalidation() {
+        let scratch = ScratchDir::new("cache-mtime");
+        let normal_dir = scratch.path.join("thumbnails").join("normal");
+        let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
+        let src_path = scratch.path.join("photo.png");
+
+        let red_png = make_solid_png_bytes(256, 128, [255, 0, 0, 255]);
+        fs::write(&src_path, &red_png).expect("write red source image");
+
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_700_000_010);
+
+        let res1 = generate_or_load_thumb(
+            &src_path,
+            Some(t1),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        match res1 {
+            ThumbResult::Ready {
+                width,
+                height,
+                rgba,
+                ..
+            } => {
+                assert_eq!((width, height), (128, 64));
+                assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
+            }
+            ThumbResult::Failed { .. } => panic!("expected Ready thumbnail"),
+        }
+
+        // Verify 0o700 directory permissions and 0o600 cached file permissions.
+        assert_eq!(
+            fs::metadata(&normal_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(normal_dir.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let cache_file = normal_dir.join(thumbnail_cache_filename(&src_path));
+        assert!(cache_file.exists());
+        assert_eq!(
+            fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let cached_bytes = fs::read(&cache_file).expect("read cached PNG");
+        let chunks = read_png_text_chunks(&cached_bytes).expect("read cached tEXt chunks");
+        let expected_uri = canonical_file_uri(&fs::canonicalize(&src_path).unwrap());
+        assert_eq!(
+            png_text_value(&chunks, "Thumb::URI"),
+            Some(expected_uri.as_str())
+        );
+        assert_eq!(
+            png_text_value(&chunks, "Thumb::MTime"),
+            Some("1700000000")
+        );
+        assert_eq!(
+            png_text_value(&chunks, "Thumb::Size"),
+            Some(red_png.len().to_string().as_str())
+        );
+        assert!(image::load_from_memory(&cached_bytes).is_ok());
+
+        // Overwrite source with a green image, but query with the SAME mtime (t1):
+        // must hit cache and return the cached red pixels.
+        let green_png = make_solid_png_bytes(16, 16, [0, 255, 0, 255]);
+        fs::write(&src_path, &green_png).expect("write green source image");
+
+        let hit = generate_or_load_thumb(
+            &src_path,
+            Some(t1),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        match hit {
+            ThumbResult::Ready { rgba, .. } => {
+                assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
+            }
+            ThumbResult::Failed { .. } => panic!("expected cached Ready hit"),
+        }
+
+        // Query with a DIFFERENT mtime (t2): must invalidate and decode the green image.
+        let invalidated = generate_or_load_thumb(
+            &src_path,
+            Some(t2),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        match invalidated {
+            ThumbResult::Ready { rgba, .. } => {
+                assert_eq!(&rgba[..4], &[0, 255, 0, 255]);
+            }
+            ThumbResult::Failed { .. } => panic!("expected regenerated Ready thumbnail"),
+        }
+
+        let updated_bytes = fs::read(&cache_file).expect("read updated cached PNG");
+        let updated_chunks = read_png_text_chunks(&updated_bytes).expect("read updated chunks");
+        assert_eq!(
+            png_text_value(&updated_chunks, "Thumb::MTime"),
+            Some("1700000010")
+        );
+
+        // Fallback when Thumb::MTime is absent: uses cache_mtime >= src_mtime.
+        let plain_png = make_solid_png_bytes(8, 8, [0, 0, 255, 255]);
+        assert!(is_cache_fresh_bytes(&plain_png, Some(t2), Some(t1)));
+        assert!(is_cache_fresh_bytes(&plain_png, Some(t1), Some(t1)));
+        assert!(!is_cache_fresh_bytes(&plain_png, Some(t1), Some(t2)));
+    }
+
+    #[test]
+    fn corrupt_image_writes_fail_marker_and_skips_redecode_until_mtime_changes() {
+        let scratch = ScratchDir::new("fail-marker");
+        let normal_dir = scratch.path.join("thumbnails").join("normal");
+        let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
+        let img_path = scratch.path.join("broken.png");
+
+        fs::write(&img_path, b"corrupted image payload").expect("write corrupt file");
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_001_000);
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_700_001_050);
+
+        let first = generate_or_load_thumb(
+            &img_path,
+            Some(t1),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        assert!(matches!(first, ThumbResult::Failed { .. }));
+
+        // Verify fail dir 0o700 and fail marker 0o600 + 1x1 RGBA PNG + tEXt metadata.
+        assert_eq!(
+            fs::metadata(&fail_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let fail_file = fail_dir.join(thumbnail_cache_filename(&img_path));
+        assert!(fail_file.exists());
+        assert_eq!(
+            fs::metadata(&fail_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let fail_bytes = fs::read(&fail_file).expect("read fail marker");
+        let fail_img = image::load_from_memory(&fail_bytes)
+            .expect("decode fail marker PNG")
+            .to_rgba8();
+        assert_eq!(fail_img.dimensions(), (1, 1));
+
+        let fail_chunks = read_png_text_chunks(&fail_bytes).expect("read fail marker chunks");
+        let expected_uri = canonical_file_uri(&fs::canonicalize(&img_path).unwrap());
+        assert_eq!(
+            png_text_value(&fail_chunks, "Thumb::URI"),
+            Some(expected_uri.as_str())
+        );
+        assert_eq!(
+            png_text_value(&fail_chunks, "Thumb::MTime"),
+            Some("1700001000")
+        );
+
+        // Replace with a valid PNG, but keep the same mtime (t1):
+        // fail marker must short-circuit and skip re-decoding.
+        let valid_png = make_solid_png_bytes(128, 128, [10, 20, 30, 255]);
+        fs::write(&img_path, &valid_png).expect("replace with valid PNG");
+
+        let skipped = generate_or_load_thumb(
+            &img_path,
+            Some(t1),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        assert!(matches!(skipped, ThumbResult::Failed { .. }));
+
+        // Update mtime (t2): fail marker is stale, so file decodes and fail marker is cleaned up.
+        let recovered = generate_or_load_thumb(
+            &img_path,
+            Some(t2),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        match recovered {
+            ThumbResult::Ready {
+                width,
+                height,
+                rgba,
+                ..
+            } => {
+                assert_eq!((width, height), (128, 128));
+                assert_eq!(&rgba[..4], &[10, 20, 30, 255]);
+            }
+            ThumbResult::Failed { .. } => panic!("expected Ready after mtime change"),
+        }
+        assert!(!fail_file.exists());
+        assert!(normal_dir.join(thumbnail_cache_filename(&img_path)).exists());
     }
 }
