@@ -3,6 +3,7 @@ mod drives;
 mod fs_ops;
 mod portals;
 mod preview;
+mod theme;
 mod thumbs;
 mod watcher;
 

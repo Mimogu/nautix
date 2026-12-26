@@ -412,6 +412,357 @@ fn unescape_mount_path(raw: &str) -> String {
         .replace("\\134", "\\")
 }
 
+/// Create a new empty file at `path`, failing if it already exists.
+pub fn create_empty_file(path: &Path) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    Ok(())
+}
+
+/// Duplicate `src` in the same parent directory using a non-colliding name.
+pub fn duplicate_item(src: &Path) -> io::Result<PathBuf> {
+    let parent = src
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Item has no parent folder"))?;
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid file name"))?;
+    let dst = unique_destination(parent, name);
+    copy_recursive(src, &dst)?;
+    Ok(dst)
+}
+
+/// Launch the user's preferred terminal emulator in `dir`.
+pub fn open_terminal_in(dir: &Path) -> Result<String, String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(term) = std::env::var("TERMINAL") {
+        let trimmed = term.trim();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed.to_owned());
+        }
+    }
+    for term in [
+        "kitty",
+        "ghostty",
+        "foot",
+        "alacritty",
+        "wezterm",
+        "konsole",
+        "gnome-terminal",
+        "xfce4-terminal",
+        "xterm",
+    ] {
+        if !candidates.iter().any(|c| c == term) {
+            candidates.push(term.to_owned());
+        }
+    }
+
+    for term in candidates {
+        let mut cmd = Command::new(&term);
+        cmd.current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if term == "wezterm" {
+            cmd.args(["start", "--cwd"]).arg(dir);
+        } else if term == "konsole" {
+            cmd.arg("--workdir").arg(dir);
+        } else if term == "gnome-terminal" {
+            cmd.arg(format!("--working-directory={}", dir.display()));
+        }
+        if cmd.spawn().is_ok() {
+            return Ok(term);
+        }
+    }
+    Err("No supported terminal emulator found in PATH".to_owned())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderStats {
+    pub files: usize,
+    pub dirs: usize,
+    pub total_bytes: u64,
+}
+
+/// Compute recursive file/folder count and total bytes (bounded to avoid huge walks blocking UI).
+pub fn folder_stats(root: &Path, max_entries: usize) -> FolderStats {
+    let mut stats = FolderStats::default();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > max_entries {
+                return stats;
+            }
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                stats.files += 1;
+            } else if meta.is_dir() {
+                stats.dirs += 1;
+                stack.push(p);
+            } else {
+                stats.files += 1;
+                stats.total_bytes = stats.total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    stats
+}
+
+/// Toggle the Unix executable bit (`0o111` masked to read bits) on `path`.
+pub fn set_executable(path: &Path, executable: bool) -> io::Result<u32> {
+    let meta = fs::metadata(path)?;
+    let mut mode = meta.permissions().mode();
+    if executable {
+        mode |= 0o111;
+    } else {
+        mode &= !0o111;
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(mode)
+}
+
+/// True if `path` has a recognized archive extension that can be extracted.
+pub fn is_extractable_archive(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    [".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tar", ".zip"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Compress `sources` (inside `base_dir`) into a `.tar.gz` archive next to them.
+pub fn compress_to_tar_gz(base_dir: &Path, sources: &[PathBuf]) -> Result<PathBuf, String> {
+    if sources.is_empty() {
+        return Err("Nothing selected to compress".to_owned());
+    }
+    let stem = if sources.len() == 1 {
+        sources[0]
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive".to_owned())
+    } else {
+        "archive".to_owned()
+    };
+    let archive_path = unique_destination(base_dir, &format!("{stem}.tar.gz"));
+    let mut cmd = Command::new("tar");
+    cmd.arg("-czf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(base_dir);
+    for src in sources {
+        if let Some(name) = src.file_name() {
+            cmd.arg(name);
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run tar: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&archive_path);
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    Ok(archive_path)
+}
+
+/// Extract a `.tar.*` or `.zip` archive into a non-colliding folder beside it.
+pub fn extract_archive(archive: &Path) -> Result<PathBuf, String> {
+    let parent = archive
+        .parent()
+        .ok_or_else(|| "Archive has no parent folder".to_owned())?;
+    let fname = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| "Invalid archive name".to_owned())?;
+    let (stem, _) = split_stem_and_ext(&fname);
+    let target_dir = unique_destination(parent, stem);
+    fs::create_dir_all(&target_dir).map_err(|e| format!("Cannot create extract dir: {e}"))?;
+
+    let lower = fname.to_ascii_lowercase();
+    let out = if lower.ends_with(".zip") {
+        Command::new("unzip")
+            .arg("-q")
+            .arg(archive)
+            .arg("-d")
+            .arg(&target_dir)
+            .output()
+            .map_err(|e| format!("Failed to run unzip: {e}"))?
+    } else {
+        Command::new("tar")
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(&target_dir)
+            .output()
+            .map_err(|e| format!("Failed to run tar: {e}"))?
+    };
+
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    Ok(target_dir)
+}
+
+/// Bounded recursive filename search inside `root`.
+pub fn search_recursive(
+    root: &Path,
+    query: &str,
+    show_hidden: bool,
+    max_results: usize,
+) -> Vec<FileEntry> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    const MAX_VISITED: usize = 20_000;
+
+    while let Some(dir) = stack.pop() {
+        if results.len() >= max_results || visited >= MAX_VISITED {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > MAX_VISITED || results.len() >= max_results {
+                break;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let sym_meta = fs::symlink_metadata(&path).ok();
+            let is_symlink = sym_meta
+                .as_ref()
+                .is_some_and(|m| m.file_type().is_symlink());
+            let meta = if is_symlink {
+                fs::metadata(&path).ok().or(sym_meta)
+            } else {
+                sym_meta
+            };
+            let (is_dir, size, modified, mode) = match meta {
+                Some(m) => (
+                    m.is_dir(),
+                    if m.is_dir() { 0 } else { m.len() },
+                    m.modified().ok(),
+                    m.permissions().mode(),
+                ),
+                None => (false, 0, None, 0),
+            };
+            if is_dir && !is_symlink {
+                stack.push(path.clone());
+            }
+            if name.to_lowercase().contains(&q) {
+                results.push(FileEntry {
+                    path,
+                    name,
+                    is_dir,
+                    is_symlink,
+                    size,
+                    modified,
+                    mode,
+                });
+            }
+        }
+    }
+    results
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FmPrefs {
+    pub theme: String,
+    pub show_hidden: bool,
+    pub show_preview: bool,
+    pub show_sidebar: bool,
+    pub grid_mode: bool,
+    pub thumb_size: f32,
+    pub bookmarks: Vec<PathBuf>,
+}
+
+impl Default for FmPrefs {
+    fn default() -> Self {
+        Self {
+            theme: "obsidian".to_owned(),
+            show_hidden: false,
+            show_preview: true,
+            show_sidebar: true,
+            grid_mode: false,
+            thumb_size: 112.0,
+            bookmarks: Vec::new(),
+        }
+    }
+}
+
+impl FmPrefs {
+    pub fn default_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("rust-fm").join("prefs.ini"))
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut prefs = Self::default();
+        for line in raw.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match k.trim() {
+                "theme" => prefs.theme = v.trim().to_owned(),
+                "show_hidden" => prefs.show_hidden = v.trim() == "true",
+                "show_preview" => prefs.show_preview = v.trim() == "true",
+                "show_sidebar" => prefs.show_sidebar = v.trim() == "true",
+                "grid_mode" => prefs.grid_mode = v.trim() == "true",
+                "thumb_size" => {
+                    if let Ok(sz) = v.trim().parse::<f32>() {
+                        prefs.thumb_size = sz.clamp(72.0, 220.0);
+                    }
+                }
+                "bookmark" => {
+                    let p = PathBuf::from(v.trim());
+                    if !v.trim().is_empty() && !prefs.bookmarks.contains(&p) {
+                        prefs.bookmarks.push(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+        prefs
+    }
+
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = format!(
+            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\ngrid_mode={}\nthumb_size={:.0}\n",
+            self.theme,
+            self.show_hidden,
+            self.show_preview,
+            self.show_sidebar,
+            self.grid_mode,
+            self.thumb_size.clamp(72.0, 220.0),
+        );
+        for b in &self.bookmarks {
+            out.push_str("bookmark=");
+            out.push_str(&b.display().to_string());
+            out.push('\n');
+        }
+        fs::write(path, out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,6 +997,59 @@ mod tests {
         move_item(&copied, &moved).unwrap();
         assert!(!copied.exists());
         assert_eq!(fs::read_to_string(&moved).unwrap(), "hello");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_file_duplicate_stats_chmod_search_and_prefs_roundtrip() {
+        let dir = make_temp_dir("classic-ops");
+        let file = dir.join("script.sh");
+        create_empty_file(&file).unwrap();
+        assert!(file.exists());
+        assert!(create_empty_file(&file).is_err());
+
+        fs::write(&file, "#!/bin/sh\necho hi\n").unwrap();
+        let mode = set_executable(&file, true).unwrap();
+        assert_ne!(mode & 0o111, 0);
+        let mode2 = set_executable(&file, false).unwrap();
+        assert_eq!(mode2 & 0o111, 0);
+
+        let dup = duplicate_item(&file).unwrap();
+        assert!(dup.exists());
+        assert_eq!(dup.file_name().unwrap(), "script (copy).sh");
+
+        let sub = dir.join("nested");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("needle_target.txt"), "12345").unwrap();
+
+        let stats = folder_stats(&dir, 1000);
+        assert_eq!(stats.dirs, 1);
+        assert_eq!(stats.files, 3);
+        assert!(stats.total_bytes >= 5);
+
+        let hits = search_recursive(&dir, "needle", false, 50);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "needle_target.txt");
+
+        let archive = compress_to_tar_gz(&dir, std::slice::from_ref(&file)).unwrap();
+        assert!(is_extractable_archive(&archive));
+        let extracted = extract_archive(&archive).unwrap();
+        assert!(extracted.join("script.sh").exists());
+
+        let prefs_file = dir.join("prefs.ini");
+        let prefs = FmPrefs {
+            theme: "midnight".to_owned(),
+            show_hidden: true,
+            show_preview: false,
+            show_sidebar: true,
+            grid_mode: true,
+            thumb_size: 160.0,
+            bookmarks: vec![dir.clone(), sub.clone()],
+        };
+        prefs.save_to(&prefs_file).unwrap();
+        let loaded = FmPrefs::load_from(&prefs_file);
+        assert_eq!(loaded, prefs);
 
         let _ = fs::remove_dir_all(&dir);
     }

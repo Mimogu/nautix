@@ -7,10 +7,12 @@ use std::time::SystemTime;
 
 use crate::drives::{DriveEntry, DriveEvent, DriveWorker};
 use crate::fs_ops::{
-    self, FileEntry, SortColumn, SortOrder, format_modified, format_permissions, format_size,
+    self, FileEntry, FmPrefs, FolderStats, SortColumn, SortOrder, format_modified,
+    format_permissions, format_size,
 };
 use crate::portals::PortalWorker;
 use crate::preview::{PreviewData, PreviewWorker};
+use crate::theme::{self, ThemeId};
 use crate::thumbs::{ThumbResult, ThumbnailWorker, is_thumbnailable_image};
 use crate::watcher::FolderWatcher;
 
@@ -51,10 +53,38 @@ enum ThumbState {
     Failed,
 }
 
+#[derive(Clone)]
+enum UndoAction {
+    Rename { from: PathBuf, to: PathBuf },
+    Moved { pairs: Vec<(PathBuf, PathBuf)> },
+}
+
 enum Modal {
-    NewFolder { name: String },
-    Rename { target: PathBuf, new_name: String },
-    ConfirmPermanentDelete { targets: Vec<PathBuf> },
+    NewFolder {
+        name: String,
+    },
+    NewFile {
+        name: String,
+    },
+    Rename {
+        target: PathBuf,
+        new_name: String,
+    },
+    ConfirmPermanentDelete {
+        targets: Vec<PathBuf>,
+    },
+    Properties {
+        entry: FileEntry,
+        stats: Option<FolderStats>,
+        symlink_target: Option<PathBuf>,
+    },
+    RecursiveSearch {
+        query: String,
+        results: Vec<FileEntry>,
+        searched: bool,
+        focus_next: bool,
+    },
+    ShortcutsHelp,
 }
 
 struct TabState {
@@ -107,18 +137,25 @@ pub struct RustFmApp {
     tabs: Vec<TabState>,
     active_tab: usize,
     next_tab_id: u64,
+    closed_tabs: Vec<PathBuf>,
 
+    theme: ThemeId,
     view_mode: ViewMode,
+    thumb_size: f32,
     show_hidden: bool,
     show_preview: bool,
+    show_sidebar: bool,
     sort_col: SortColumn,
     sort_order: SortOrder,
+    focus_filter_next: bool,
 
     clipboard: Option<Clipboard>,
+    undo_stack: Vec<UndoAction>,
     modal: Option<Modal>,
     status_msg: String,
 
     places: Vec<(String, PathBuf)>,
+    bookmarks: Vec<PathBuf>,
     drives: Vec<DriveEntry>,
     drive_worker: DriveWorker,
 
@@ -137,10 +174,19 @@ pub struct RustFmApp {
     last_grid_cols: usize,
     scroll_to_selection: bool,
     prev_title: Option<String>,
+    prefs_path: Option<PathBuf>,
 }
 
 impl RustFmApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start_dir: PathBuf) -> Self {
+        let prefs_path = FmPrefs::default_path();
+        let prefs = prefs_path
+            .as_deref()
+            .map(FmPrefs::load_from)
+            .unwrap_or_default();
+        let theme_id = ThemeId::from_key(&prefs.theme);
+        theme::apply_theme(&cc.egui_ctx, theme_id);
+
         let places = build_places();
         let ctx = cc.egui_ctx.clone();
         let preview_worker = PreviewWorker::spawn(ctx.clone());
@@ -155,15 +201,26 @@ impl RustFmApp {
             tabs: vec![initial_tab],
             active_tab: 0,
             next_tab_id: 2,
-            view_mode: ViewMode::List,
-            show_hidden: false,
-            show_preview: true,
+            closed_tabs: Vec::new(),
+            theme: theme_id,
+            view_mode: if prefs.grid_mode {
+                ViewMode::Grid
+            } else {
+                ViewMode::List
+            },
+            thumb_size: prefs.thumb_size.clamp(72.0, 220.0),
+            show_hidden: prefs.show_hidden,
+            show_preview: prefs.show_preview,
+            show_sidebar: prefs.show_sidebar,
             sort_col: SortColumn::Name,
             sort_order: SortOrder::Asc,
+            focus_filter_next: false,
             clipboard: None,
+            undo_stack: Vec::new(),
             modal: None,
             status_msg: String::new(),
             places,
+            bookmarks: prefs.bookmarks,
             drives: Vec::new(),
             drive_worker,
             watcher,
@@ -179,11 +236,152 @@ impl RustFmApp {
             last_grid_cols: 1,
             scroll_to_selection: false,
             prev_title: None,
+            prefs_path,
         };
 
         app.reload_entries();
         app.sync_watcher();
         app
+    }
+
+    fn save_prefs(&self) {
+        if let Some(path) = &self.prefs_path {
+            let prefs = FmPrefs {
+                theme: self.theme.key().to_owned(),
+                show_hidden: self.show_hidden,
+                show_preview: self.show_preview,
+                show_sidebar: self.show_sidebar,
+                grid_mode: self.view_mode == ViewMode::Grid,
+                thumb_size: self.thumb_size,
+                bookmarks: self.bookmarks.clone(),
+            };
+            let _ = prefs.save_to(path);
+        }
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, next: ThemeId) {
+        self.theme = next;
+        theme::apply_theme(ctx, next);
+        self.save_prefs();
+        self.status_msg = format!("Theme: {}", next.label());
+    }
+
+    fn toggle_bookmark_current(&mut self) {
+        let dir = self.tab().current_dir.clone();
+        if let Some(pos) = self.bookmarks.iter().position(|p| p == &dir) {
+            self.bookmarks.remove(pos);
+            self.status_msg = format!("Removed bookmark {}", dir.display());
+        } else {
+            self.bookmarks.push(dir.clone());
+            self.status_msg = format!("Bookmarked {}", dir.display());
+        }
+        self.save_prefs();
+    }
+
+    fn open_properties_for(&mut self, entry: FileEntry) {
+        let stats = if entry.is_dir && !entry.is_symlink {
+            Some(fs_ops::folder_stats(&entry.path, 10_000))
+        } else {
+            None
+        };
+        let symlink_target = if entry.is_symlink {
+            fs::read_link(&entry.path).ok()
+        } else {
+            None
+        };
+        self.modal = Some(Modal::Properties {
+            entry,
+            stats,
+            symlink_target,
+        });
+    }
+
+    fn open_terminal_here(&mut self) {
+        let dir = self.tab().current_dir.clone();
+        match fs_ops::open_terminal_in(&dir) {
+            Ok(term) => self.status_msg = format!("Opened {term} in {}", dir.display()),
+            Err(e) => self.status_msg = e,
+        }
+    }
+
+    fn duplicate_selected(&mut self) {
+        let targets = self.selected_paths();
+        if targets.is_empty() {
+            return;
+        }
+        let mut count = 0usize;
+        let mut last_err = None;
+        for src in &targets {
+            match fs_ops::duplicate_item(src) {
+                Ok(_) => count += 1,
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        self.reload_entries();
+        self.status_msg = match last_err {
+            Some(err) => format!("Duplicated {count} item(s); error: {err}"),
+            None => format!("Duplicated {count} item(s)"),
+        };
+    }
+
+    fn invert_selection(&mut self) {
+        let tab = self.tab_mut();
+        let next: HashSet<PathBuf> = tab
+            .entries
+            .iter()
+            .filter(|e| !tab.selected.contains(&e.path))
+            .map(|e| e.path.clone())
+            .collect();
+        tab.selected = next;
+        self.sync_preview_to_selection();
+    }
+
+    fn undo_last(&mut self) {
+        let Some(action) = self.undo_stack.pop() else {
+            self.status_msg = "Nothing to undo".to_owned();
+            return;
+        };
+        match action {
+            UndoAction::Rename { from, to } => match fs::rename(&to, &from) {
+                Ok(()) => {
+                    self.status_msg = format!(
+                        "Undid rename -> {}",
+                        from.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    );
+                    self.reload_entries();
+                }
+                Err(e) => self.status_msg = format!("Undo rename failed: {e}"),
+            },
+            UndoAction::Moved { pairs } => {
+                let mut restored = 0usize;
+                let mut last_err = None;
+                for (orig, moved_to) in pairs.into_iter().rev() {
+                    match fs_ops::move_item(&moved_to, &orig) {
+                        Ok(()) => restored += 1,
+                        Err(e) => last_err = Some(e.to_string()),
+                    }
+                }
+                self.reload_entries();
+                self.status_msg = match last_err {
+                    Some(err) => format!("Undid move for {restored} item(s); error: {err}"),
+                    None => format!("Undid move for {restored} item(s)"),
+                };
+            }
+        }
+    }
+
+    fn reopen_closed_tab(&mut self) {
+        if let Some(dir) = self.closed_tabs.pop() {
+            if dir.is_dir() {
+                self.open_new_tab(dir);
+            } else if let Some(home) = dirs::home_dir() {
+                self.open_new_tab(home);
+            }
+        } else {
+            self.status_msg = "No closed tabs to reopen".to_owned();
+        }
     }
 
     fn tab(&self) -> &TabState {
@@ -214,7 +412,11 @@ impl RustFmApp {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(idx);
+        let removed = self.tabs.remove(idx);
+        self.closed_tabs.push(removed.current_dir);
+        if self.closed_tabs.len() > 20 {
+            self.closed_tabs.remove(0);
+        }
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         } else if idx < self.active_tab {
@@ -579,6 +781,7 @@ impl RustFmApp {
         }
         let mut ok_count = 0usize;
         let mut last_err: Option<String> = None;
+        let mut moved_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
 
         for src in paths {
             if src == target_dir {
@@ -597,8 +800,19 @@ impl RustFmApp {
                 fs_ops::move_item(src, &dst)
             };
             match res {
-                Ok(()) => ok_count += 1,
+                Ok(()) => {
+                    if !is_copy {
+                        moved_pairs.push((src.clone(), dst));
+                    }
+                    ok_count += 1;
+                }
                 Err(e) => last_err = Some(format!("{file_name}: {e}")),
+            }
+        }
+        if !moved_pairs.is_empty() {
+            self.undo_stack.push(UndoAction::Moved { pairs: moved_pairs });
+            if self.undo_stack.len() > 25 {
+                self.undo_stack.remove(0);
             }
         }
 
@@ -789,92 +1003,208 @@ impl RustFmApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Mouse Back / Forward side buttons work anywhere (even if a text box had focus)
+        let (mouse_back, mouse_fwd, ctrl_scroll) = ctx.input(|i| {
+            let back = i.pointer.button_pressed(egui::PointerButton::Extra1);
+            let fwd = i.pointer.button_pressed(egui::PointerButton::Extra2);
+            let scroll = if i.modifiers.ctrl && i.smooth_scroll_delta.y.abs() > 0.1 {
+                i.smooth_scroll_delta.y
+            } else {
+                0.0
+            };
+            (back, fwd, scroll)
+        });
+        if mouse_back && self.modal.is_none() {
+            self.go_back();
+        }
+        if mouse_fwd && self.modal.is_none() {
+            self.go_forward();
+        }
+        if ctrl_scroll != 0.0 && self.modal.is_none() && self.view_mode == ViewMode::Grid {
+            let delta = if ctrl_scroll > 0.0 { 12.0 } else { -12.0 };
+            self.thumb_size = (self.thumb_size + delta).clamp(72.0, 220.0);
+            self.save_prefs();
+        }
+
         if self.modal.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
 
         let mut actions = ShortcutActions::default();
         ctx.input(|i| {
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::T) {
+            let ctrl = i.modifiers.ctrl;
+            let shift = i.modifiers.shift;
+            let alt = i.modifiers.alt;
+            actions.shift_held = shift;
+
+            if ctrl && shift && i.key_pressed(egui::Key::T) {
+                actions.reopen_tab = true;
+            } else if ctrl && !shift && i.key_pressed(egui::Key::T) {
                 actions.new_tab = true;
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::W) {
+            if ctrl && !shift && i.key_pressed(egui::Key::W) {
                 actions.close_tab = true;
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Tab) {
-                actions.cycle_tab = Some(i.modifiers.shift);
+            if ctrl && i.key_pressed(egui::Key::Tab) {
+                actions.cycle_tab = Some(shift);
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Num1) {
+            if ctrl && i.key_pressed(egui::Key::PageDown) {
+                actions.cycle_tab = Some(false);
+            }
+            if ctrl && i.key_pressed(egui::Key::PageUp) {
+                actions.cycle_tab = Some(true);
+            }
+            if alt && !ctrl {
+                for (idx, k) in [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                    egui::Key::Num6,
+                    egui::Key::Num7,
+                    egui::Key::Num8,
+                    egui::Key::Num9,
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if i.key_pressed(*k) {
+                        actions.jump_tab = Some(idx);
+                    }
+                }
+            }
+            if ctrl && !shift && i.key_pressed(egui::Key::Num1) {
                 actions.view_mode = Some(ViewMode::List);
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Num2) {
+            if ctrl && !shift && i.key_pressed(egui::Key::Num2) {
                 actions.view_mode = Some(ViewMode::Grid);
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::L) {
+            if (ctrl && !shift && i.key_pressed(egui::Key::L))
+                || (alt && !ctrl && i.key_pressed(egui::Key::D))
+                || i.key_pressed(egui::Key::F6)
+            {
                 actions.edit_path = true;
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::H) {
+            if (ctrl && !shift && i.key_pressed(egui::Key::F))
+                || (!ctrl && !alt && !shift && i.key_pressed(egui::Key::Slash))
+            {
+                actions.focus_filter = true;
+            }
+            if ctrl && shift && i.key_pressed(egui::Key::F) {
+                actions.recursive_search = true;
+            }
+            if ctrl && !shift && i.key_pressed(egui::Key::H) {
                 actions.toggle_hidden = true;
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::N) {
+            if ctrl && alt && i.key_pressed(egui::Key::N) {
+                actions.new_file = true;
+            } else if ctrl && i.key_pressed(egui::Key::N) {
                 actions.new_folder = true;
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::C) {
+            if ctrl && shift && i.key_pressed(egui::Key::C) {
+                actions.copy_path = true;
+            } else if ctrl && !shift && i.key_pressed(egui::Key::C) {
                 actions.copy = true;
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::X) {
+            if ctrl && !shift && i.key_pressed(egui::Key::X) {
                 actions.cut = true;
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::V) {
+            if ctrl && !shift && i.key_pressed(egui::Key::V) {
                 actions.paste = true;
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::A) {
+            if ctrl && !shift && i.key_pressed(egui::Key::A) {
                 actions.select_all = true;
             }
-            if i.key_pressed(egui::Key::F5) {
+            if ctrl && !shift && i.key_pressed(egui::Key::I) {
+                actions.invert_selection = true;
+            }
+            if ctrl && shift && i.key_pressed(egui::Key::D) {
+                actions.duplicate = true;
+            } else if ctrl && !shift && i.key_pressed(egui::Key::D) {
+                actions.bookmark = true;
+            }
+            if ctrl && !shift && i.key_pressed(egui::Key::Z) {
+                actions.undo = true;
+            }
+            if (ctrl && !shift && i.key_pressed(egui::Key::B)) || i.key_pressed(egui::Key::F9) {
+                actions.toggle_sidebar = true;
+            }
+            if (ctrl && !shift && i.key_pressed(egui::Key::P)) || i.key_pressed(egui::Key::F11) {
+                actions.toggle_preview = true;
+            }
+            if ctrl && shift && i.key_pressed(egui::Key::M) {
+                actions.cycle_theme = true;
+            }
+            if i.key_pressed(egui::Key::F4) {
+                actions.open_terminal = true;
+            }
+            if i.key_pressed(egui::Key::F1) {
+                actions.shortcuts_help = true;
+            }
+            if i.key_pressed(egui::Key::F5) || (ctrl && !shift && i.key_pressed(egui::Key::R)) {
                 actions.refresh = true;
             }
             if i.key_pressed(egui::Key::F2) {
                 actions.rename = true;
             }
             if i.key_pressed(egui::Key::Delete) {
-                actions.delete = Some(i.modifiers.shift);
+                actions.delete = Some(shift);
             }
-            if i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) {
+            if ctrl && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
+                actions.zoom_delta = 16.0;
+            }
+            if ctrl && i.key_pressed(egui::Key::Minus) {
+                actions.zoom_delta = -16.0;
+            }
+            if ctrl && i.key_pressed(egui::Key::Num0) {
+                actions.zoom_reset = true;
+            }
+            if alt && i.key_pressed(egui::Key::ArrowLeft) {
                 actions.back = true;
             }
-            if i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight) {
+            if alt && i.key_pressed(egui::Key::ArrowRight) {
                 actions.forward = true;
             }
-            if i.key_pressed(egui::Key::Backspace) {
+            if (alt && i.key_pressed(egui::Key::ArrowUp))
+                || (!ctrl && !alt && i.key_pressed(egui::Key::Backspace))
+            {
                 actions.up = true;
             }
-            if i.key_pressed(egui::Key::ArrowDown) {
+            if alt && i.key_pressed(egui::Key::Home) {
+                actions.go_home = true;
+            }
+            if alt && i.key_pressed(egui::Key::Enter) {
+                actions.properties = true;
+            } else if !alt && i.key_pressed(egui::Key::Enter) {
+                actions.open = true;
+            }
+            if !alt && i.key_pressed(egui::Key::ArrowDown) {
                 actions.arrow_down = true;
             }
-            if i.key_pressed(egui::Key::ArrowUp) {
+            if !alt && i.key_pressed(egui::Key::ArrowUp) {
                 actions.arrow_up = true;
             }
-            if i.key_pressed(egui::Key::ArrowLeft) {
+            if !alt && i.key_pressed(egui::Key::ArrowLeft) {
                 actions.arrow_left = true;
             }
-            if i.key_pressed(egui::Key::ArrowRight) {
+            if !alt && i.key_pressed(egui::Key::ArrowRight) {
                 actions.arrow_right = true;
             }
-            if i.key_pressed(egui::Key::Home) {
+            if !alt && i.key_pressed(egui::Key::Home) {
                 actions.home = true;
             }
-            if i.key_pressed(egui::Key::End) {
+            if !alt && i.key_pressed(egui::Key::End) {
                 actions.end = true;
             }
-            if i.key_pressed(egui::Key::PageUp) {
+            if !ctrl && i.key_pressed(egui::Key::PageUp) {
                 actions.page_up = true;
             }
-            if i.key_pressed(egui::Key::PageDown) {
+            if !ctrl && i.key_pressed(egui::Key::PageDown) {
                 actions.page_down = true;
             }
-            if i.key_pressed(egui::Key::Enter) {
-                actions.open = true;
+            if i.key_pressed(egui::Key::Escape) {
+                actions.escape = true;
             }
         });
 
@@ -882,31 +1212,74 @@ impl RustFmApp {
             let dir = self.tab().current_dir.clone();
             self.open_new_tab(dir);
         }
+        if actions.reopen_tab {
+            self.reopen_closed_tab();
+        }
         if actions.close_tab {
             self.close_tab(self.active_tab);
         }
         if let Some(backwards) = actions.cycle_tab {
             self.cycle_tab(backwards);
         }
+        if let Some(idx) = actions.jump_tab {
+            let target = if idx == 8 {
+                self.tabs.len().saturating_sub(1)
+            } else {
+                idx
+            };
+            if target < self.tabs.len() {
+                self.switch_tab(target);
+            }
+        }
         if let Some(vm) = actions.view_mode {
             self.view_mode = vm;
+            self.save_prefs();
         }
         if actions.edit_path {
             let tab = self.tab_mut();
             tab.editing_path = true;
             tab.focus_path_next = true;
         }
+        if actions.focus_filter {
+            self.focus_filter_next = true;
+        }
+        if actions.recursive_search {
+            self.modal = Some(Modal::RecursiveSearch {
+                query: String::new(),
+                results: Vec::new(),
+                searched: false,
+                focus_next: true,
+            });
+        }
         if actions.toggle_hidden {
             self.show_hidden = !self.show_hidden;
             self.reload_entries();
+            self.save_prefs();
         }
         if actions.new_folder {
             self.modal = Some(Modal::NewFolder {
                 name: String::new(),
             });
         }
+        if actions.new_file {
+            self.modal = Some(Modal::NewFile {
+                name: String::new(),
+            });
+        }
         if actions.copy {
             self.copy_selected(ClipboardMode::Copy);
+        }
+        if actions.copy_path {
+            let paths = self.selected_paths();
+            if !paths.is_empty() {
+                let text = paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ctx.copy_text(text);
+                self.status_msg = format!("Copied {} path(s)", paths.len());
+            }
         }
         if actions.cut {
             self.copy_selected(ClipboardMode::Cut);
@@ -917,6 +1290,49 @@ impl RustFmApp {
         if actions.select_all {
             let tab = self.tab_mut();
             tab.selected = tab.entries.iter().map(|e| e.path.clone()).collect();
+        }
+        if actions.invert_selection {
+            self.invert_selection();
+        }
+        if actions.duplicate {
+            self.duplicate_selected();
+        }
+        if actions.bookmark {
+            self.toggle_bookmark_current();
+        }
+        if actions.undo {
+            self.undo_last();
+        }
+        if actions.toggle_sidebar {
+            self.show_sidebar = !self.show_sidebar;
+            self.save_prefs();
+        }
+        if actions.toggle_preview {
+            self.show_preview = !self.show_preview;
+            if self.show_preview {
+                self.sync_preview_to_selection();
+            }
+            self.save_prefs();
+        }
+        if actions.cycle_theme {
+            let next = self.theme.next();
+            self.set_theme(ctx, next);
+        }
+        if actions.open_terminal {
+            self.open_terminal_here();
+        }
+        if actions.shortcuts_help {
+            self.modal = Some(Modal::ShortcutsHelp);
+        }
+        if actions.zoom_delta != 0.0 {
+            self.thumb_size = (self.thumb_size + actions.zoom_delta).clamp(72.0, 220.0);
+            self.save_prefs();
+            self.status_msg = format!("Grid size: {:.0}px", self.thumb_size);
+        }
+        if actions.zoom_reset {
+            self.thumb_size = 112.0;
+            self.save_prefs();
+            self.status_msg = "Grid size reset (112px)".to_owned();
         }
         if actions.refresh {
             self.reload_entries();
@@ -945,6 +1361,31 @@ impl RustFmApp {
         if actions.up {
             self.go_up();
         }
+        if actions.go_home
+            && let Some(home) = dirs::home_dir()
+        {
+            self.navigate_to(home, true);
+        }
+        if actions.escape {
+            if !self.tab().filter.is_empty() {
+                self.tab_mut().filter.clear();
+                self.reload_entries();
+            } else if !self.tab().selected.is_empty() {
+                self.tab_mut().selected.clear();
+                self.clear_preview();
+            }
+        }
+        if actions.properties
+            && let Some(entry) = self.primary_selected_entry().cloned()
+        {
+            self.open_properties_for(entry);
+        }
+
+        let sel_mods = if actions.shift_held {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        };
         let grid_step = if self.view_mode == ViewMode::Grid {
             self.last_grid_cols.max(1)
         } else {
@@ -957,7 +1398,7 @@ impl RustFmApp {
                 .last_selected_idx
                 .map(|idx| (idx + grid_step).min(len - 1))
                 .unwrap_or(0);
-            self.select_row(next, egui::Modifiers::NONE);
+            self.select_row(next, sel_mods);
             self.scroll_to_selection = true;
         }
         if actions.arrow_up && !self.tab().entries.is_empty() {
@@ -966,26 +1407,20 @@ impl RustFmApp {
                 .last_selected_idx
                 .map(|idx| idx.saturating_sub(grid_step))
                 .unwrap_or(0);
-            self.select_row(prev, egui::Modifiers::NONE);
+            self.select_row(prev, sel_mods);
             self.scroll_to_selection = true;
         }
-        if actions.arrow_left
-            && !self.tab().entries.is_empty()
-            && self.view_mode == ViewMode::Grid
-            && !ctx.input(|i| i.modifiers.alt)
+        if actions.arrow_left && !self.tab().entries.is_empty() && self.view_mode == ViewMode::Grid
         {
             let prev = self
                 .tab()
                 .last_selected_idx
                 .map(|idx| idx.saturating_sub(1))
                 .unwrap_or(0);
-            self.select_row(prev, egui::Modifiers::NONE);
+            self.select_row(prev, sel_mods);
             self.scroll_to_selection = true;
         }
-        if actions.arrow_right
-            && !self.tab().entries.is_empty()
-            && self.view_mode == ViewMode::Grid
-            && !ctx.input(|i| i.modifiers.alt)
+        if actions.arrow_right && !self.tab().entries.is_empty() && self.view_mode == ViewMode::Grid
         {
             let len = self.tab().entries.len();
             let next = self
@@ -993,16 +1428,16 @@ impl RustFmApp {
                 .last_selected_idx
                 .map(|idx| (idx + 1).min(len - 1))
                 .unwrap_or(0);
-            self.select_row(next, egui::Modifiers::NONE);
+            self.select_row(next, sel_mods);
             self.scroll_to_selection = true;
         }
         if actions.home && !self.tab().entries.is_empty() {
-            self.select_row(0, egui::Modifiers::NONE);
+            self.select_row(0, sel_mods);
             self.scroll_to_selection = true;
         }
         if actions.end && !self.tab().entries.is_empty() {
             let len = self.tab().entries.len();
-            self.select_row(len - 1, egui::Modifiers::NONE);
+            self.select_row(len - 1, sel_mods);
             self.scroll_to_selection = true;
         }
         if actions.page_up && !self.tab().entries.is_empty() {
@@ -1012,7 +1447,7 @@ impl RustFmApp {
                 .last_selected_idx
                 .map(|idx| idx.saturating_sub(step))
                 .unwrap_or(0);
-            self.select_row(prev, egui::Modifiers::NONE);
+            self.select_row(prev, sel_mods);
             self.scroll_to_selection = true;
         }
         if actions.page_down && !self.tab().entries.is_empty() {
@@ -1023,7 +1458,7 @@ impl RustFmApp {
                 .last_selected_idx
                 .map(|idx| (idx + step).min(len - 1))
                 .unwrap_or(0);
-            self.select_row(next, egui::Modifiers::NONE);
+            self.select_row(next, sel_mods);
             self.scroll_to_selection = true;
         }
         if actions.open
@@ -1039,29 +1474,36 @@ impl RustFmApp {
         let mut add_tab = false;
         let tab_count = self.tabs.len();
 
+        let pal = theme::palette(self.theme);
         ui.horizontal(|ui| {
             for (idx, tab) in self.tabs.iter().enumerate() {
                 let is_active = idx == self.active_tab;
                 let fill = if is_active {
-                    ui.visuals().selection.bg_fill
+                    pal.bg_elevated
                 } else {
-                    ui.visuals().faint_bg_color
+                    pal.bg_surface
+                };
+                let stroke = if is_active {
+                    egui::Stroke::new(1.0, pal.accent)
+                } else {
+                    egui::Stroke::new(1.0, pal.border)
                 };
                 egui::Frame::new()
                     .fill(fill)
-                    .corner_radius(4.0)
-                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .stroke(stroke)
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             let title = tab.title();
                             let label_resp = ui
                                 .add(
                                     egui::Label::new(
                                         egui::RichText::new(title).strong().color(if is_active {
-                                            ui.visuals().selection.stroke.color
+                                            pal.text_primary
                                         } else {
-                                            ui.visuals().text_color()
+                                            pal.text_muted
                                         }),
                                     )
                                     .sense(egui::Sense::click()),
@@ -1077,7 +1519,7 @@ impl RustFmApp {
 
                             if tab_count > 1
                                 && ui
-                                    .add(egui::Button::new("x").frame(false))
+                                    .add(egui::Button::new("×").frame(false))
                                     .on_hover_text("Close tab (Ctrl+W)")
                                     .clicked()
                             {
@@ -1093,6 +1535,17 @@ impl RustFmApp {
                 .clicked()
             {
                 add_tab = true;
+            }
+
+            let rem = ui.available_size();
+            if rem.x > 8.0 {
+                let (_, empty_resp) = ui.allocate_exact_size(
+                    egui::vec2(rem.x, rem.y.max(22.0)),
+                    egui::Sense::click(),
+                );
+                if empty_resp.double_clicked() {
+                    add_tab = true;
+                }
             }
         });
 
@@ -1111,45 +1564,61 @@ impl RustFmApp {
         let mut drop_transfer: Option<(Vec<PathBuf>, PathBuf, bool)> = None;
         let ctrl_held = ui.input(|i| i.modifiers.ctrl);
 
+        let mut open_tab_dir: Option<PathBuf> = None;
+        let pal = theme::palette(self.theme);
+
+        // Row 1: Navigation buttons + Breadcrumb / Path bar + Quick Filter
         ui.horizontal(|ui| {
             let can_back = !self.tab().history_back.is_empty();
             let can_forward = !self.tab().history_forward.is_empty();
 
             if ui
-                .add_enabled(can_back, egui::Button::new("Back"))
-                .on_hover_text("Back (Alt+Left)")
+                .toggle_value(&mut self.show_sidebar, "Side")
+                .on_hover_text("Toggle sidebar (Ctrl+B / F9)")
+                .clicked()
+            {
+                self.save_prefs();
+            }
+            if ui
+                .add_enabled(can_back, egui::Button::new("←"))
+                .on_hover_text("Back (Alt+Left / Mouse Back)")
                 .clicked()
             {
                 self.go_back();
             }
             if ui
-                .add_enabled(can_forward, egui::Button::new("Forward"))
-                .on_hover_text("Forward (Alt+Right)")
+                .add_enabled(can_forward, egui::Button::new("→"))
+                .on_hover_text("Forward (Alt+Right / Mouse Forward)")
                 .clicked()
             {
                 self.go_forward();
             }
             if ui
-                .button("Up")
-                .on_hover_text("Parent folder (Backspace)")
+                .button("↑")
+                .on_hover_text("Parent folder (Backspace / Alt+Up)")
                 .clicked()
             {
                 self.go_up();
             }
-            if ui.button("Refresh").on_hover_text("Refresh (F5)").clicked() {
+            if ui
+                .button("↻")
+                .on_hover_text("Refresh (F5 / Ctrl+R)")
+                .clicked()
+            {
                 self.reload_entries();
                 self.drive_worker.refresh();
             }
 
             ui.separator();
 
+            let avail_mid = (ui.available_width() - 165.0).max(120.0);
             if self.tab().editing_path {
                 let mut navigate_target: Option<PathBuf> = None;
                 {
                     let tab = self.tab_mut();
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut tab.path_input)
-                            .desired_width(320.0)
+                            .desired_width(avail_mid)
                             .hint_text("/path/to/folder"),
                     );
                     if tab.focus_path_next {
@@ -1167,92 +1636,107 @@ impl RustFmApp {
                     self.navigate_to(p, true);
                 }
             } else {
-                // Clickable breadcrumb bar (also accepts internal drag-and-drop!)
                 let mut target_crumb: Option<PathBuf> = None;
                 let mut accum = PathBuf::new();
                 let current_dir = self.tab().current_dir.clone();
-                for (i, comp) in current_dir.components().enumerate() {
-                    accum.push(comp.as_os_str());
-                    let label = if i == 0 {
-                        "/".to_owned()
-                    } else {
-                        comp.as_os_str().to_string_lossy().into_owned()
-                    };
-                    if i > 0 {
-                        ui.label("/");
-                    }
-                    let resp = ui.selectable_label(false, label);
-                    if resp.dnd_hover_payload::<DragPayload>().is_some() {
-                        ui.painter().rect_stroke(
-                            resp.rect.expand(2.0),
-                            3.0,
-                            egui::Stroke::new(1.5, ui.visuals().selection.stroke.color),
-                            egui::StrokeKind::Outside,
-                        );
-                    }
-                    if let Some(payload) = resp.dnd_release_payload::<DragPayload>() {
-                        drop_transfer = Some((payload.paths.clone(), accum.clone(), ctrl_held));
-                    }
-                    if resp.clicked() {
-                        target_crumb = Some(accum.clone());
-                    }
-                }
-                if ui
-                    .small_button("Edit")
-                    .on_hover_text("Edit path (Ctrl+L)")
-                    .clicked()
-                {
-                    let tab = self.tab_mut();
-                    tab.editing_path = true;
-                    tab.focus_path_next = true;
-                }
+                egui::Frame::new()
+                    .fill(pal.bg_surface)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.set_max_width(avail_mid);
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("breadcrumbs", self.tab().id))
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (i, comp) in current_dir.components().enumerate() {
+                                        accum.push(comp.as_os_str());
+                                        let label = if i == 0 {
+                                            "/".to_owned()
+                                        } else {
+                                            comp.as_os_str().to_string_lossy().into_owned()
+                                        };
+                                        if i > 0 {
+                                            ui.label(
+                                                egui::RichText::new("›").color(pal.text_muted),
+                                            );
+                                        }
+                                        let resp = ui.selectable_label(false, label).on_hover_text(
+                                            "Click to open, Middle-click for new tab",
+                                        );
+                                        if resp.dnd_hover_payload::<DragPayload>().is_some() {
+                                            ui.painter().rect_stroke(
+                                                resp.rect.expand(2.0),
+                                                4.0,
+                                                egui::Stroke::new(1.5, pal.accent),
+                                                egui::StrokeKind::Outside,
+                                            );
+                                        }
+                                        if let Some(payload) =
+                                            resp.dnd_release_payload::<DragPayload>()
+                                        {
+                                            drop_transfer = Some((
+                                                payload.paths.clone(),
+                                                accum.clone(),
+                                                ctrl_held,
+                                            ));
+                                        }
+                                        if resp.clicked() {
+                                            target_crumb = Some(accum.clone());
+                                        }
+                                        if resp.middle_clicked() {
+                                            open_tab_dir = Some(accum.clone());
+                                        }
+                                    }
+                                    if ui
+                                        .add(egui::Button::new("✎").frame(false))
+                                        .on_hover_text("Edit path (Ctrl+L / Alt+D / F6)")
+                                        .clicked()
+                                    {
+                                        let tab = self.tab_mut();
+                                        tab.editing_path = true;
+                                        tab.focus_path_next = true;
+                                    }
+                                });
+                            });
+                    });
                 if let Some(p) = target_crumb {
                     self.navigate_to(p, true);
                 }
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let preview_toggled_on = ui.toggle_value(&mut self.show_preview, "Preview").clicked()
-                    && self.show_preview;
-
-                let prev_hidden = self.show_hidden;
-                ui.toggle_value(&mut self.show_hidden, "Hidden")
-                    .on_hover_text("Show hidden dotfiles (Ctrl+H)");
-                if self.show_hidden != prev_hidden {
-                    self.reload_entries();
-                }
-
-                if preview_toggled_on {
-                    self.sync_preview_to_selection();
-                }
-
-                ui.selectable_value(&mut self.view_mode, ViewMode::Grid, "Grid")
-                    .on_hover_text("Thumbnail Grid View (Ctrl+2)");
-                ui.selectable_value(&mut self.view_mode, ViewMode::List, "List")
-                    .on_hover_text("Detailed List View (Ctrl+1)");
-
+                let is_bookmarked = self.bookmarks.contains(&self.tab().current_dir);
                 if ui
-                    .button("+ Folder")
-                    .on_hover_text("New folder (Ctrl+N)")
+                    .selectable_label(is_bookmarked, if is_bookmarked { "★" } else { "☆" })
+                    .on_hover_text("Bookmark current folder (Ctrl+D)")
                     .clicked()
                 {
-                    self.modal = Some(Modal::NewFolder {
-                        name: String::new(),
-                    });
-                }
-
-                if self.clipboard.is_some() && ui.button("Paste").clicked() {
-                    self.paste_clipboard();
+                    self.toggle_bookmark_current();
                 }
 
                 let filter_changed = {
+                    let focus_now = self.focus_filter_next;
+                    self.focus_filter_next = false;
                     let tab = self.tab_mut();
                     let prev_filter = tab.filter.clone();
-                    ui.add(
+                    let resp = ui.add(
                         egui::TextEdit::singleline(&mut tab.filter)
-                            .desired_width(135.0)
-                            .hint_text("Filter..."),
+                            .desired_width(115.0)
+                            .hint_text("Filter (Ctrl+F)"),
                     );
+                    if focus_now {
+                        resp.request_focus();
+                    }
+                    if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        tab.filter.clear();
+                        resp.surrender_focus();
+                    }
                     tab.filter != prev_filter
                 };
                 if filter_changed {
@@ -1261,6 +1745,114 @@ impl RustFmApp {
             });
         });
 
+        ui.add_space(3.0);
+
+        // Row 2: Action bar (wraps cleanly on narrow windows — never overlaps!)
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("+ Dir")
+                .on_hover_text("New folder (Ctrl+N / Ctrl+Shift+N)")
+                .clicked()
+            {
+                self.modal = Some(Modal::NewFolder {
+                    name: String::new(),
+                });
+            }
+            if ui
+                .button("+ File")
+                .on_hover_text("New empty file (Ctrl+Alt+N)")
+                .clicked()
+            {
+                self.modal = Some(Modal::NewFile {
+                    name: String::new(),
+                });
+            }
+            if self.clipboard.is_some()
+                && ui
+                    .button("Paste")
+                    .on_hover_text("Paste (Ctrl+V)")
+                    .clicked()
+            {
+                self.paste_clipboard();
+            }
+
+            ui.separator();
+
+            let prev_mode = self.view_mode;
+            ui.selectable_value(&mut self.view_mode, ViewMode::List, "List")
+                .on_hover_text("Detailed List View (Ctrl+1)");
+            ui.selectable_value(&mut self.view_mode, ViewMode::Grid, "Grid")
+                .on_hover_text("Thumbnail Grid View (Ctrl+2, Ctrl+Scroll to zoom)");
+            if self.view_mode != prev_mode {
+                self.save_prefs();
+            }
+
+            ui.separator();
+
+            let prev_hidden = self.show_hidden;
+            ui.toggle_value(&mut self.show_hidden, "Hidden")
+                .on_hover_text("Show hidden dotfiles (Ctrl+H)");
+            if self.show_hidden != prev_hidden {
+                self.reload_entries();
+                self.save_prefs();
+            }
+
+            let prev_preview = self.show_preview;
+            let preview_toggled_on = ui
+                .toggle_value(&mut self.show_preview, "Preview")
+                .on_hover_text("Toggle preview pane (Ctrl+P / F11)")
+                .clicked()
+                && self.show_preview;
+            if self.show_preview != prev_preview {
+                self.save_prefs();
+            }
+            if preview_toggled_on {
+                self.sync_preview_to_selection();
+            }
+
+            ui.separator();
+
+            if ui
+                .button("Find")
+                .on_hover_text("Recursive search across subfolders (Ctrl+Shift+F)")
+                .clicked()
+            {
+                self.modal = Some(Modal::RecursiveSearch {
+                    query: String::new(),
+                    results: Vec::new(),
+                    searched: false,
+                    focus_next: true,
+                });
+            }
+            if ui
+                .button(">_")
+                .on_hover_text("Open Terminal Here (F4)")
+                .clicked()
+            {
+                self.open_terminal_here();
+            }
+            if ui
+                .button(self.theme.label())
+                .on_hover_text("Switch theme (Ctrl+Shift+M)")
+                .clicked()
+            {
+                let next = self.theme.next();
+                let ctx = ui.ctx().clone();
+                self.set_theme(&ctx, next);
+            }
+            if ui
+                .button("?")
+                .on_hover_text("Keyboard & Mouse Shortcuts (F1)")
+                .clicked()
+            {
+                self.modal = Some(Modal::ShortcutsHelp);
+            }
+        });
+
+        if let Some(dir) = open_tab_dir {
+            self.open_new_tab(dir);
+        }
+
         if let Some((paths, dst, is_copy)) = drop_transfer {
             self.transfer_paths(&paths, &dst, is_copy);
         }
@@ -1268,24 +1860,29 @@ impl RustFmApp {
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         let mut nav_target: Option<PathBuf> = None;
+        let mut open_tab_target: Option<PathBuf> = None;
+        let mut remove_bookmark_idx: Option<usize> = None;
         let mut mount_obj: Option<String> = None;
         let mut unmount_obj: Option<(String, Option<PathBuf>)> = None;
         let mut drop_transfer: Option<(Vec<PathBuf>, PathBuf, bool)> = None;
         let mut refresh_drives = false;
         let ctrl_held = ui.input(|i| i.modifiers.ctrl);
         let current_dir = self.tab().current_dir.clone();
+        let pal = theme::palette(self.theme);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.strong("Places");
+            ui.label(egui::RichText::new("PLACES").size(11.0).strong().color(pal.text_muted));
             ui.add_space(4.0);
             for (label, path) in &self.places {
                 let is_active = current_dir == *path;
-                let resp = ui.selectable_label(is_active, label);
+                let resp = ui
+                    .selectable_label(is_active, label)
+                    .on_hover_text(format!("{} (Middle-click for new tab)", path.display()));
                 if resp.dnd_hover_payload::<DragPayload>().is_some() {
                     ui.painter().rect_stroke(
                         resp.rect.expand(2.0),
-                        3.0,
-                        egui::Stroke::new(1.5, ui.visuals().selection.stroke.color),
+                        4.0,
+                        egui::Stroke::new(1.5, pal.accent),
                         egui::StrokeKind::Outside,
                     );
                 }
@@ -1295,11 +1892,67 @@ impl RustFmApp {
                 if resp.clicked() {
                     nav_target = Some(path.clone());
                 }
+                if resp.middle_clicked() {
+                    open_tab_target = Some(path.clone());
+                }
+            }
+
+            if !self.bookmarks.is_empty() {
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("BOOKMARKS")
+                        .size(11.0)
+                        .strong()
+                        .color(pal.text_muted),
+                );
+                ui.add_space(4.0);
+                for (b_idx, bm_path) in self.bookmarks.iter().enumerate() {
+                    let label = bm_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| bm_path.display().to_string());
+                    let is_active = current_dir == *bm_path;
+                    ui.horizontal(|ui| {
+                        let resp = ui
+                            .selectable_label(is_active, format!("★ {label}"))
+                            .on_hover_text(format!(
+                                "{} (Middle-click for new tab)",
+                                bm_path.display()
+                            ));
+                        if resp.dnd_hover_payload::<DragPayload>().is_some() {
+                            ui.painter().rect_stroke(
+                                resp.rect.expand(2.0),
+                                4.0,
+                                egui::Stroke::new(1.5, pal.accent),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        if let Some(payload) = resp.dnd_release_payload::<DragPayload>() {
+                            drop_transfer =
+                                Some((payload.paths.clone(), bm_path.clone(), ctrl_held));
+                        }
+                        if resp.clicked() {
+                            nav_target = Some(bm_path.clone());
+                        }
+                        if resp.middle_clicked() {
+                            open_tab_target = Some(bm_path.clone());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(egui::Button::new("×").frame(false))
+                                .on_hover_text("Remove bookmark")
+                                .clicked()
+                            {
+                                remove_bookmark_idx = Some(b_idx);
+                            }
+                        });
+                    });
+                }
             }
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.strong("Drives");
+                ui.label(egui::RichText::new("DRIVES").size(11.0).strong().color(pal.text_muted));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("↻")
@@ -1414,6 +2067,15 @@ impl RustFmApp {
         if let Some(p) = nav_target {
             self.navigate_to(p, true);
         }
+        if let Some(p) = open_tab_target {
+            self.open_new_tab(p);
+        }
+        if let Some(idx) = remove_bookmark_idx
+            && idx < self.bookmarks.len()
+        {
+            self.bookmarks.remove(idx);
+            self.save_prefs();
+        }
     }
 
     fn render_file_list(&mut self, ui: &mut egui::Ui) {
@@ -1457,11 +2119,13 @@ impl RustFmApp {
         });
         ui.separator();
 
-        let row_height = 24.0;
+        let pal = theme::palette(self.theme);
+        let row_height = 28.0;
         let total_rows = self.tab().entries.len();
 
         let mut clicked_row: Option<(usize, egui::Modifiers)> = None;
         let mut open_row: Option<FileEntry> = None;
+        let mut middle_open_dir: Option<PathBuf> = None;
         let mut ctx_action: Option<ContextAction> = None;
         let mut drop_transfer: Option<(Vec<PathBuf>, PathBuf, bool)> = None;
         let ctrl_held = ui.input(|i| i.modifiers.ctrl);
@@ -1496,9 +2160,8 @@ impl RustFmApp {
                     let entry = &self.tabs[self.active_tab].entries[idx];
                     let is_selected = self.tabs[self.active_tab].selected.contains(&entry.path);
 
-                    let prefix = if entry.is_dir { "[DIR] " } else { "      " };
-                    let link_suffix = if entry.is_symlink { " ->" } else { "" };
-                    let display_name = format!("{prefix}{}{link_suffix}", entry.name);
+                    let link_suffix = if entry.is_symlink { " →" } else { "" };
+                    let display_name = format!("{}{link_suffix}", entry.name);
                     let size_str = if entry.is_dir {
                         "-".to_owned()
                     } else {
@@ -1530,40 +2193,51 @@ impl RustFmApp {
 
                     if is_selected {
                         ui.painter()
-                            .rect_filled(rect, 3.0, ui.visuals().selection.bg_fill);
+                            .rect_filled(rect, 5.0, pal.accent_soft);
                     } else if resp.hovered() {
                         ui.painter().rect_filled(
                             rect,
-                            3.0,
-                            ui.visuals().widgets.hovered.weak_bg_fill,
+                            5.0,
+                            pal.bg_elevated,
                         );
                     }
                     if is_drop_hover {
                         ui.painter().rect_stroke(
                             rect,
-                            3.0,
-                            egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 200, 255)),
+                            5.0,
+                            egui::Stroke::new(1.5, pal.accent),
                             egui::StrokeKind::Inside,
                         );
                     }
 
                     let text_color = if is_selected {
-                        ui.visuals().selection.stroke.color
+                        pal.text_primary
                     } else if entry.is_dir {
-                        egui::Color32::from_rgb(130, 185, 255)
+                        pal.folder_color
                     } else {
-                        ui.visuals().text_color()
+                        pal.text_primary
                     };
 
-                    let font = egui::FontId::proportional(14.0);
-                    let mono = egui::FontId::monospace(12.5);
+                    let font = egui::FontId::proportional(13.5);
+                    let mono = egui::FontId::monospace(12.0);
                     let y = rect.center().y;
-                    let mut x = rect.left() + 6.0;
+                    let mut x = rect.left() + 8.0;
+
+                    let icon_rect = egui::Rect::from_center_size(
+                        egui::pos2(x + 8.0, y),
+                        egui::vec2(16.0, 16.0),
+                    );
+                    if entry.is_dir {
+                        theme::paint_folder_icon(ui.painter(), icon_rect, pal.folder_color);
+                    } else {
+                        theme::paint_file_icon(ui.painter(), icon_rect, pal.text_muted);
+                    }
+                    x += 22.0;
 
                     ui.painter()
                         .with_clip_rect(egui::Rect::from_min_max(
                             egui::pos2(x, rect.top()),
-                            egui::pos2(x + name_w - 6.0, rect.bottom()),
+                            egui::pos2(x + (name_w - 28.0).max(60.0), rect.bottom()),
                         ))
                         .text(
                             egui::pos2(x, y),
@@ -1572,14 +2246,14 @@ impl RustFmApp {
                             font,
                             text_color,
                         );
-                    x += name_w;
+                    x = rect.left() + 6.0 + name_w;
 
                     ui.painter().text(
                         egui::pos2(x + size_w - 8.0, y),
                         egui::Align2::RIGHT_CENTER,
                         size_str,
                         mono.clone(),
-                        ui.visuals().weak_text_color(),
+                        pal.text_muted,
                     );
                     x += size_w + 8.0;
 
@@ -1588,7 +2262,7 @@ impl RustFmApp {
                         egui::Align2::LEFT_CENTER,
                         mod_str,
                         mono.clone(),
-                        ui.visuals().weak_text_color(),
+                        pal.text_muted,
                     );
                     x += mod_w + 6.0;
 
@@ -1597,7 +2271,7 @@ impl RustFmApp {
                         egui::Align2::LEFT_CENTER,
                         perm_str,
                         mono,
-                        ui.visuals().weak_text_color(),
+                        pal.text_muted,
                     );
 
                     if resp.clicked() {
@@ -1607,6 +2281,9 @@ impl RustFmApp {
                     if resp.double_clicked() {
                         open_row = Some(entry.clone());
                     }
+                    if resp.middle_clicked() && entry.is_dir {
+                        middle_open_dir = Some(entry.path.clone());
+                    }
 
                     let has_clip = self.clipboard.is_some();
                     resp.context_menu(|ui| {
@@ -1615,13 +2292,16 @@ impl RustFmApp {
                 }
             });
 
+        if let Some(dir) = middle_open_dir {
+            self.open_new_tab(dir);
+        }
         self.apply_entry_interactions(ui, clicked_row, open_row, ctx_action, drop_transfer);
     }
 
     fn render_thumbnail_grid(&mut self, ui: &mut egui::Ui) {
-        let tile_w = 116.0;
-        let tile_h = 128.0;
-        let spacing = 8.0;
+        let tile_w = self.thumb_size.clamp(72.0, 220.0);
+        let tile_h = (tile_w * 1.12).round();
+        let spacing = 10.0;
         let avail_w = ui.available_width().max(tile_w);
         let cols = ((avail_w + spacing) / (tile_w + spacing)).floor().max(1.0) as usize;
 
@@ -1631,6 +2311,7 @@ impl RustFmApp {
 
         let mut clicked_row: Option<(usize, egui::Modifiers)> = None;
         let mut open_row: Option<FileEntry> = None;
+        let mut middle_open_dir: Option<PathBuf> = None;
         let mut ctx_action: Option<ContextAction> = None;
         let mut drop_transfer: Option<(Vec<PathBuf>, PathBuf, bool)> = None;
         let mut thumb_requests: Vec<(PathBuf, Option<std::time::SystemTime>)> = Vec::new();
@@ -1899,6 +2580,9 @@ impl RustFmApp {
                             if resp.double_clicked() {
                                 open_row = Some(entry.clone());
                             }
+                            if resp.middle_clicked() && entry.is_dir {
+                                middle_open_dir = Some(entry.path.clone());
+                            }
 
                             let has_clip = self.clipboard.is_some();
                             resp.context_menu(|ui| {
@@ -1921,6 +2605,9 @@ impl RustFmApp {
             self.thumb_worker.request(path, modified);
         }
 
+        if let Some(dir) = middle_open_dir {
+            self.open_new_tab(dir);
+        }
         self.apply_entry_interactions(ui, clicked_row, open_row, ctx_action, drop_transfer);
     }
 
@@ -1961,6 +2648,13 @@ impl RustFmApp {
                     self.copy_selected(ClipboardMode::Cut);
                 }
                 ContextAction::Paste => self.paste_clipboard(),
+                ContextAction::Duplicate(idx) => {
+                    let path = self.tab().entries[idx].path.clone();
+                    if !self.tab().selected.contains(&path) {
+                        self.select_row(idx, egui::Modifiers::NONE);
+                    }
+                    self.duplicate_selected();
+                }
                 ContextAction::Rename(e) => {
                     self.modal = Some(Modal::Rename {
                         target: e.path,
@@ -1971,6 +2665,39 @@ impl RustFmApp {
                     ui.ctx().copy_text(p.display().to_string());
                     self.status_msg = "Copied path to clipboard".to_owned();
                 }
+                ContextAction::Compress(idx) => {
+                    let path = self.tab().entries[idx].path.clone();
+                    if !self.tab().selected.contains(&path) {
+                        self.select_row(idx, egui::Modifiers::NONE);
+                    }
+                    let base = self.tab().current_dir.clone();
+                    let targets = self.selected_paths();
+                    match fs_ops::compress_to_tar_gz(&base, &targets) {
+                        Ok(arc) => {
+                            self.reload_entries();
+                            self.status_msg = format!(
+                                "Created {}",
+                                arc.file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            );
+                        }
+                        Err(e) => self.status_msg = format!("Compress failed: {e}"),
+                    }
+                }
+                ContextAction::Extract(p) => match fs_ops::extract_archive(&p) {
+                    Ok(dir) => {
+                        self.reload_entries();
+                        self.status_msg = format!(
+                            "Extracted to {}",
+                            dir.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        );
+                    }
+                    Err(e) => self.status_msg = format!("Extract failed: {e}"),
+                },
+                ContextAction::Properties(e) => self.open_properties_for(e),
                 ContextAction::Trash(idx) => {
                     let path = self.tab().entries[idx].path.clone();
                     if !self.tab().selected.contains(&path) {
@@ -2237,6 +2964,236 @@ impl RustFmApp {
                             });
                         });
                 }
+                Modal::NewFile { name } => {
+                    egui::Window::new("New File")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                        .show(ctx, |ui| {
+                            ui.label("File name:");
+                            let resp = ui.text_edit_singleline(name);
+                            resp.request_focus();
+                            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.horizontal(|ui| {
+                                if (ui.button("Create").clicked() || enter)
+                                    && !name.trim().is_empty()
+                                {
+                                    action =
+                                        Some(ModalAction::CreateFile(name.trim().to_owned()));
+                                    close_modal = true;
+                                }
+                                if ui.button("Cancel").clicked()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                {
+                                    close_modal = true;
+                                }
+                            });
+                        });
+                }
+                Modal::Properties {
+                    entry,
+                    stats,
+                    symlink_target,
+                } => {
+                    egui::Window::new("Properties")
+                        .collapsible(false)
+                        .resizable(false)
+                        .default_width(420.0)
+                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                        .show(ctx, |ui| {
+                            ui.strong(&entry.name);
+                            ui.separator();
+                            egui::Grid::new("props_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.weak("Location:");
+                                    ui.label(entry.path.display().to_string());
+                                    ui.end_row();
+
+                                    ui.weak("Type:");
+                                    ui.label(if entry.is_symlink {
+                                        "Symbolic Link"
+                                    } else if entry.is_dir {
+                                        "Directory"
+                                    } else {
+                                        "Regular File"
+                                    });
+                                    ui.end_row();
+
+                                    if let Some(target) = symlink_target {
+                                        ui.weak("Target:");
+                                        ui.monospace(target.display().to_string());
+                                        ui.end_row();
+                                    }
+
+                                    ui.weak("Size:");
+                                    if let Some(st) = stats {
+                                        ui.label(format!(
+                                            "{} ({} files, {} folders)",
+                                            format_size(st.total_bytes),
+                                            st.files,
+                                            st.dirs
+                                        ));
+                                    } else {
+                                        ui.label(format!(
+                                            "{} ({} bytes)",
+                                            format_size(entry.size),
+                                            entry.size
+                                        ));
+                                    }
+                                    ui.end_row();
+
+                                    ui.weak("Modified:");
+                                    ui.label(format_modified(entry.modified));
+                                    ui.end_row();
+
+                                    ui.weak("Permissions:");
+                                    ui.monospace(format!(
+                                        "{} (0o{:o})",
+                                        format_permissions(
+                                            entry.mode,
+                                            entry.is_dir,
+                                            entry.is_symlink
+                                        ),
+                                        entry.mode & 0o7777
+                                    ));
+                                    ui.end_row();
+                                });
+
+                            if !entry.is_dir && !entry.is_symlink {
+                                ui.add_space(6.0);
+                                let mut exec = (entry.mode & 0o111) != 0;
+                                if ui.checkbox(&mut exec, "Allow executing file as program (+x)").changed()
+                                    && let Ok(new_mode) = fs_ops::set_executable(&entry.path, exec)
+                                {
+                                    entry.mode = new_mode;
+                                    action = Some(ModalAction::RefreshAfterProps);
+                                }
+                            }
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Copy Path").clicked() {
+                                    ctx.copy_text(entry.path.display().to_string());
+                                }
+                                if ui.button("Close").clicked()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                {
+                                    close_modal = true;
+                                }
+                            });
+                        });
+                }
+                Modal::RecursiveSearch {
+                    query,
+                    results,
+                    searched,
+                    focus_next,
+                } => {
+                    let root = self.tabs[self.active_tab].current_dir.clone();
+                    let show_hidden = self.show_hidden;
+                    egui::Window::new(format!("Recursive Search — {}", root.display()))
+                        .collapsible(false)
+                        .resizable(true)
+                        .default_size([560.0, 400.0])
+                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                        .show(ctx, |ui| {
+                            ui.horizontal(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(query)
+                                        .desired_width(380.0)
+                                        .hint_text("Search files & folders in subfolders..."),
+                                );
+                                if *focus_next {
+                                    resp.request_focus();
+                                    *focus_next = false;
+                                }
+                                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if (ui.button("Search").clicked() || enter) && !query.trim().is_empty() {
+                                    *results = fs_ops::search_recursive(&root, query, show_hidden, 300);
+                                    *searched = true;
+                                }
+                            });
+                            ui.separator();
+                            if *searched {
+                                ui.weak(format!("{} match(es)", results.len()));
+                            }
+                            egui::ScrollArea::vertical()
+                                .max_height(280.0)
+                                .show(ui, |ui| {
+                                    for item in results.iter() {
+                                        let rel = item
+                                            .path
+                                            .strip_prefix(&root)
+                                            .unwrap_or(&item.path)
+                                            .display()
+                                            .to_string();
+                                        let label = if item.is_dir {
+                                            format!("[DIR] {rel}")
+                                        } else {
+                                            rel
+                                        };
+                                        if ui.selectable_label(false, label).clicked() {
+                                            action = Some(ModalAction::JumpToSearchHit(item.path.clone()));
+                                            close_modal = true;
+                                        }
+                                    }
+                                });
+                            ui.horizontal(|ui| {
+                                if ui.button("Close").clicked()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                {
+                                    close_modal = true;
+                                }
+                            });
+                        });
+                }
+                Modal::ShortcutsHelp => {
+                    egui::Window::new("Keyboard & Mouse Shortcuts")
+                        .collapsible(false)
+                        .resizable(false)
+                        .default_width(540.0)
+                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                        .show(ctx, |ui| {
+                            egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                                egui::Grid::new("shortcuts_grid")
+                                    .num_columns(2)
+                                    .striped(true)
+                                    .spacing([18.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for (keys, desc) in [
+                                            ("Ctrl+T / Ctrl+W / Ctrl+Shift+T", "New / Close / Reopen Closed Tab"),
+                                            ("Ctrl+Tab / Alt+1..9", "Cycle / Jump to Tab"),
+                                            ("Alt+Left / Alt+Right / Mouse 4,5", "Back / Forward"),
+                                            ("Backspace / Alt+Up / Alt+Home", "Parent folder / Home"),
+                                            ("Ctrl+L / Alt+D / F6", "Edit address bar"),
+                                            ("Ctrl+F or /  |  Ctrl+Shift+F", "Quick filter | Recursive search"),
+                                            ("Ctrl+1 / Ctrl+2 / Ctrl+Scroll", "List / Grid / Zoom thumbnails"),
+                                            ("Ctrl+H / Ctrl+B (F9) / Ctrl+P (F11)", "Hidden files / Sidebar / Preview"),
+                                            ("Ctrl+N / Ctrl+Alt+N", "New Folder / New Empty File"),
+                                            ("Ctrl+C / X / V / Ctrl+Shift+C", "Copy / Cut / Paste / Copy Path"),
+                                            ("Ctrl+Shift+D / F2 / Ctrl+Z", "Duplicate / Rename / Undo"),
+                                            ("Del / Shift+Del", "Move to Trash / Delete Forever"),
+                                            ("Ctrl+A / Ctrl+I / Shift+Arrows", "Select All / Invert / Extend Selection"),
+                                            ("Alt+Enter / Ctrl+D / F4", "Properties / Bookmark / Terminal Here"),
+                                            ("Middle-click folder / tab", "Open folder in New Tab / Close Tab"),
+                                            ("Ctrl+Shift+M / F5 / F1", "Switch Theme / Refresh / This Help"),
+                                        ] {
+                                            ui.monospace(keys);
+                                            ui.label(desc);
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                            ui.add_space(6.0);
+                            if ui.button("Close").clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                close_modal = true;
+                            }
+                        });
+                }
                 Modal::ConfirmPermanentDelete { targets } => {
                     egui::Window::new("Delete Permanently")
                         .collapsible(false)
@@ -2281,11 +3238,46 @@ impl RustFmApp {
                         Err(e) => self.status_msg = format!("Create folder failed: {e}"),
                     }
                 }
+                ModalAction::CreateFile(name) => {
+                    let path = self.tab().current_dir.join(&name);
+                    match fs_ops::create_empty_file(&path) {
+                        Ok(()) => {
+                            self.status_msg = format!("Created file {name}");
+                            self.reload_entries();
+                        }
+                        Err(e) => self.status_msg = format!("Create file failed: {e}"),
+                    }
+                }
+                ModalAction::RefreshAfterProps => {
+                    self.reload_entries();
+                }
+                ModalAction::JumpToSearchHit(path) => {
+                    if path.is_dir() {
+                        self.navigate_to(path, true);
+                    } else if let Some(parent) = path.parent() {
+                        self.navigate_to(parent.to_path_buf(), true);
+                        let tab = self.tab_mut();
+                        tab.selected.clear();
+                        tab.selected.insert(path.clone());
+                        if let Some(idx) = tab.entries.iter().position(|e| e.path == path) {
+                            tab.last_selected_idx = Some(idx);
+                            self.scroll_to_selection = true;
+                        }
+                        self.request_preview_for(path);
+                    }
+                }
                 ModalAction::Rename { target, new_name } => {
                     if let Some(parent) = target.parent() {
                         let dst = parent.join(&new_name);
                         match fs::rename(&target, &dst) {
                             Ok(()) => {
+                                self.undo_stack.push(UndoAction::Rename {
+                                    from: target,
+                                    to: dst.clone(),
+                                });
+                                if self.undo_stack.len() > 25 {
+                                    self.undo_stack.remove(0);
+                                }
                                 self.status_msg = format!("Renamed to {new_name}");
                                 let tab = self.tab_mut();
                                 tab.selected.clear();
@@ -2321,23 +3313,44 @@ impl RustFmApp {
 
 #[derive(Default)]
 struct ShortcutActions {
+    shift_held: bool,
     new_tab: bool,
+    reopen_tab: bool,
     close_tab: bool,
     cycle_tab: Option<bool>,
+    jump_tab: Option<usize>,
     view_mode: Option<ViewMode>,
     edit_path: bool,
+    focus_filter: bool,
+    recursive_search: bool,
     toggle_hidden: bool,
     new_folder: bool,
+    new_file: bool,
     copy: bool,
+    copy_path: bool,
     cut: bool,
     paste: bool,
     select_all: bool,
+    invert_selection: bool,
+    duplicate: bool,
+    bookmark: bool,
+    undo: bool,
+    toggle_sidebar: bool,
+    toggle_preview: bool,
+    cycle_theme: bool,
+    open_terminal: bool,
+    shortcuts_help: bool,
+    zoom_delta: f32,
+    zoom_reset: bool,
     refresh: bool,
     rename: bool,
     delete: Option<bool>,
     back: bool,
     forward: bool,
     up: bool,
+    go_home: bool,
+    escape: bool,
+    properties: bool,
     arrow_left: bool,
     arrow_right: bool,
     arrow_down: bool,
@@ -2356,16 +3369,23 @@ enum ContextAction {
     Copy(usize),
     Cut(usize),
     Paste,
+    Duplicate(usize),
     Rename(FileEntry),
     CopyPath(PathBuf),
+    Compress(usize),
+    Extract(PathBuf),
+    Properties(FileEntry),
     Trash(usize),
     PermanentDelete(usize),
 }
 
 enum ModalAction {
     CreateFolder(String),
+    CreateFile(String),
     Rename { target: PathBuf, new_name: String },
     PermanentDelete(Vec<PathBuf>),
+    RefreshAfterProps,
+    JumpToSearchHit(PathBuf),
 }
 
 fn render_entry_context_menu(
@@ -2401,13 +3421,29 @@ fn render_entry_context_menu(
         *ctx_action = Some(ContextAction::Paste);
         ui.close();
     }
+    if ui.button("Duplicate (Ctrl+Shift+D)").clicked() {
+        *ctx_action = Some(ContextAction::Duplicate(idx));
+        ui.close();
+    }
     ui.separator();
     if ui.button("Rename (F2)").clicked() {
         *ctx_action = Some(ContextAction::Rename(entry.clone()));
         ui.close();
     }
-    if ui.button("Copy Path").clicked() {
+    if ui.button("Copy Path (Ctrl+Shift+C)").clicked() {
         *ctx_action = Some(ContextAction::CopyPath(entry.path.clone()));
+        ui.close();
+    }
+    if ui.button("Compress to .tar.gz").clicked() {
+        *ctx_action = Some(ContextAction::Compress(idx));
+        ui.close();
+    }
+    if !entry.is_dir && fs_ops::is_extractable_archive(&entry.path) && ui.button("Extract Here").clicked() {
+        *ctx_action = Some(ContextAction::Extract(entry.path.clone()));
+        ui.close();
+    }
+    if ui.button("Properties (Alt+Enter)").clicked() {
+        *ctx_action = Some(ContextAction::Properties(entry.clone()));
         ui.close();
     }
     ui.separator();
@@ -2477,13 +3513,15 @@ impl eframe::App for RustFmApp {
                 self.render_status_bar(ui);
             });
 
-        egui::Panel::left("sidebar")
-            .resizable(true)
-            .default_size(190.0)
-            .size_range(135.0..=300.0)
-            .show(ui, |ui| {
-                self.render_sidebar(ui);
-            });
+        if self.show_sidebar {
+            egui::Panel::left("sidebar")
+                .resizable(true)
+                .default_size(200.0)
+                .size_range(140.0..=320.0)
+                .show(ui, |ui| {
+                    self.render_sidebar(ui);
+                });
+        }
 
         if self.show_preview {
             egui::Panel::right("preview_pane")
@@ -2495,9 +3533,61 @@ impl eframe::App for RustFmApp {
                 });
         }
 
-        egui::CentralPanel::default().show(ui, |ui| match self.view_mode {
+        let central_resp = egui::CentralPanel::default().show(ui, |ui| match self.view_mode {
             ViewMode::List => self.render_file_list(ui),
             ViewMode::Grid => self.render_thumbnail_grid(ui),
+        });
+        let has_clip = self.clipboard.is_some();
+        central_resp.response.context_menu(|ui| {
+            if ui.button("New Folder (Ctrl+N)").clicked() {
+                self.modal = Some(Modal::NewFolder {
+                    name: String::new(),
+                });
+                ui.close();
+            }
+            if ui.button("New File (Ctrl+Alt+N)").clicked() {
+                self.modal = Some(Modal::NewFile {
+                    name: String::new(),
+                });
+                ui.close();
+            }
+            if has_clip && ui.button("Paste (Ctrl+V)").clicked() {
+                self.paste_clipboard();
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Open Terminal Here (F4)").clicked() {
+                self.open_terminal_here();
+                ui.close();
+            }
+            if ui.button("Recursive Search (Ctrl+Shift+F)").clicked() {
+                self.modal = Some(Modal::RecursiveSearch {
+                    query: String::new(),
+                    results: Vec::new(),
+                    searched: false,
+                    focus_next: true,
+                });
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Select All (Ctrl+A)").clicked() {
+                let tab = self.tab_mut();
+                tab.selected = tab.entries.iter().map(|e| e.path.clone()).collect();
+                ui.close();
+            }
+            if ui.button("Invert Selection (Ctrl+I)").clicked() {
+                self.invert_selection();
+                ui.close();
+            }
+            if ui.button("Bookmark Folder (Ctrl+D)").clicked() {
+                self.toggle_bookmark_current();
+                ui.close();
+            }
+            if ui.button("Refresh (F5)").clicked() {
+                self.reload_entries();
+                self.drive_worker.refresh();
+                ui.close();
+            }
         });
 
         self.render_drag_overlays(&ctx);
