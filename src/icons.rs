@@ -49,6 +49,13 @@ pub enum UiIcon {
     CustomAction,
     DefaultApps,
     Settings,
+    Pin,
+    MoreVert,
+    ChevronDown,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
+    Close,
 }
 
 pub fn classify_file(
@@ -797,6 +804,147 @@ pub fn paint_ui_icon(
                 painter.line_segment([c + dir * r_ring, c + dir * r_outer], stroke);
             }
         }
+        UiIcon::Pin => {
+            // Material pushpin: top cap, tapered body, shoulder bar, needle tip
+            let top_y = r.min.y + r.height() * 0.12;
+            let mid_y = r.min.y + r.height() * 0.58;
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - r.width() * 0.24, top_y),
+                    egui::pos2(c.x + r.width() * 0.24, top_y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - r.width() * 0.16, top_y),
+                    egui::pos2(c.x - r.width() * 0.28, mid_y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + r.width() * 0.16, top_y),
+                    egui::pos2(c.x + r.width() * 0.28, mid_y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - r.width() * 0.36, mid_y),
+                    egui::pos2(c.x + r.width() * 0.36, mid_y),
+                ],
+                stroke,
+            );
+            painter.line_segment([egui::pos2(c.x, mid_y), egui::pos2(c.x, r.max.y)], stroke);
+        }
+        UiIcon::MoreVert => {
+            // 3 vertical Material overflow dots
+            let dot_r = (r.width().min(r.height()) * 0.11).max(1.5);
+            for frac in [0.20, 0.50, 0.80] {
+                painter.circle_filled(
+                    egui::pos2(c.x, r.min.y + r.height() * frac),
+                    dot_r,
+                    color,
+                );
+            }
+        }
+        UiIcon::ChevronDown => {
+            // Crisp downward Material chevron
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x + r.width() * 0.16, c.y - r.height() * 0.14),
+                    egui::pos2(c.x, c.y + r.height() * 0.20),
+                    egui::pos2(r.max.x - r.width() * 0.16, c.y - r.height() * 0.14),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::ZoomIn => {
+            let rad = r.width().min(r.height()) * 0.32;
+            let lens_c = egui::pos2(r.min.x + r.width() * 0.42, r.min.y + r.height() * 0.42);
+            painter.circle_stroke(lens_c, rad, stroke);
+            painter.line_segment(
+                [
+                    lens_c + egui::vec2(rad * 0.72, rad * 0.72),
+                    egui::pos2(r.max.x, r.max.y),
+                ],
+                stroke,
+            );
+            let arm = rad * 0.48;
+            painter.line_segment(
+                [egui::pos2(lens_c.x - arm, lens_c.y), egui::pos2(lens_c.x + arm, lens_c.y)],
+                thin_stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(lens_c.x, lens_c.y - arm), egui::pos2(lens_c.x, lens_c.y + arm)],
+                thin_stroke,
+            );
+        }
+        UiIcon::ZoomOut => {
+            let rad = r.width().min(r.height()) * 0.32;
+            let lens_c = egui::pos2(r.min.x + r.width() * 0.42, r.min.y + r.height() * 0.42);
+            painter.circle_stroke(lens_c, rad, stroke);
+            painter.line_segment(
+                [
+                    lens_c + egui::vec2(rad * 0.72, rad * 0.72),
+                    egui::pos2(r.max.x, r.max.y),
+                ],
+                stroke,
+            );
+            let arm = rad * 0.48;
+            painter.line_segment(
+                [egui::pos2(lens_c.x - arm, lens_c.y), egui::pos2(lens_c.x + arm, lens_c.y)],
+                thin_stroke,
+            );
+        }
+        UiIcon::ResetZoom => {
+            // Fit-to-frame 4 corner brackets with center dot
+            let arm = r.width().min(r.height()) * 0.28;
+            // Top-left
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x, r.min.y + arm),
+                    r.left_top(),
+                    egui::pos2(r.min.x + arm, r.min.y),
+                ],
+                stroke,
+            ));
+            // Top-right
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.max.x - arm, r.min.y),
+                    r.right_top(),
+                    egui::pos2(r.max.x, r.min.y + arm),
+                ],
+                stroke,
+            ));
+            // Bottom-left
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x, r.max.y - arm),
+                    r.left_bottom(),
+                    egui::pos2(r.min.x + arm, r.max.y),
+                ],
+                stroke,
+            ));
+            // Bottom-right
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.max.x - arm, r.max.y),
+                    r.right_bottom(),
+                    egui::pos2(r.max.x, r.max.y - arm),
+                ],
+                stroke,
+            ));
+            painter.circle_filled(c, 1.6, color);
+        }
+        UiIcon::Close => {
+            let inset = r.width().min(r.height()) * 0.14;
+            let cr = r.shrink(inset);
+            painter.line_segment([cr.left_top(), cr.right_bottom()], stroke);
+            painter.line_segment([cr.right_top(), cr.left_bottom()], stroke);
+        }
     }
 }
 
@@ -869,8 +1017,15 @@ mod tests {
             UiIcon::CustomAction,
             UiIcon::DefaultApps,
             UiIcon::Settings,
+            UiIcon::Pin,
+            UiIcon::MoreVert,
+            UiIcon::ChevronDown,
+            UiIcon::ZoomIn,
+            UiIcon::ZoomOut,
+            UiIcon::ResetZoom,
+            UiIcon::Close,
         ];
-        assert_eq!(icons.len(), 29);
+        assert_eq!(icons.len(), 36);
         for i in 0..icons.len() {
             for j in (i + 1)..icons.len() {
                 assert_ne!(icons[i], icons[j]);

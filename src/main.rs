@@ -3,6 +3,7 @@ mod archives;
 mod bulk_rename;
 mod content_search;
 mod custom_actions;
+mod dir_loader;
 mod drives;
 mod fs_ops;
 mod git_status;

@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_THUMB_FILE_BYTES: u64 = 25 * 1024 * 1024;
-const THUMB_DIM: u32 = 128;
-const THUMB_WORKERS: usize = 2;
+const THUMB_DIM: u32 = 256;
+const THUMB_WORKERS: usize = 3;
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const FAIL_APP_DIR: &str = "rust-fm";
 
@@ -48,6 +48,7 @@ pub enum ThumbResult {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+        duration: Option<String>,
     },
     Failed {
         path: PathBuf,
@@ -85,7 +86,7 @@ impl ThumbnailWorker {
         ));
         let (res_tx, res_rx) = mpsc::channel::<ThumbResult>();
 
-        let cache_dir = freedesktop_normal_cache_dir();
+        let cache_dir = freedesktop_large_cache_dir();
         let fail_dir = freedesktop_fail_cache_dir();
         if let Some(dir) = &cache_dir {
             let _ = ensure_dir_0700(dir);
@@ -152,6 +153,16 @@ impl ThumbnailWorker {
         }
     }
 
+    /// Enqueues a low-priority prefetch request at the bottom of the LIFO queue so
+    /// visible tiles requested via `request()` always take priority.
+    pub fn request_prefetch(&self, path: PathBuf, modified: Option<SystemTime>) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut state) = lock.lock() {
+            enqueue_prefetch(&mut state.pending, ThumbRequest { path, modified });
+            cvar.notify_one();
+        }
+    }
+
     pub fn drain(&self) -> Vec<ThumbResult> {
         let mut out = Vec::new();
         while let Ok(item) = self.rx.try_recv() {
@@ -164,6 +175,13 @@ impl ThumbnailWorker {
 fn enqueue_dedup(pending: &mut Vec<ThumbRequest>, req: ThumbRequest) {
     pending.retain(|queued| queued.path != req.path);
     pending.push(req);
+}
+
+fn enqueue_prefetch(pending: &mut Vec<ThumbRequest>, req: ThumbRequest) {
+    if pending.iter().any(|queued| queued.path == req.path) {
+        return;
+    }
+    pending.insert(0, req);
 }
 
 pub fn is_thumbnailable_image(path: &Path) -> bool {
@@ -483,7 +501,54 @@ fn render_folder_icon(size: u32) -> image::RgbaImage {
     img
 }
 
+/// Formats a video duration in seconds as `M:SS` (e.g. `0:05`, `2:14`) or `H:MM:SS` (`1:05:09`).
+pub fn format_video_duration(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Probes formatted video duration via `ffprobe` for video thumbnail duration pills.
+pub fn probe_video_duration(path: &Path) -> Option<String> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let secs = text.trim().parse::<f64>().ok()?;
+    if secs.is_finite() && secs >= 0.0 {
+        Some(format_video_duration(secs))
+    } else {
+        None
+    }
+}
+
+/// Returns `$XDG_CACHE_HOME/thumbnails/large` (256px) per the Freedesktop Thumbnail Managing Standard.
+pub fn freedesktop_large_cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|d| d.join("thumbnails").join("large"))
+}
+
 /// Returns `$XDG_CACHE_HOME/thumbnails/normal` per the Freedesktop Thumbnail Managing Standard.
+#[allow(dead_code)]
 pub fn freedesktop_normal_cache_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|d| d.join("thumbnails").join("normal"))
 }
@@ -868,6 +933,8 @@ fn generate_or_load_thumb(
         && is_cache_fresh_bytes(&bytes, cache_meta.modified().ok(), src_mtime)
         && let Ok(img) = image::load_from_memory(&bytes)
     {
+        let duration = read_png_text_chunks(&bytes)
+            .and_then(|chunks| png_text_value(&chunks, "Thumb::VideoDuration").map(str::to_owned));
         let rgba = img.to_rgba8();
         let (width, height) = rgba.dimensions();
         return ThumbResult::Ready {
@@ -875,6 +942,7 @@ fn generate_or_load_thumb(
             width,
             height,
             rgba: rgba.into_raw(),
+            duration,
         };
     }
 
@@ -888,6 +956,7 @@ fn generate_or_load_thumb(
     }
 
     // Cache miss: render folder icon, extract video/pdf/svg, or decode source image.
+    let mut duration: Option<String> = None;
     let rgba = if is_dir {
         render_folder_icon(THUMB_DIM)
     } else if is_video {
@@ -899,6 +968,7 @@ fn generate_or_load_thumb(
                 path: path.to_path_buf(),
             };
         };
+        duration = probe_video_duration(path);
         frame
     } else if is_pdf {
         let Some(page) = extract_pdf_page(path, THUMB_DIM) else {
@@ -929,7 +999,12 @@ fn generate_or_load_thumb(
                 path: path.to_path_buf(),
             };
         };
-        img.thumbnail(THUMB_DIM, THUMB_DIM).to_rgba8()
+        let resized = if img.width() > THUMB_DIM || img.height() > THUMB_DIM {
+            img.thumbnail(THUMB_DIM, THUMB_DIM)
+        } else {
+            img
+        };
+        resized.to_rgba8()
     };
     let (width, height) = rgba.dimensions();
 
@@ -946,6 +1021,9 @@ fn generate_or_load_thumb(
                 entries.push(("Thumb::MTime", m.as_str()));
             }
             entries.push(("Thumb::Size", size_str.as_str()));
+            if let Some(d) = &duration {
+                entries.push(("Thumb::VideoDuration", d.as_str()));
+            }
 
             if let Some(injected) = inject_png_text_chunks(&png_bytes, &entries) {
                 let _ = write_bytes_atomic_0600(cp, &injected);
@@ -962,6 +1040,7 @@ fn generate_or_load_thumb(
         width,
         height,
         rgba: rgba.into_raw(),
+        duration,
     }
 }
 
@@ -1128,7 +1207,7 @@ mod tests {
         let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
         let src_path = scratch.path.join("photo.png");
 
-        let red_png = make_solid_png_bytes(256, 128, [255, 0, 0, 255]);
+        let red_png = make_solid_png_bytes(512, 256, [255, 0, 0, 255]);
         fs::write(&src_path, &red_png).expect("write red source image");
 
         let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -1147,7 +1226,7 @@ mod tests {
                 rgba,
                 ..
             } => {
-                assert_eq!((width, height), (128, 64));
+                assert_eq!((width, height), (256, 128));
                 assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
             }
             ThumbResult::Failed { .. } => panic!("expected Ready thumbnail"),
@@ -1648,6 +1727,7 @@ mod tests {
                         width,
                         height,
                         rgba,
+                        ..
                     } => {
                         assert!(width > 0 && height > 0);
                         assert_eq!(rgba.len(), (width * height * 4) as usize);
@@ -1703,5 +1783,116 @@ startxref\n261\n%%EOF\n";
         let corrupt_pdf = scratch.path.join("broken.pdf");
         fs::write(&corrupt_pdf, b"not a valid pdf file").unwrap();
         assert!(extract_pdf_page(&corrupt_pdf, 128).is_none());
+    }
+
+    #[test]
+    fn formats_video_duration_and_caches_in_png_text_chunk() {
+        assert_eq!(format_video_duration(0.0), "0:00");
+        assert_eq!(format_video_duration(5.2), "0:05");
+        assert_eq!(format_video_duration(134.0), "2:14");
+        assert_eq!(format_video_duration(3909.0), "1:05:09");
+
+        let scratch = ScratchDir::new("video-duration-cache");
+        let large_dir = scratch.path.join("thumbnails").join("large");
+        let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
+        let vpath = scratch.path.join("clip_dur.mp4");
+        assert!(generate_test_video(
+            &vpath,
+            "5",
+            &["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        ));
+
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_030_000);
+        let res = generate_or_load_thumb(&vpath, Some(t1), Some(&large_dir), Some(&fail_dir));
+        match res {
+            ThumbResult::Ready {
+                width,
+                height,
+                duration,
+                ..
+            } => {
+                assert_eq!(width, 256);
+                assert!(height > 0 && height <= 256);
+                assert_eq!(duration.as_deref(), Some("0:05"));
+            }
+            ThumbResult::Failed { .. } => panic!("expected Ready video thumbnail"),
+        }
+
+        // Verify Thumb::VideoDuration chunk is persisted in cached PNG.
+        let cache_file = large_dir.join(thumbnail_cache_filename(&vpath));
+        let cached_bytes = fs::read(&cache_file).unwrap();
+        let chunks = read_png_text_chunks(&cached_bytes).unwrap();
+        assert_eq!(
+            png_text_value(&chunks, "Thumb::VideoDuration"),
+            Some("0:05")
+        );
+
+        // Overwrite source with corrupt bytes while keeping the same mtime:
+        // cache hit must still return "0:05" with zero ffprobe invocation.
+        fs::write(&vpath, b"corrupted").unwrap();
+        let hit = generate_or_load_thumb(&vpath, Some(t1), Some(&large_dir), Some(&fail_dir));
+        match hit {
+            ThumbResult::Ready { duration, .. } => {
+                assert_eq!(duration.as_deref(), Some("0:05"));
+            }
+            ThumbResult::Failed { .. } => panic!("expected cached Ready hit with duration"),
+        }
+    }
+
+    #[test]
+    fn request_prefetch_stays_below_visible_and_promotes_when_visible() {
+        let t1 = UNIX_EPOCH + Duration::from_secs(100);
+        let mut pending = Vec::new();
+
+        // Visible item A queued first.
+        enqueue_dedup(
+            &mut pending,
+            ThumbRequest {
+                path: PathBuf::from("/img/visible_a.png"),
+                modified: Some(t1),
+            },
+        );
+        // Prefetch items B and C queued at bottom (low priority).
+        enqueue_prefetch(
+            &mut pending,
+            ThumbRequest {
+                path: PathBuf::from("/img/prefetch_b.png"),
+                modified: Some(t1),
+            },
+        );
+        enqueue_prefetch(
+            &mut pending,
+            ThumbRequest {
+                path: PathBuf::from("/img/prefetch_c.png"),
+                modified: Some(t1),
+            },
+        );
+        // Prefetching an already-visible item must NOT demote it.
+        enqueue_prefetch(
+            &mut pending,
+            ThumbRequest {
+                path: PathBuf::from("/img/visible_a.png"),
+                modified: Some(t1),
+            },
+        );
+
+        // Top of LIFO stack must still be visible_a.
+        assert_eq!(
+            pending.last().map(|r| r.path.as_path()),
+            Some(Path::new("/img/visible_a.png"))
+        );
+
+        // Promoting prefetch_b to visible moves it to the top.
+        enqueue_dedup(
+            &mut pending,
+            ThumbRequest {
+                path: PathBuf::from("/img/prefetch_b.png"),
+                modified: Some(t1),
+            },
+        );
+        assert_eq!(pending.pop().unwrap().path, PathBuf::from("/img/prefetch_b.png"));
+        assert_eq!(pending.pop().unwrap().path, PathBuf::from("/img/visible_a.png"));
+        assert_eq!(pending.pop().unwrap().path, PathBuf::from("/img/prefetch_c.png"));
+        assert!(pending.is_empty());
     }
 }

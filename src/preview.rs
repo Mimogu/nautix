@@ -2,14 +2,19 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_IMAGE_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_PREVIEW_DIM: u32 = 1024;
 const MAX_DIR_PREVIEW_COUNT: usize = 10_000;
+const PDF_PREVIEW_DPI: u32 = 140;
+
+static PDF_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VideoMeta {
@@ -19,6 +24,24 @@ pub struct VideoMeta {
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
     pub fps: Option<f32>,
+    pub bitrate: Option<u64>,
+}
+
+impl VideoMeta {
+    pub fn formatted_resolution(&self) -> Option<String> {
+        Some(format!("{}x{}", self.width?, self.height?))
+    }
+
+    pub fn formatted_bitrate(&self) -> Option<String> {
+        let bps = self.bitrate?;
+        if bps >= 1_000_000 {
+            Some(format!("{:.1} Mbps", bps as f64 / 1_000_000.0))
+        } else if bps >= 1_000 {
+            Some(format!("{} kbps", bps / 1_000))
+        } else {
+            Some(format!("{bps} bps"))
+        }
+    }
 }
 
 pub fn format_duration(secs: f64) -> String {
@@ -40,7 +63,7 @@ pub fn probe_video_meta(path: &Path) -> Option<VideoMeta> {
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=codec_type,codec_name,width,height,r_frame_rate",
+            "format=duration,bit_rate:stream=codec_type,codec_name,width,height,r_frame_rate",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -134,6 +157,13 @@ pub fn probe_video_meta(path: &Path) -> Option<VideoMeta> {
                     }
                 }
             }
+            "bit_rate" => {
+                if let Ok(b) = v.parse::<u64>()
+                    && b > 0
+                {
+                    meta.bitrate = Some(b);
+                }
+            }
             "duration" => {
                 if !cur_stream_type.is_empty() {
                     flush_stream(
@@ -178,6 +208,7 @@ pub struct PreviewRequest {
     pub generation: u64,
     pub path: PathBuf,
     pub max_text_bytes: usize,
+    pub pdf_page: Option<usize>,
 }
 
 pub struct PreviewResponse {
@@ -196,6 +227,13 @@ pub enum PreviewData {
         height: u32,
         rgba: Vec<u8>,
         video_meta: Option<VideoMeta>,
+    },
+    Pdf {
+        page: usize,
+        total_pages: usize,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
     },
     Binary { reason: String },
     Error(String),
@@ -219,7 +257,11 @@ impl PreviewWorker {
                     while let Ok(newer) = req_rx.try_recv() {
                         latest = newer;
                     }
-                    let data = load_preview_with_limit(&latest.path, latest.max_text_bytes);
+                    let data = load_preview_with_limit(
+                        &latest.path,
+                        latest.max_text_bytes,
+                        latest.pdf_page,
+                    );
                     let _ = res_tx.send(PreviewResponse {
                         generation: latest.generation,
                         path: latest.path,
@@ -246,6 +288,22 @@ impl PreviewWorker {
             generation,
             path,
             max_text_bytes: max_text_bytes.clamp(8 * 1024, 1024 * 1024),
+            pdf_page: None,
+        });
+    }
+
+    pub fn request_pdf_page(
+        &self,
+        generation: u64,
+        path: PathBuf,
+        page: usize,
+        max_bytes: usize,
+    ) {
+        let _ = self.tx.send(PreviewRequest {
+            generation,
+            path,
+            max_text_bytes: max_bytes.clamp(8 * 1024, 1024 * 1024),
+            pdf_page: Some(page.max(1)),
         });
     }
 
@@ -260,10 +318,84 @@ impl PreviewWorker {
 
 #[cfg(test)]
 fn load_preview(path: &Path) -> PreviewData {
-    load_preview_with_limit(path, MAX_TEXT_BYTES)
+    load_preview_with_limit(path, MAX_TEXT_BYTES, None)
 }
 
-fn load_preview_with_limit(path: &Path, max_text_bytes: usize) -> PreviewData {
+/// Returns total page count of a PDF document via `pdfinfo`.
+pub fn probe_pdf_page_count(path: &Path) -> Option<usize> {
+    let output = Command::new("pdfinfo")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Pages:")
+            && let Ok(n) = rest.trim().parse::<usize>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Renders a specific 1-indexed page of a PDF document at `dpi` via `pdftoppm`.
+pub fn render_pdf_page(path: &Path, page: usize, dpi: u32) -> Option<image::RgbaImage> {
+    let page = page.max(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PDF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let prefix = std::env::temp_dir().join(format!(
+        "rust-fm-pdf-preview-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    let png_path = prefix.with_extension("png");
+    let page_str = page.to_string();
+
+    let status = Command::new("pdftoppm")
+        .args(["-png", "-f", &page_str, "-l", &page_str, "-r"])
+        .arg(dpi.to_string())
+        .arg("-singlefile")
+        .arg(path)
+        .arg(&prefix)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok();
+
+    let bytes = if status.is_some_and(|s| s.success()) {
+        fs::read(&png_path).ok()
+    } else {
+        None
+    };
+    let _ = fs::remove_file(&png_path);
+
+    let bytes = bytes?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(&bytes).ok()?;
+    let resized = if img.width() > MAX_PREVIEW_DIM || img.height() > MAX_PREVIEW_DIM {
+        img.thumbnail(MAX_PREVIEW_DIM, MAX_PREVIEW_DIM)
+    } else {
+        img
+    };
+    Some(resized.to_rgba8())
+}
+
+fn load_preview_with_limit(
+    path: &Path,
+    max_text_bytes: usize,
+    pdf_page: Option<usize>,
+) -> PreviewData {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) => return PreviewData::Error(format!("Cannot inspect file: {e}")),
@@ -310,13 +442,23 @@ fn load_preview_with_limit(path: &Path, max_text_bytes: usize) -> PreviewData {
     }
 
     if crate::thumbs::is_thumbnailable_pdf(path) {
-        if let Some(rgba) = crate::thumbs::extract_pdf_page(path, 640) {
+        let total_pages = probe_pdf_page_count(path).unwrap_or(1).max(1);
+        let page = pdf_page.unwrap_or(1).clamp(1, total_pages);
+        let rendered = render_pdf_page(path, page, PDF_PREVIEW_DPI).or_else(|| {
+            if page == 1 {
+                crate::thumbs::extract_pdf_page(path, 640)
+            } else {
+                None
+            }
+        });
+        if let Some(rgba) = rendered {
             let (width, height) = rgba.dimensions();
-            return PreviewData::Image {
+            return PreviewData::Pdf {
+                page,
+                total_pages,
                 width,
                 height,
                 rgba: rgba.into_raw(),
-                video_meta: None,
             };
         }
         return PreviewData::Binary {
@@ -447,6 +589,660 @@ fn load_text_preview(path: &Path, file_len: u64, max_text_bytes: usize) -> Previ
 
     let content = String::from_utf8_lossy(&buf).into_owned();
     PreviewData::Text { content, truncated }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency per-line code syntax highlighter
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntaxKind {
+    Plain,
+    Keyword,
+    StringLit,
+    Comment,
+    Number,
+    TypeName,
+    Function,
+    MacroOrAttr,
+}
+
+pub fn is_code_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "py"
+            | "pyi"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "hh"
+            | "go"
+            | "json"
+            | "jsonc"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "html"
+            | "htm"
+            | "xml"
+            | "svg"
+            | "css"
+            | "scss"
+            | "sql"
+            | "md"
+            | "markdown"
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Rust,
+    Python,
+    JsTs,
+    CCpp,
+    Go,
+    Json,
+    Toml,
+    Yaml,
+    Shell,
+    Html,
+    Css,
+    Sql,
+    Markdown,
+    Other,
+}
+
+fn lang_from_ext(ext: &str) -> Lang {
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "rs" => Lang::Rust,
+        "py" | "pyi" => Lang::Python,
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => Lang::JsTs,
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => Lang::CCpp,
+        "go" => Lang::Go,
+        "json" | "jsonc" => Lang::Json,
+        "toml" => Lang::Toml,
+        "yaml" | "yml" => Lang::Yaml,
+        "sh" | "bash" | "zsh" | "fish" => Lang::Shell,
+        "html" | "htm" | "xml" | "svg" => Lang::Html,
+        "css" | "scss" => Lang::Css,
+        "sql" => Lang::Sql,
+        "md" | "markdown" => Lang::Markdown,
+        _ => Lang::Other,
+    }
+}
+
+fn push_tok(out: &mut Vec<(SyntaxKind, String)>, kind: SyntaxKind, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some((prev_kind, prev_text)) = out.last_mut()
+        && *prev_kind == kind
+    {
+        prev_text.push_str(text);
+        return;
+    }
+    out.push((kind, text.to_owned()));
+}
+
+pub fn highlight_line(ext: &str, line: &str) -> Vec<(SyntaxKind, String)> {
+    let lang = lang_from_ext(ext);
+    if line.is_empty() {
+        return Vec::new();
+    }
+    if lang == Lang::Other {
+        return vec![(SyntaxKind::Plain, line.to_owned())];
+    }
+
+    let trimmed = line.trim_start();
+    let indent_len = line.len() - trimmed.len();
+    let mut out = Vec::new();
+
+    // Whole-line / prefix constructs.
+    match lang {
+        Lang::Markdown => {
+            if trimmed.starts_with('#') {
+                push_tok(&mut out, SyntaxKind::Plain, &line[..indent_len]);
+                push_tok(&mut out, SyntaxKind::Keyword, trimmed);
+                return out;
+            }
+            if trimmed.starts_with('>') {
+                push_tok(&mut out, SyntaxKind::Plain, &line[..indent_len]);
+                push_tok(&mut out, SyntaxKind::Comment, trimmed);
+                return out;
+            }
+        }
+        Lang::Rust if trimmed.starts_with("#[") || trimmed.starts_with("#![") => {
+            push_tok(&mut out, SyntaxKind::Plain, &line[..indent_len]);
+            push_tok(&mut out, SyntaxKind::MacroOrAttr, trimmed);
+            return out;
+        }
+        Lang::CCpp if trimmed.starts_with('#') => {
+            push_tok(&mut out, SyntaxKind::Plain, &line[..indent_len]);
+            push_tok(&mut out, SyntaxKind::MacroOrAttr, trimmed);
+            return out;
+        }
+        Lang::Toml if trimmed.starts_with('[') => {
+            push_tok(&mut out, SyntaxKind::Plain, &line[..indent_len]);
+            if let Some(comment_idx) = trimmed.find('#') {
+                push_tok(&mut out, SyntaxKind::MacroOrAttr, &trimmed[..comment_idx]);
+                push_tok(&mut out, SyntaxKind::Comment, &trimmed[comment_idx..]);
+            } else {
+                push_tok(&mut out, SyntaxKind::MacroOrAttr, trimmed);
+            }
+            return out;
+        }
+        _ => {}
+    }
+
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let rest = &line[i..];
+
+        // Line comments.
+        if (matches!(lang, Lang::Rust | Lang::JsTs | Lang::CCpp | Lang::Go | Lang::Json)
+            && rest.starts_with("//"))
+            || (matches!(lang, Lang::Python | Lang::Toml | Lang::Yaml | Lang::Shell)
+                && rest.starts_with('#'))
+            || (lang == Lang::Sql && rest.starts_with("--"))
+        {
+            push_tok(&mut out, SyntaxKind::Comment, rest);
+            break;
+        }
+
+        // Inline block comments /* ... */ or HTML <!-- ... -->.
+        if matches!(lang, Lang::Rust | Lang::JsTs | Lang::CCpp | Lang::Go | Lang::Css)
+            && rest.starts_with("/*")
+        {
+            let end = rest[2..]
+                .find("*/")
+                .map(|p| i + 2 + p + 2)
+                .unwrap_or(len);
+            push_tok(&mut out, SyntaxKind::Comment, &line[i..end]);
+            i = end;
+            continue;
+        }
+        if lang == Lang::Html && rest.starts_with("<!--") {
+            let end = rest[4..]
+                .find("-->")
+                .map(|p| i + 4 + p + 3)
+                .unwrap_or(len);
+            push_tok(&mut out, SyntaxKind::Comment, &line[i..end]);
+            i = end;
+            continue;
+        }
+
+        let b = bytes[i];
+
+        // Decorators / CSS at-rules / Shell variables.
+        if matches!(lang, Lang::Python | Lang::JsTs | Lang::Css) && b == b'@' {
+            let mut end = i + 1;
+            while end < len && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.')) {
+                end += 1;
+            }
+            push_tok(&mut out, SyntaxKind::MacroOrAttr, &line[i..end]);
+            i = end;
+            continue;
+        }
+        if lang == Lang::Shell && b == b'$' {
+            let mut end = i + 1;
+            if end < len && bytes[end] == b'{' {
+                if let Some(close) = line[end..].find('}') {
+                    end += close + 1;
+                } else {
+                    end = len;
+                }
+            } else {
+                while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                    end += 1;
+                }
+            }
+            push_tok(&mut out, SyntaxKind::MacroOrAttr, &line[i..end]);
+            i = end;
+            continue;
+        }
+
+        // HTML tags.
+        if lang == Lang::Html && b == b'<' {
+            let mut end = i + 1;
+            if end < len && bytes[end] == b'/' {
+                end += 1;
+            }
+            while end < len && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b':')) {
+                end += 1;
+            }
+            if end > i + 1 {
+                push_tok(&mut out, SyntaxKind::Keyword, &line[i..end]);
+                i = end;
+                continue;
+            }
+        }
+
+        // String / char / backtick literals.
+        let is_quote = match lang {
+            Lang::Rust => b == b'"',
+            Lang::Sql => b == b'\'',
+            Lang::Markdown => b == b'`',
+            Lang::JsTs | Lang::Go => matches!(b, b'"' | b'\'' | b'`'),
+            _ => matches!(b, b'"' | b'\''),
+        };
+        if is_quote {
+            let quote = b;
+            let mut end = i + 1;
+            while end < len {
+                if bytes[end] == b'\\' && end + 1 < len {
+                    end += 2;
+                    continue;
+                }
+                if bytes[end] == quote {
+                    end += 1;
+                    break;
+                }
+                end += 1;
+            }
+            // In JSON, `"key":` is highlighted as a key (TypeName).
+            let kind = if lang == Lang::Json && line[end..].trim_start().starts_with(':') {
+                SyntaxKind::TypeName
+            } else {
+                SyntaxKind::StringLit
+            };
+            push_tok(&mut out, kind, &line[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Numbers.
+        if b.is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut end = i + 1;
+            while end < len
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'.' | b'_'))
+            {
+                end += 1;
+            }
+            push_tok(&mut out, SyntaxKind::Number, &line[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Identifiers, keywords, types, functions, macros, config keys.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let mut end = i + 1;
+            while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            let word = &line[i..end];
+            let after = &line[end..];
+
+            // Rust macro invocation `foo!`.
+            if lang == Lang::Rust && after.starts_with('!') && !after.starts_with("!=") {
+                push_tok(&mut out, SyntaxKind::MacroOrAttr, &line[i..end + 1]);
+                i = end + 1;
+                continue;
+            }
+
+            let kind = if (matches!(lang, Lang::Toml) && after.trim_start().starts_with('='))
+                || (matches!(lang, Lang::Yaml | Lang::Css) && after.trim_start().starts_with(':'))
+            {
+                SyntaxKind::TypeName
+            } else if is_keyword(lang, word) {
+                SyntaxKind::Keyword
+            } else if is_builtin_type(lang, word) {
+                SyntaxKind::TypeName
+            } else if after.trim_start().starts_with('(') {
+                SyntaxKind::Function
+            } else if matches!(lang, Lang::Rust | Lang::Python | Lang::JsTs | Lang::CCpp | Lang::Go)
+                && word.bytes().next().is_some_and(|c| c.is_ascii_uppercase())
+                && word.bytes().any(|c| c.is_ascii_lowercase())
+            {
+                SyntaxKind::TypeName
+            } else {
+                SyntaxKind::Plain
+            };
+            push_tok(&mut out, kind, word);
+            i = end;
+            continue;
+        }
+
+        // Advance by one full UTF-8 char.
+        let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+        push_tok(&mut out, SyntaxKind::Plain, &line[i..i + ch_len]);
+        i += ch_len;
+    }
+
+    out
+}
+
+fn is_keyword(lang: Lang, word: &str) -> bool {
+    match lang {
+        Lang::Rust => matches!(
+            word,
+            "as" | "async"
+                | "await"
+                | "break"
+                | "const"
+                | "continue"
+                | "crate"
+                | "dyn"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "self"
+                | "Self"
+                | "static"
+                | "struct"
+                | "super"
+                | "trait"
+                | "true"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
+        ),
+        Lang::Python => matches!(
+            word,
+            "and" | "as"
+                | "assert"
+                | "async"
+                | "await"
+                | "break"
+                | "class"
+                | "continue"
+                | "def"
+                | "del"
+                | "elif"
+                | "else"
+                | "except"
+                | "False"
+                | "finally"
+                | "for"
+                | "from"
+                | "global"
+                | "if"
+                | "import"
+                | "in"
+                | "is"
+                | "lambda"
+                | "None"
+                | "nonlocal"
+                | "not"
+                | "or"
+                | "pass"
+                | "raise"
+                | "return"
+                | "True"
+                | "try"
+                | "while"
+                | "with"
+                | "yield"
+        ),
+        Lang::JsTs => matches!(
+            word,
+            "async" | "await"
+                | "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "export"
+                | "extends"
+                | "false"
+                | "finally"
+                | "for"
+                | "from"
+                | "function"
+                | "if"
+                | "implements"
+                | "import"
+                | "in"
+                | "instanceof"
+                | "interface"
+                | "let"
+                | "new"
+                | "null"
+                | "of"
+                | "private"
+                | "protected"
+                | "public"
+                | "readonly"
+                | "return"
+                | "static"
+                | "super"
+                | "switch"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "type"
+                | "typeof"
+                | "undefined"
+                | "var"
+                | "void"
+                | "while"
+                | "yield"
+        ),
+        Lang::CCpp => matches!(
+            word,
+            "auto" | "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "constexpr"
+                | "continue"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "for"
+                | "if"
+                | "inline"
+                | "namespace"
+                | "new"
+                | "nullptr"
+                | "private"
+                | "protected"
+                | "public"
+                | "return"
+                | "sizeof"
+                | "static"
+                | "struct"
+                | "switch"
+                | "template"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "typedef"
+                | "typename"
+                | "union"
+                | "using"
+                | "virtual"
+                | "void"
+                | "volatile"
+                | "while"
+        ),
+        Lang::Go => matches!(
+            word,
+            "break" | "case"
+                | "chan"
+                | "const"
+                | "continue"
+                | "default"
+                | "defer"
+                | "else"
+                | "fallthrough"
+                | "false"
+                | "for"
+                | "func"
+                | "go"
+                | "goto"
+                | "if"
+                | "import"
+                | "interface"
+                | "map"
+                | "nil"
+                | "package"
+                | "range"
+                | "return"
+                | "select"
+                | "struct"
+                | "switch"
+                | "true"
+                | "type"
+                | "var"
+        ),
+        Lang::Json | Lang::Toml | Lang::Yaml => matches!(word, "true" | "false" | "null"),
+        Lang::Shell => matches!(
+            word,
+            "case" | "do"
+                | "done"
+                | "elif"
+                | "else"
+                | "esac"
+                | "exit"
+                | "export"
+                | "false"
+                | "fi"
+                | "for"
+                | "function"
+                | "if"
+                | "in"
+                | "local"
+                | "return"
+                | "set"
+                | "then"
+                | "true"
+                | "unset"
+                | "while"
+        ),
+        Lang::Sql => matches!(
+            word.to_ascii_uppercase().as_str(),
+            "SELECT"
+                | "FROM"
+                | "WHERE"
+                | "INSERT"
+                | "INTO"
+                | "VALUES"
+                | "UPDATE"
+                | "SET"
+                | "DELETE"
+                | "CREATE"
+                | "TABLE"
+                | "DROP"
+                | "ALTER"
+                | "JOIN"
+                | "LEFT"
+                | "RIGHT"
+                | "INNER"
+                | "OUTER"
+                | "ON"
+                | "AND"
+                | "OR"
+                | "NOT"
+                | "NULL"
+                | "AS"
+                | "ORDER"
+                | "BY"
+                | "GROUP"
+                | "HAVING"
+                | "LIMIT"
+                | "OFFSET"
+                | "DISTINCT"
+                | "UNION"
+                | "INDEX"
+                | "PRIMARY"
+                | "KEY"
+        ),
+        Lang::Html | Lang::Css | Lang::Markdown | Lang::Other => false,
+    }
+}
+
+fn is_builtin_type(lang: Lang, word: &str) -> bool {
+    match lang {
+        Lang::Rust => matches!(
+            word,
+            "bool" | "char"
+                | "str"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "f32"
+                | "f64"
+                | "String"
+                | "Vec"
+                | "Option"
+                | "Result"
+                | "Path"
+                | "PathBuf"
+        ),
+        Lang::CCpp => matches!(
+            word,
+            "bool" | "char" | "short" | "int" | "long" | "float" | "double" | "unsigned"
+                | "signed" | "size_t" | "uint8_t" | "uint32_t" | "uint64_t" | "int32_t" | "int64_t"
+        ),
+        Lang::Go => matches!(
+            word,
+            "bool" | "byte" | "error" | "float32" | "float64" | "int" | "int32" | "int64" | "rune"
+                | "string" | "uint" | "uint32" | "uint64"
+        ),
+        Lang::JsTs => matches!(word, "string" | "number" | "boolean" | "any" | "unknown" | "never"),
+        Lang::Python => matches!(word, "int" | "str" | "float" | "bool" | "list" | "dict" | "set" | "tuple"),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -613,8 +1409,11 @@ mod tests {
                 let vm = video_meta.expect("ffprobe should return video metadata");
                 assert_eq!(vm.width, Some(640));
                 assert_eq!(vm.height, Some(360));
+                assert_eq!(vm.formatted_resolution().as_deref(), Some("640x360"));
                 assert!(vm.duration_secs.is_some_and(|d| d > 0.5));
                 assert!(vm.video_codec.as_deref() == Some("h264"));
+                assert!(vm.bitrate.is_some_and(|b| b > 0));
+                assert!(vm.formatted_bitrate().is_some());
             }
             other => panic!("expected video Image preview, got {:?}", std::mem::discriminant(&other)),
         }
@@ -676,5 +1475,108 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(got_latest, "preview worker did not deliver latest generation 100");
+    }
+
+    #[test]
+    fn pdf_multipage_page1_and_page2_preview() {
+        let tmp = TempDir::new("pdf-multipage");
+        // Valid 2-page PDF with distinct page geometries:
+        // Page 1: landscape 240x120; Page 2: portrait 120x240.
+        let pdf_bytes = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 240 120] >> endobj\n\
+4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 120 240] >> endobj\n\
+xref\n0 5\n\
+0000000000 65535 f \n\
+0000000009 00000 n \n\
+0000000058 00000 n \n\
+0000000123 00000 n \n\
+0000000192 00000 n \n\
+trailer << /Size 5 /Root 1 0 R >>\n\
+startxref\n261\n%%EOF\n";
+        let pdf_path = tmp.path().join("two_page.pdf");
+        fs::write(&pdf_path, pdf_bytes).unwrap();
+
+        assert_eq!(probe_pdf_page_count(&pdf_path), Some(2));
+
+        match load_preview_with_limit(&pdf_path, MAX_TEXT_BYTES, Some(1)) {
+            PreviewData::Pdf {
+                page,
+                total_pages,
+                width,
+                height,
+                rgba,
+            } => {
+                assert_eq!(page, 1);
+                assert_eq!(total_pages, 2);
+                assert!(width > height, "page 1 should be landscape ({width}x{height})");
+                assert_eq!(rgba.len(), (width * height * 4) as usize);
+            }
+            other => panic!(
+                "expected Pdf preview for page 1, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        match load_preview_with_limit(&pdf_path, MAX_TEXT_BYTES, Some(2)) {
+            PreviewData::Pdf {
+                page,
+                total_pages,
+                width,
+                height,
+                rgba,
+            } => {
+                assert_eq!(page, 2);
+                assert_eq!(total_pages, 2);
+                assert!(height > width, "page 2 should be portrait ({width}x{height})");
+                assert_eq!(rgba.len(), (width * height * 4) as usize);
+            }
+            other => panic!(
+                "expected Pdf preview for page 2, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+    }
+
+    #[test]
+    fn syntax_highlighter_tokens_across_languages() {
+        assert!(is_code_extension(Path::new("main.rs")));
+        assert!(is_code_extension(Path::new("script.py")));
+        assert!(is_code_extension(Path::new("Cargo.toml")));
+        assert!(is_code_extension(Path::new("data.json")));
+        assert!(!is_code_extension(Path::new("notes.txt")));
+
+        // Rust: keyword, function, type, macro, string, number, comment
+        let rust_toks = highlight_line("rs", r#"pub fn demo(x: u32) { println!("hi"); // 42 }"#);
+        assert!(rust_toks.iter().any(|(k, t)| *k == SyntaxKind::Keyword && t == "pub"));
+        assert!(rust_toks.iter().any(|(k, t)| *k == SyntaxKind::Keyword && t == "fn"));
+        assert!(rust_toks.iter().any(|(k, t)| *k == SyntaxKind::Function && t == "demo"));
+        assert!(rust_toks.iter().any(|(k, t)| *k == SyntaxKind::TypeName && t == "u32"));
+        assert!(rust_toks.iter().any(|(k, t)| *k == SyntaxKind::MacroOrAttr && t == "println!"));
+        assert!(rust_toks.iter().any(|(k, t)| *k == SyntaxKind::StringLit && t == "\"hi\""));
+        assert!(rust_toks.iter().any(|(k, t)| *k == SyntaxKind::Comment && t.starts_with("//")));
+
+        // Python: keyword, function, number, string, comment
+        let py_toks = highlight_line("py", "def greet(n=3): return 'ok' # done");
+        assert!(py_toks.iter().any(|(k, t)| *k == SyntaxKind::Keyword && t == "def"));
+        assert!(py_toks.iter().any(|(k, t)| *k == SyntaxKind::Function && t == "greet"));
+        assert!(py_toks.iter().any(|(k, t)| *k == SyntaxKind::Number && t == "3"));
+        assert!(py_toks.iter().any(|(k, t)| *k == SyntaxKind::StringLit && t == "'ok'"));
+        assert!(py_toks.iter().any(|(k, t)| *k == SyntaxKind::Comment && t == "# done"));
+
+        // JSON: key (TypeName), string, number, boolean keyword
+        let json_toks = highlight_line("json", r#"  "enabled": true, "count": 42"#);
+        assert!(json_toks.iter().any(|(k, t)| *k == SyntaxKind::TypeName && t == "\"enabled\""));
+        assert!(json_toks.iter().any(|(k, t)| *k == SyntaxKind::Keyword && t == "true"));
+        assert!(json_toks.iter().any(|(k, t)| *k == SyntaxKind::Number && t == "42"));
+
+        // TOML: section header, key/value
+        let toml_hdr = highlight_line("toml", "[dependencies]");
+        assert_eq!(toml_hdr, vec![(SyntaxKind::MacroOrAttr, "[dependencies]".to_owned())]);
+        let toml_kv = highlight_line("toml", r#"edition = "2024" # rust"#);
+        assert!(toml_kv.iter().any(|(k, t)| *k == SyntaxKind::TypeName && t == "edition"));
+        assert!(toml_kv.iter().any(|(k, t)| *k == SyntaxKind::StringLit && t == "\"2024\""));
+        assert!(toml_kv.iter().any(|(k, t)| *k == SyntaxKind::Comment && t == "# rust"));
     }
 }

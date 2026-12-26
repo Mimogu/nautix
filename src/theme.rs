@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,24 +220,260 @@ pub fn palette(id: ThemeId) -> Palette {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontOption {
+    pub id: String,
+    pub label: String,
+    pub path: PathBuf,
+    pub bold_path: Option<PathBuf>,
+}
+
+fn find_first_font(dirs: &[PathBuf], filenames: &[&str]) -> Option<PathBuf> {
+    for dir in dirs {
+        for name in filenames {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn system_font_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local/share/fonts"));
+        dirs.push(home.join(".fonts"));
+    }
+    for d in [
+        "/usr/share/fonts/inter",
+        "/usr/share/fonts/TTF",
+        "/usr/share/fonts/OTF",
+        "/usr/share/fonts/Adwaita",
+        "/usr/share/fonts/cantarell",
+        "/usr/share/fonts/noto",
+        "/usr/share/fonts/OpenSans",
+        "/usr/share/fonts/open-sans",
+        "/usr/share/fonts/fira",
+        "/usr/share/fonts/roboto",
+        "/usr/share/fonts/ubuntu",
+        "/usr/share/fonts/liberation",
+        "/usr/share/fonts/dejavu",
+        "/usr/share/fonts/jetbrains-mono",
+        "/usr/share/fonts/truetype/inter",
+        "/usr/share/fonts/truetype/noto",
+        "/usr/share/fonts/truetype/roboto",
+        "/usr/share/fonts/truetype/ubuntu",
+        "/usr/share/fonts/truetype/dejavu",
+        "/usr/share/fonts/truetype/liberation",
+        "/usr/share/fonts/truetype/fira",
+        "/usr/share/fonts/truetype/hack",
+        "/usr/share/fonts/opentype/cantarell",
+        "/usr/share/fonts/opentype/fira",
+        "/usr/share/fonts/google-noto",
+        "/usr/share/fonts/cantarell",
+        "/usr/share/fonts",
+    ] {
+        let p = PathBuf::from(d);
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+/// Discovers installed Linux sans-serif and monospace fonts along with matching SemiBold/Bold faces.
+pub fn discover_system_fonts() -> (Vec<FontOption>, Vec<FontOption>) {
+    let search_dirs = system_font_search_dirs();
+
+    let sans_specs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "inter",
+            "Inter",
+            &["Inter-Regular.ttf", "Inter-Regular.otf", "InterVariable.ttf"],
+            &["Inter-SemiBold.ttf", "Inter-Medium.ttf", "Inter-Bold.ttf", "Inter-SemiBold.otf"],
+        ),
+        (
+            "adwaita-sans",
+            "Adwaita Sans",
+            &["AdwaitaSans-Regular.ttf"],
+            &["AdwaitaSans-SemiBold.ttf", "AdwaitaSans-Bold.ttf", "AdwaitaSans-Medium.ttf"],
+        ),
+        (
+            "cantarell",
+            "Cantarell",
+            &["Cantarell-Regular.otf", "Cantarell-Regular.ttf", "Cantarell-VF.otf"],
+            &["Cantarell-Bold.otf", "Cantarell-Bold.ttf"],
+        ),
+        (
+            "noto-sans",
+            "Noto Sans",
+            &["NotoSans-Regular.ttf"],
+            &["NotoSans-SemiBold.ttf", "NotoSans-Medium.ttf", "NotoSans-Bold.ttf"],
+        ),
+        (
+            "open-sans",
+            "Open Sans",
+            &["OpenSans-Regular.ttf"],
+            &["OpenSans-SemiBold.ttf", "OpenSans-Medium.ttf", "OpenSans-Bold.ttf"],
+        ),
+        (
+            "fira-sans",
+            "Fira Sans",
+            &["FiraSans-Regular.ttf", "FiraSans-Regular.otf"],
+            &["FiraSans-SemiBold.ttf", "FiraSans-Medium.ttf", "FiraSans-Bold.ttf", "FiraSans-SemiBold.otf"],
+        ),
+        (
+            "roboto",
+            "Roboto",
+            &["Roboto-Regular.ttf"],
+            &["Roboto-Medium.ttf", "Roboto-Bold.ttf"],
+        ),
+        (
+            "ubuntu",
+            "Ubuntu",
+            &["Ubuntu-Regular.ttf", "Ubuntu-R.ttf"],
+            &["Ubuntu-Medium.ttf", "Ubuntu-Bold.ttf", "Ubuntu-B.ttf"],
+        ),
+        (
+            "dejavu-sans",
+            "DejaVu Sans",
+            &["DejaVuSans.ttf"],
+            &["DejaVuSans-Bold.ttf"],
+        ),
+        (
+            "liberation-sans",
+            "Liberation Sans",
+            &["LiberationSans-Regular.ttf"],
+            &["LiberationSans-Bold.ttf"],
+        ),
+    ];
+
+    let mono_specs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "jetbrains-mono",
+            "JetBrains Mono",
+            &[
+                "JetBrainsMono-Regular.ttf",
+                "JetBrainsMonoNL-Regular.ttf",
+                "JetBrainsMonoNerdFontMono-Regular.ttf",
+            ],
+            &[
+                "JetBrainsMono-SemiBold.ttf",
+                "JetBrainsMonoNL-SemiBold.ttf",
+                "JetBrainsMono-Bold.ttf",
+                "JetBrainsMono-Medium.ttf",
+            ],
+        ),
+        (
+            "adwaita-mono",
+            "Adwaita Mono",
+            &["AdwaitaMono-Regular.ttf"],
+            &["AdwaitaMono-Bold.ttf", "AdwaitaMono-SemiBold.ttf"],
+        ),
+        (
+            "fira-code",
+            "Fira Code",
+            &["FiraCode-Regular.ttf", "FiraCode-Regular.otf"],
+            &["FiraCode-SemiBold.ttf", "FiraCode-Medium.ttf", "FiraCode-Bold.ttf"],
+        ),
+        (
+            "hack",
+            "Hack",
+            &["Hack-Regular.ttf"],
+            &["Hack-Bold.ttf"],
+        ),
+        (
+            "cascadia-code",
+            "Cascadia Code",
+            &[
+                "CascadiaCode-Regular.ttf",
+                "CascadiaCode.ttf",
+                "CaskaydiaCoveNerdFontMono-Regular.ttf",
+            ],
+            &["CascadiaCode-SemiBold.ttf", "CascadiaCode-Bold.ttf"],
+        ),
+        (
+            "dejavu-sans-mono",
+            "DejaVu Sans Mono",
+            &["DejaVuSansMono.ttf"],
+            &["DejaVuSansMono-Bold.ttf"],
+        ),
+        (
+            "noto-sans-mono",
+            "Noto Sans Mono",
+            &["NotoSansMono-Regular.ttf"],
+            &["NotoSansMono-SemiBold.ttf", "NotoSansMono-Bold.ttf"],
+        ),
+    ];
+
+    let mut sans = Vec::new();
+    for &(id, label, reg_names, bold_names) in sans_specs {
+        if let Some(path) = find_first_font(&search_dirs, reg_names) {
+            let bold_path = find_first_font(&search_dirs, bold_names);
+            sans.push(FontOption {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                path,
+                bold_path,
+            });
+        }
+    }
+
+    let mut mono = Vec::new();
+    for &(id, label, reg_names, bold_names) in mono_specs {
+        if let Some(path) = find_first_font(&search_dirs, reg_names) {
+            let bold_path = find_first_font(&search_dirs, bold_names);
+            mono.push(FontOption {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                path,
+                bold_path,
+            });
+        }
+    }
+
+    (sans, mono)
+}
+
+/// Returns a `FontId` using the dedicated SemiBold/Bold proportional font family.
+pub fn semibold_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("semibold".into()))
+}
+
 /// Loads crisp native Linux UI & monospace fonts into egui with graceful fallback.
 pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
+    install_fonts_with_choice(ctx, "auto", "auto");
+}
 
-    let proportional_candidates = [
-        "/usr/share/fonts/inter/Inter-Regular.ttf",
-        "/usr/share/fonts/TTF/Inter-Regular.ttf",
-        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
-        "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/TTF/OpenSans-Regular.ttf",
-        "/usr/share/fonts/OpenSans/OpenSans-Regular.ttf",
-        "/usr/share/fonts/TTF/FiraSans-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    ];
-    for path in proportional_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
+fn pick_font<'a>(opts: &'a [FontOption], choice: &str) -> Option<&'a FontOption> {
+    let trimmed = choice.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        opts.first()
+    } else {
+        opts.iter()
+            .find(|o| {
+                o.id.eq_ignore_ascii_case(trimmed) || o.label.eq_ignore_ascii_case(trimmed)
+            })
+            .or_else(|| opts.first())
+    }
+}
+
+/// Loads user-selected (or `"auto"`) system sans-serif, semibold, and monospace fonts into egui.
+pub fn install_fonts_with_choice(ctx: &egui::Context, sans_id: &str, mono_id: &str) {
+    let mut fonts = egui::FontDefinitions::default();
+    let (sans_opts, mono_opts) = discover_system_fonts();
+
+    // Always register the dedicated "semibold" family with egui's default proportional fallbacks
+    let mut semibold_chain = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    if let Some(sans) = pick_font(&sans_opts, sans_id) {
+        if let Ok(bytes) = std::fs::read(&sans.path) {
             fonts.font_data.insert(
                 "ui_sans".to_owned(),
                 std::sync::Arc::new(egui::FontData::from_owned(bytes)),
@@ -245,31 +483,36 @@ pub fn install_fonts(ctx: &egui::Context) {
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
                 .insert(0, "ui_sans".to_owned());
-            break;
+            semibold_chain.insert(0, "ui_sans".to_owned());
+        }
+
+        if let Some(ref bp) = sans.bold_path
+            && let Ok(bytes) = std::fs::read(bp)
+        {
+            fonts.font_data.insert(
+                "ui_semibold".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            semibold_chain.insert(0, "ui_semibold".to_owned());
         }
     }
 
-    let mono_candidates = [
-        "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
-        "/usr/share/fonts/TTF/JetBrainsMonoNL-Regular.ttf",
-        "/usr/share/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf",
-        "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
-        "/usr/share/fonts/TTF/Hack-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    ];
-    for path in mono_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "ui_mono".to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .insert(0, "ui_mono".to_owned());
-            break;
-        }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("semibold".into()), semibold_chain);
+
+    if let Some(mono) = pick_font(&mono_opts, mono_id)
+        && let Ok(bytes) = std::fs::read(&mono.path)
+    {
+        fonts.font_data.insert(
+            "ui_mono".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "ui_mono".to_owned());
     }
 
     // Optional Nerd Font / Unicode symbol fallback for crisp glyphs
@@ -286,6 +529,11 @@ pub fn install_fonts(ctx: &egui::Context) {
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push("ui_symbols".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Name("semibold".into()))
                 .or_default()
                 .push("ui_symbols".to_owned());
             fonts
@@ -329,17 +577,17 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     visuals.menu_corner_radius = egui::CornerRadius::same(10);
     visuals.window_stroke = egui::Stroke::new(0.75, p.outline_variant);
 
-    // Soft Material elevation shadows
-    let shadow_alpha = if p.is_light { 30 } else { 96 };
+    // Soft Win11 Files / Material 3 elevation shadows
+    let shadow_alpha = if p.is_light { 26 } else { 108 };
     visuals.window_shadow = egui::Shadow {
-        offset: [0, 6],
-        blur: 18,
+        offset: [0, 8],
+        blur: 24,
         spread: 0,
         color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
     };
     visuals.popup_shadow = egui::Shadow {
-        offset: [0, 4],
-        blur: 14,
+        offset: [0, 5],
+        blur: 16,
         spread: 0,
         color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
     };
@@ -573,6 +821,99 @@ pub fn paint_video_play_badge(painter: &egui::Painter, img_rect: egui::Rect) {
     ));
 }
 
+/// Paint a sleek translucent dark duration pill in the bottom-left corner of a video thumbnail.
+pub fn paint_duration_badge(painter: &egui::Painter, img_rect: egui::Rect, duration: &str) {
+    let text = duration.trim();
+    if text.is_empty() {
+        return;
+    }
+    let font_size = (img_rect.height() * 0.125).clamp(9.5, 11.5);
+    let font = egui::FontId::monospace(font_size);
+    let char_w = font_size * 0.62;
+    let pill_w = (text.len() as f32 * char_w + 10.0).min(img_rect.width() * 0.65);
+    let pill_h = (font_size + 5.5).clamp(15.0, 19.0);
+    let pill_rect = egui::Rect::from_min_size(
+        egui::pos2(img_rect.left() + 5.0, img_rect.bottom() - pill_h - 5.0),
+        egui::vec2(pill_w, pill_h),
+    );
+    painter.rect_filled(
+        pill_rect,
+        5.0,
+        egui::Color32::from_rgba_unmultiplied(10, 12, 18, 212),
+    );
+    painter.rect_stroke(
+        pill_rect,
+        5.0,
+        egui::Stroke::new(0.75, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 56)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        pill_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        egui::Color32::WHITE,
+    );
+}
+
+/// Paint a crisp Windows 11 Files / Material 3 hybrid breadcrumb & address bar container.
+pub fn paint_win11_breadcrumb_bar(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    pal: &Palette,
+    focused: bool,
+) {
+    let rounding = 10.0;
+    let fill = if focused {
+        if pal.is_light {
+            pal.surface_lowest
+        } else {
+            pal.surface_highest
+        }
+    } else if pal.is_light {
+        pal.surface_lowest
+    } else {
+        pal.surface_high
+    };
+    painter.rect_filled(rect, rounding, fill);
+
+    if focused {
+        painter.rect_stroke(
+            rect,
+            rounding,
+            egui::Stroke::new(1.5, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+        // Subtle Win11-inspired bottom focus accent bar
+        let inset = rounding * 0.75;
+        painter.line_segment(
+            [
+                egui::pos2(rect.left() + inset, rect.bottom() - 1.0),
+                egui::pos2(rect.right() - inset, rect.bottom() - 1.0),
+            ],
+            egui::Stroke::new(2.0, pal.accent),
+        );
+    } else {
+        painter.rect_stroke(
+            rect,
+            rounding,
+            egui::Stroke::new(0.9, pal.outline_variant),
+            egui::StrokeKind::Inside,
+        );
+        if !pal.is_light {
+            // Subtle top specular rim highlight for elevated dark glass feel
+            let inset = rounding * 0.8;
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left() + inset, rect.top() + 0.8),
+                    egui::pos2(rect.right() - inset, rect.top() + 0.8),
+                ],
+                egui::Stroke::new(0.75, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,5 +1098,28 @@ mod tests {
         let style_hi = ctx.style_of(egui::Theme::Dark);
         assert!((style_hi.text_styles[&egui::TextStyle::Body].size - 14.0 * 1.35).abs() < 0.01);
         assert!((style_hi.text_styles[&egui::TextStyle::Heading].size - 19.0 * 1.35).abs() < 0.01);
+    }
+
+    #[test]
+    fn discover_system_fonts_and_install_with_choice_work_cleanly() {
+        let (sans, mono) = discover_system_fonts();
+        for opt in sans.iter().chain(mono.iter()) {
+            assert!(!opt.id.is_empty());
+            assert!(!opt.label.is_empty());
+            assert!(opt.path.is_file(), "font path should exist: {:?}", opt.path);
+            if let Some(ref bp) = opt.bold_path {
+                assert!(bp.is_file(), "bold font path should exist: {:?}", bp);
+            }
+        }
+
+        let ctx = egui::Context::default();
+        install_fonts_with_choice(&ctx, "auto", "auto");
+        if let Some(first_sans) = sans.first() {
+            install_fonts_with_choice(&ctx, &first_sans.id, "nonexistent-mono");
+        }
+
+        let sb = semibold_font(15.0);
+        assert_eq!(sb.size, 15.0);
+        assert_eq!(sb.family, egui::FontFamily::Name("semibold".into()));
     }
 }

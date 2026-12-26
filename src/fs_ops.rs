@@ -1176,6 +1176,9 @@ pub struct FmPrefs {
     pub max_recent_folders: usize,
     // Appearance
     pub font_scale: f32,
+    pub ui_font: String,
+    pub mono_font: String,
+    pub compact_toolbar: bool,
     pub row_density: String,
     pub grid_label_lines: usize,
     pub show_git_badges: bool,
@@ -1245,6 +1248,9 @@ impl Default for FmPrefs {
             show_trash_sidebar: true,
             max_recent_folders: 15,
             font_scale: 1.0,
+            ui_font: "auto".to_owned(),
+            mono_font: "auto".to_owned(),
+            compact_toolbar: false,
             row_density: "normal".to_owned(),
             grid_label_lines: 3,
             show_git_badges: true,
@@ -1389,6 +1395,13 @@ impl FmPrefs {
                         prefs.font_scale = s.clamp(0.85, 1.35);
                     }
                 }
+                "ui_font" if !val.is_empty() => {
+                    prefs.ui_font = val.to_owned();
+                }
+                "mono_font" if !val.is_empty() => {
+                    prefs.mono_font = val.to_owned();
+                }
+                "compact_toolbar" => prefs.compact_toolbar = val == "true",
                 "row_density" => {
                     if matches!(val, "compact" | "normal" | "comfortable") {
                         prefs.row_density = val.to_owned();
@@ -1465,7 +1478,7 @@ impl FmPrefs {
             fs::create_dir_all(parent)?;
         }
         let mut out = format!(
-            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\nview_mode={}\ngrid_mode={}\nthumb_size={:.0}\nsession_active_tab={}\nsplit_view={}\nsort_col={}\nsort_order={}\nsize_col_w={:.0}\nmod_col_w={:.0}\nperms_col_w={:.0}\nsidebar_width={:.0}\npreview_width={:.0}\ndisk_usage_mode={}\nshow_places_sidebar={}\nshow_bookmarks_sidebar={}\nshow_recent_sidebar={}\nshow_drives_sidebar={}\nshow_network_sidebar={}\nshow_trash_sidebar={}\nmax_recent_folders={}\nfont_scale={:.2}\nrow_density={}\ngrid_label_lines={}\nshow_git_badges={}\nshow_drive_bars={}\nshow_video_badges={}\nsingle_click_open={}\nconfirm_trash={}\nconfirm_permanent_delete={}\nrestore_session_tabs={}\nremember_folder_views={}\nstartup_mode={}\nstartup_custom_dir={}\nenable_type_ahead={}\ninline_rename_enabled={}\ndirs_first={}\nnatural_sort={}\ncase_sensitive_sort={}\nsize_format={}\ndate_format={}\nshow_col_type={}\nshow_col_size={}\nshow_col_modified={}\nshow_col_perms={}\nthumbs_enabled={}\nthumbs_images={}\nthumbs_videos={}\nthumbs_pdfs={}\nthumbs_svgs={}\nmax_thumb_image_mb={}\nmax_text_preview_kb={}\ncustom_terminal={}\n",
+            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\nview_mode={}\ngrid_mode={}\nthumb_size={:.0}\nsession_active_tab={}\nsplit_view={}\nsort_col={}\nsort_order={}\nsize_col_w={:.0}\nmod_col_w={:.0}\nperms_col_w={:.0}\nsidebar_width={:.0}\npreview_width={:.0}\ndisk_usage_mode={}\nshow_places_sidebar={}\nshow_bookmarks_sidebar={}\nshow_recent_sidebar={}\nshow_drives_sidebar={}\nshow_network_sidebar={}\nshow_trash_sidebar={}\nmax_recent_folders={}\nfont_scale={:.2}\nui_font={}\nmono_font={}\ncompact_toolbar={}\nrow_density={}\ngrid_label_lines={}\nshow_git_badges={}\nshow_drive_bars={}\nshow_video_badges={}\nsingle_click_open={}\nconfirm_trash={}\nconfirm_permanent_delete={}\nrestore_session_tabs={}\nremember_folder_views={}\nstartup_mode={}\nstartup_custom_dir={}\nenable_type_ahead={}\ninline_rename_enabled={}\ndirs_first={}\nnatural_sort={}\ncase_sensitive_sort={}\nsize_format={}\ndate_format={}\nshow_col_type={}\nshow_col_size={}\nshow_col_modified={}\nshow_col_perms={}\nthumbs_enabled={}\nthumbs_images={}\nthumbs_videos={}\nthumbs_pdfs={}\nthumbs_svgs={}\nmax_thumb_image_mb={}\nmax_text_preview_kb={}\ncustom_terminal={}\n",
             self.theme,
             self.show_hidden,
             self.show_preview,
@@ -1491,6 +1504,9 @@ impl FmPrefs {
             self.show_trash_sidebar,
             self.max_recent_folders.clamp(4, 30),
             self.font_scale.clamp(0.85, 1.35),
+            self.ui_font,
+            self.mono_font,
+            self.compact_toolbar,
             self.row_density,
             self.grid_label_lines.clamp(2, 3),
             self.show_git_badges,
@@ -1555,6 +1571,7 @@ pub fn clear_thumbnail_cache() -> Result<usize, String> {
     let mut removed = 0usize;
     for sub in [
         cache_dir.join("thumbnails").join("normal"),
+        cache_dir.join("thumbnails").join("large"),
         cache_dir.join("thumbnails").join("fail").join("rust-fm"),
     ] {
         if let Ok(rd) = fs::read_dir(&sub) {
