@@ -3071,9 +3071,11 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "libc",
  "md5",
  "notify-debouncer-mini",
  "pollster",
+ "regex",
  "trash",
  "udisks2",
 ]

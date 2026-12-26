@@ -1,6 +1,9 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,6 +27,27 @@ pub enum SortColumn {
     Name,
     Size,
     Modified,
+    Type,
+}
+
+impl SortColumn {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::Modified => "modified",
+            Self::Type => "type",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "size" => Self::Size,
+            "modified" => Self::Modified,
+            "type" => Self::Type,
+            _ => Self::Name,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +61,21 @@ impl SortOrder {
         match self {
             Self::Asc => Self::Desc,
             Self::Desc => Self::Asc,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Asc => "asc",
+            Self::Desc => "desc",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("desc") {
+            Self::Desc
+        } else {
+            Self::Asc
         }
     }
 }
@@ -171,6 +210,23 @@ pub fn sort_entries(entries: &mut [FileEntry], col: SortColumn, order: SortOrder
                 .modified
                 .cmp(&b.modified)
                 .then_with(|| compare_natural_ci(&a.name, &b.name)),
+            SortColumn::Type => {
+                let ext_a = a
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let ext_b = b
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                ext_a
+                    .cmp(&ext_b)
+                    .then_with(|| compare_natural_ci(&a.name, &b.name))
+            }
         };
 
         match order {
@@ -222,7 +278,7 @@ pub fn format_modified(time: Option<SystemTime>) -> String {
     }
 }
 
-fn split_stem_and_ext(file_name: &str) -> (&str, Option<&str>) {
+pub fn split_stem_and_ext(file_name: &str) -> (&str, Option<&str>) {
     const COMPOUND_EXTS: &[&str] = &[".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tar.lz4"];
 
     for compound in COMPOUND_EXTS {
@@ -358,6 +414,36 @@ pub fn delete_permanently(path: &Path) -> io::Result<()> {
 }
 
 pub fn open_with_default_app(path: &Path) -> Result<(), String> {
+    // Prefer `gio open` (used natively by Thunar/Nautilus): it invokes GLib's
+    // desktop-entry launcher which handles Flatpak `--file-forwarding @@u %U @@`,
+    // removable USB mounts (`/run/media/...`), and filenames with spaces.
+    if let Ok(output) = Command::new("gio")
+        .arg("open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+    {
+        if output.status.success() {
+            return Ok(());
+        }
+        let gio_err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if let Ok(mut child) = Command::new("xdg-open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let _ = child.try_wait();
+            return Ok(());
+        }
+        return Err(if gio_err.is_empty() {
+            format!("gio open exited with {}", output.status)
+        } else {
+            format!("gio open failed: {gio_err}")
+        });
+    }
+
     Command::new("xdg-open")
         .arg(path)
         .stdin(Stdio::null())
@@ -540,6 +626,7 @@ pub fn is_extractable_archive(path: &Path) -> bool {
 }
 
 /// Compress `sources` (inside `base_dir`) into a `.tar.gz` archive next to them.
+#[cfg(test)]
 pub fn compress_to_tar_gz(base_dir: &Path, sources: &[PathBuf]) -> Result<PathBuf, String> {
     if sources.is_empty() {
         return Err("Nothing selected to compress".to_owned());
@@ -679,15 +766,263 @@ pub fn search_recursive(
     results
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+impl DiskSpace {
+    pub fn used_bytes(self) -> u64 {
+        self.total_bytes.saturating_sub(self.available_bytes)
+    }
+
+    pub fn used_ratio(self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.used_bytes() as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+/// Queries filesystem total and user-available disk space for `path` via `statvfs(2)`.
+pub fn disk_space_for_path(path: &Path) -> Option<DiskSpace> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let total_bytes = (stat.f_blocks as u64).saturating_mul(frsize);
+    let available_bytes = (stat.f_bavail as u64).saturating_mul(frsize);
+    Some(DiskSpace {
+        total_bytes,
+        available_bytes,
+    })
+}
+
+/// Creates a symbolic link at `link_path` pointing to `target`.
+pub fn create_symlink(target: &Path, link_path: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link_path)
+}
+
+/// Case-insensitive glob matcher supporting `*` and `?` wildcards (for Select by Pattern).
+pub fn matches_glob(name: &str, pattern: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    let p: Vec<char> = pat.to_lowercase().chars().collect();
+    let (mut ni, mut pi) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            ni += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ni;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ni = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 streaming hasher (zero external dependencies).
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+#[cfg(test)]
+pub fn sha256_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&ki, &wi) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(ki)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let total_bits = self.total_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(out, "{word:08x}");
+        }
+        out
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FmPrefs {
     pub theme: String,
     pub show_hidden: bool,
     pub show_preview: bool,
     pub show_sidebar: bool,
+    pub view_mode: String,
     pub grid_mode: bool,
     pub thumb_size: f32,
     pub bookmarks: Vec<PathBuf>,
+    pub session_tabs: Vec<PathBuf>,
+    pub session_active_tab: usize,
+    pub split_view: bool,
+    pub split_dir: Option<PathBuf>,
+    pub recent_folders: Vec<PathBuf>,
+    pub sort_col: String,
+    pub sort_order: String,
+    pub size_col_w: f32,
+    pub mod_col_w: f32,
+    pub perms_col_w: f32,
 }
 
 impl Default for FmPrefs {
@@ -697,9 +1032,20 @@ impl Default for FmPrefs {
             show_hidden: false,
             show_preview: true,
             show_sidebar: true,
+            view_mode: "list".to_owned(),
             grid_mode: false,
             thumb_size: 112.0,
             bookmarks: Vec::new(),
+            session_tabs: Vec::new(),
+            session_active_tab: 0,
+            split_view: false,
+            split_dir: None,
+            recent_folders: Vec::new(),
+            sort_col: "name".to_owned(),
+            sort_order: "asc".to_owned(),
+            size_col_w: 82.0,
+            mod_col_w: 126.0,
+            perms_col_w: 86.0,
         }
     }
 }
@@ -709,35 +1055,90 @@ impl FmPrefs {
         dirs::config_dir().map(|d| d.join("rust-fm").join("prefs.ini"))
     }
 
+    pub fn folder_views_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("rust-fm").join("folder_views.ini"))
+    }
+
     pub fn load_from(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
         let mut prefs = Self::default();
+        let mut saw_view_mode = false;
         for line in raw.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
+            let val = v.trim();
             match k.trim() {
-                "theme" => prefs.theme = v.trim().to_owned(),
-                "show_hidden" => prefs.show_hidden = v.trim() == "true",
-                "show_preview" => prefs.show_preview = v.trim() == "true",
-                "show_sidebar" => prefs.show_sidebar = v.trim() == "true",
-                "grid_mode" => prefs.grid_mode = v.trim() == "true",
+                "theme" => prefs.theme = val.to_owned(),
+                "show_hidden" => prefs.show_hidden = val == "true",
+                "show_preview" => prefs.show_preview = val == "true",
+                "show_sidebar" => prefs.show_sidebar = val == "true",
+                "view_mode" => {
+                    if matches!(val, "list" | "grid" | "compact") {
+                        prefs.view_mode = val.to_owned();
+                        saw_view_mode = true;
+                    }
+                }
+                "grid_mode" => prefs.grid_mode = val == "true",
                 "thumb_size" => {
-                    if let Ok(sz) = v.trim().parse::<f32>() {
+                    if let Ok(sz) = val.parse::<f32>() {
                         prefs.thumb_size = sz.clamp(72.0, 220.0);
                     }
                 }
                 "bookmark" => {
-                    let p = PathBuf::from(v.trim());
-                    if !v.trim().is_empty() && !prefs.bookmarks.contains(&p) {
+                    let p = PathBuf::from(val);
+                    if !val.is_empty() && !prefs.bookmarks.contains(&p) {
                         prefs.bookmarks.push(p);
+                    }
+                }
+                "session_tab" => {
+                    if !val.is_empty() {
+                        prefs.session_tabs.push(PathBuf::from(val));
+                    }
+                }
+                "session_active_tab" => {
+                    if let Ok(idx) = val.parse::<usize>() {
+                        prefs.session_active_tab = idx;
+                    }
+                }
+                "split_view" => prefs.split_view = val == "true",
+                "split_dir" => {
+                    if !val.is_empty() {
+                        prefs.split_dir = Some(PathBuf::from(val));
+                    }
+                }
+                "recent" => {
+                    let p = PathBuf::from(val);
+                    if !val.is_empty() && !prefs.recent_folders.contains(&p) {
+                        prefs.recent_folders.push(p);
+                    }
+                }
+                "sort_col" => prefs.sort_col = val.to_owned(),
+                "sort_order" => prefs.sort_order = val.to_owned(),
+                "size_col_w" => {
+                    if let Ok(w) = val.parse::<f32>() {
+                        prefs.size_col_w = w.clamp(56.0, 240.0);
+                    }
+                }
+                "mod_col_w" => {
+                    if let Ok(w) = val.parse::<f32>() {
+                        prefs.mod_col_w = w.clamp(90.0, 260.0);
+                    }
+                }
+                "perms_col_w" => {
+                    if let Ok(w) = val.parse::<f32>() {
+                        prefs.perms_col_w = w.clamp(64.0, 180.0);
                     }
                 }
                 _ => {}
             }
         }
+        if !saw_view_mode && prefs.grid_mode {
+            prefs.view_mode = "grid".to_owned();
+        }
+        prefs.grid_mode = prefs.view_mode == "grid";
         prefs
     }
 
@@ -746,20 +1147,160 @@ impl FmPrefs {
             fs::create_dir_all(parent)?;
         }
         let mut out = format!(
-            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\ngrid_mode={}\nthumb_size={:.0}\n",
+            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\nview_mode={}\ngrid_mode={}\nthumb_size={:.0}\nsession_active_tab={}\nsplit_view={}\nsort_col={}\nsort_order={}\nsize_col_w={:.0}\nmod_col_w={:.0}\nperms_col_w={:.0}\n",
             self.theme,
             self.show_hidden,
             self.show_preview,
             self.show_sidebar,
-            self.grid_mode,
+            self.view_mode,
+            self.view_mode == "grid",
             self.thumb_size.clamp(72.0, 220.0),
+            self.session_active_tab,
+            self.split_view,
+            self.sort_col,
+            self.sort_order,
+            self.size_col_w.clamp(56.0, 240.0),
+            self.mod_col_w.clamp(90.0, 260.0),
+            self.perms_col_w.clamp(64.0, 180.0),
         );
+        if let Some(sd) = &self.split_dir {
+            out.push_str("split_dir=");
+            out.push_str(&sd.display().to_string());
+            out.push('\n');
+        }
         for b in &self.bookmarks {
             out.push_str("bookmark=");
             out.push_str(&b.display().to_string());
             out.push('\n');
         }
+        for t in &self.session_tabs {
+            out.push_str("session_tab=");
+            out.push_str(&t.display().to_string());
+            out.push('\n');
+        }
+        for r in self.recent_folders.iter().take(15) {
+            out.push_str("recent=");
+            out.push_str(&r.display().to_string());
+            out.push('\n');
+        }
         fs::write(path, out)
+    }
+}
+
+/// Load per-folder view mode overrides from `folder_views.ini` (`path=mode` lines).
+pub fn load_folder_views(path: &Path) -> HashMap<PathBuf, String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.rsplit_once('=') {
+            let mode = v.trim();
+            if !k.is_empty() && matches!(mode, "list" | "grid" | "compact") {
+                map.insert(PathBuf::from(k), mode.to_owned());
+            }
+        }
+    }
+    map
+}
+
+/// Save per-folder view mode overrides to `folder_views.ini`.
+pub fn save_folder_views(path: &Path, map: &HashMap<PathBuf, String>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut entries: Vec<(&PathBuf, &String)> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = String::new();
+    for (dir, mode) in entries {
+        if matches!(mode.as_str(), "list" | "grid" | "compact") {
+            let s = dir.display().to_string();
+            if !s.contains('\n') && !s.contains('\r') {
+                out.push_str(&s);
+                out.push('=');
+                out.push_str(mode);
+                out.push('\n');
+            }
+        }
+    }
+    fs::write(path, out)
+}
+
+pub struct FolderSizeResult {
+    pub generation: u64,
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+/// Background worker that calculates recursive folder sizes without blocking the UI.
+pub struct FolderSizeWorker {
+    tx: std::sync::mpsc::Sender<(u64, Vec<PathBuf>)>,
+    rx: std::sync::mpsc::Receiver<FolderSizeResult>,
+}
+
+impl FolderSizeWorker {
+    pub fn spawn(repaint_ctx: egui::Context) -> Self {
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<(u64, Vec<PathBuf>)>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<FolderSizeResult>();
+
+        std::thread::Builder::new()
+            .name("rust-fm-du".to_owned())
+            .spawn(move || {
+                let mut pending: Option<(u64, Vec<PathBuf>)> = None;
+                loop {
+                    let mut latest = match pending.take() {
+                        Some(p) => p,
+                        None => match req_rx.recv() {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        },
+                    };
+                    while let Ok(newer) = req_rx.try_recv() {
+                        latest = newer;
+                    }
+                    let (generation, dirs) = latest;
+                    for dir in dirs {
+                        if let Ok(newer) = req_rx.try_recv() {
+                            pending = Some(newer);
+                            break;
+                        }
+                        let stats = folder_stats(&dir, 150_000);
+                        if res_tx
+                            .send(FolderSizeResult {
+                                generation,
+                                path: dir,
+                                bytes: stats.total_bytes,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        repaint_ctx.request_repaint();
+                    }
+                }
+            })
+            .expect("failed to spawn folder size worker");
+
+        Self {
+            tx: req_tx,
+            rx: res_rx,
+        }
+    }
+
+    pub fn request(&self, generation: u64, dirs: Vec<PathBuf>) {
+        let _ = self.tx.send((generation, dirs));
+    }
+
+    pub fn drain(&self) -> Vec<FolderSizeResult> {
+        let mut out = Vec::new();
+        while let Ok(item) = self.rx.try_recv() {
+            out.push(item);
+        }
+        out
     }
 }
 
@@ -1043,13 +1584,172 @@ mod tests {
             show_hidden: true,
             show_preview: false,
             show_sidebar: true,
-            grid_mode: true,
+            view_mode: "compact".to_owned(),
+            grid_mode: false,
             thumb_size: 160.0,
             bookmarks: vec![dir.clone(), sub.clone()],
+            session_tabs: vec![dir.clone(), sub.clone()],
+            session_active_tab: 1,
+            split_view: true,
+            split_dir: Some(sub.clone()),
+            recent_folders: vec![sub.clone(), dir.clone()],
+            sort_col: "modified".to_owned(),
+            sort_order: "desc".to_owned(),
+            size_col_w: 110.0,
+            mod_col_w: 150.0,
+            perms_col_w: 96.0,
         };
         prefs.save_to(&prefs_file).unwrap();
         let loaded = FmPrefs::load_from(&prefs_file);
         assert_eq!(loaded, prefs);
+
+        let fv_file = dir.join("folder_views.ini");
+        let mut fv = HashMap::new();
+        fv.insert(dir.clone(), "grid".to_owned());
+        fv.insert(sub.clone(), "compact".to_owned());
+        save_folder_views(&fv_file, &fv).unwrap();
+        let fv_loaded = load_folder_views(&fv_file);
+        assert_eq!(fv_loaded, fv);
+
+        // Legacy prefs.ini without view_mode still honors grid_mode=true
+        let legacy_file = dir.join("legacy_prefs.ini");
+        fs::write(&legacy_file, "theme=obsidian\ngrid_mode=true\n").unwrap();
+        let legacy_loaded = FmPrefs::load_from(&legacy_file);
+        assert_eq!(legacy_loaded.view_mode, "grid");
+        assert!(legacy_loaded.grid_mode);
+
+        // Invalid or empty view_mode falls back cleanly instead of storing garbage
+        let bogus_file = dir.join("bogus_prefs.ini");
+        fs::write(&bogus_file, "view_mode=bogus\ngrid_mode=true\n").unwrap();
+        let bogus_loaded = FmPrefs::load_from(&bogus_file);
+        assert_eq!(bogus_loaded.view_mode, "grid");
+        assert!(bogus_loaded.grid_mode);
+
+        let empty_vm_file = dir.join("empty_vm_prefs.ini");
+        fs::write(&empty_vm_file, "view_mode=\ngrid_mode=false\n").unwrap();
+        let empty_vm_loaded = FmPrefs::load_from(&empty_vm_file);
+        assert_eq!(empty_vm_loaded.view_mode, "list");
+        assert!(!empty_vm_loaded.grid_mode);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_disk_space_glob_symlink_and_type_sort() {
+        // NIST SHA-256 vectors
+        assert_eq!(
+            sha256_bytes(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let dir = make_temp_dir("extras");
+        let f = dir.join("sample.txt");
+        fs::write(&f, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&f).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // Disk space
+        let ds = disk_space_for_path(&dir).expect("statvfs should succeed on temp dir");
+        assert!(ds.total_bytes > 0);
+        assert!(ds.used_ratio() >= 0.0 && ds.used_ratio() <= 1.0);
+
+        // Symlink
+        let link = dir.join("sample_link.txt");
+        create_symlink(&f, &link).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+        // Glob matching
+        assert!(matches_glob("main.rs", "*.rs"));
+        assert!(matches_glob("IMG_001.JPG", "img_???.jpg"));
+        assert!(!matches_glob("notes.txt", "*.rs"));
+        assert!(!matches_glob("anything", ""));
+
+        // Sort by Type
+        fs::write(dir.join("z.a"), "1").unwrap();
+        fs::write(dir.join("a.z"), "1").unwrap();
+        let entries = read_directory(&dir, false, "", SortColumn::Type, SortOrder::Asc).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        let pos_a = names.iter().position(|&n| n == "z.a").unwrap();
+        let pos_z = names.iter().position(|&n| n == "a.z").unwrap();
+        assert!(pos_a < pos_z, "expected .a before .z in Type sort: {names:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn massive_2000_entry_directory_sort_search_and_archive_stress() {
+        let dir = make_temp_dir("massive-2000");
+        let sub_a = dir.join("00_alpha_folder");
+        let sub_b = dir.join("99_omega_folder");
+        fs::create_dir(&sub_a).unwrap();
+        fs::create_dir(&sub_b).unwrap();
+
+        // Create 1,950 regular files + 48 hidden files + 2 folders = 2,000 entries
+        for i in 0..1950u32 {
+            let name = match i % 5 {
+                0 => format!("photo_{i:04}_vacation_summer_2026.png"),
+                1 => format!("video_{i:04}_clip_4k_hdr.mp4"),
+                2 => format!("document_report_{i:04}_final_v2.txt"),
+                3 => format!("archive_{i:04}.tar.gz"),
+                _ => format!("unicode_日本語_файл_{i:04}.md"),
+            };
+            let payload = "x".repeat((i % 256) as usize);
+            fs::write(dir.join(name), payload).unwrap();
+        }
+        for i in 0..48u32 {
+            fs::write(dir.join(format!(".hidden_config_{i:02}")), "h").unwrap();
+        }
+        fs::write(sub_a.join("deep_needle_match_2026.txt"), "found me").unwrap();
+        fs::write(sub_b.join("another_needle_match.log"), "found me too").unwrap();
+
+        // Read all visible entries (1950 files + 2 dirs = 1952)
+        let visible = read_directory(&dir, false, "", SortColumn::Name, SortOrder::Asc).unwrap();
+        assert_eq!(visible.len(), 1952);
+        assert!(visible[0].is_dir && visible[1].is_dir);
+        assert!(!visible[2].is_dir);
+
+        // Read with hidden enabled (1952 + 48 = 2000)
+        let all = read_directory(&dir, true, "", SortColumn::Name, SortOrder::Asc).unwrap();
+        assert_eq!(all.len(), 2000);
+
+        // Filter for videos
+        let videos =
+            read_directory(&dir, false, ".mp4", SortColumn::Size, SortOrder::Desc).unwrap();
+        assert_eq!(videos.len(), 390);
+        for w in videos.windows(2) {
+            assert!(w[0].size >= w[1].size);
+        }
+
+        // Recursive search across 2,000+ entries
+        let hits = search_recursive(&dir, "needle_match", false, 100);
+        assert_eq!(hits.len(), 2);
+
+        // Folder stats across 2,000+ entries
+        let stats = folder_stats(&dir, 5000);
+        assert_eq!(stats.dirs, 2);
+        assert_eq!(stats.files, 2000);
+
+        // Compress + extract multiple files & folder
+        let tar_path = compress_to_tar_gz(
+            &dir,
+            &[sub_a.clone(), dir.join("document_report_0002_final_v2.txt")],
+        )
+        .unwrap();
+        assert!(tar_path.exists());
+        let extracted = extract_archive(&tar_path).unwrap();
+        assert!(
+            extracted
+                .join("00_alpha_folder")
+                .join("deep_needle_match_2026.txt")
+                .exists()
+        );
+        assert!(extracted.join("document_report_0002_final_v2.txt").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

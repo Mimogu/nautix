@@ -1,10 +1,20 @@
 mod app;
+mod archives;
+mod bulk_rename;
+mod content_search;
+mod custom_actions;
 mod drives;
 mod fs_ops;
+mod git_status;
+mod icons;
+mod open_with;
 mod portals;
 mod preview;
+mod remote;
 mod theme;
 mod thumbs;
+mod transfer;
+mod trash_ops;
 mod watcher;
 
 use std::path::PathBuf;
@@ -51,14 +61,13 @@ fn main() -> eframe::Result {
         }
     }
 
-    let start_dir = start_dir
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("/"));
+    let explicit_start_dir = start_dir;
+    let fallback_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([720.0, 440.0])
+            .with_inner_size([1240.0, 780.0])
+            .with_min_inner_size([740.0, 460.0])
             .with_app_id("rust-fm"),
         ..Default::default()
     };
@@ -66,6 +75,12 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "rust-fm",
         options,
-        Box::new(move |cc| Ok(Box::new(app::RustFmApp::new(cc, start_dir)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::RustFmApp::new(
+                cc,
+                explicit_start_dir,
+                fallback_dir,
+            )))
+        }),
     )
 }

@@ -27,6 +27,7 @@ pub struct DriveEntry {
     pub fs_type: String,
     pub size: u64,
     pub mount_point: Option<PathBuf>,
+    pub disk_space: Option<fs_ops::DiskSpace>,
     pub removable: bool,
     pub is_root: bool,
 }
@@ -173,13 +174,15 @@ fn scan_drives(udisks: Option<&UDisksHandle>) -> Vec<DriveEntry> {
         .into_iter()
         .map(|(label, path)| {
             let is_root = path.as_os_str() == "/";
+            let disk_space = fs_ops::disk_space_for_path(&path);
             DriveEntry {
                 object_path: None,
                 label,
                 device: String::new(),
                 fs_type: String::new(),
-                size: 0,
+                size: disk_space.map(|d| d.total_bytes).unwrap_or(0),
                 mount_point: Some(path),
+                disk_space,
                 removable: false,
                 is_root,
             }
@@ -302,6 +305,10 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
             device.clone()
         };
 
+        let disk_space = mount_point
+            .as_deref()
+            .and_then(fs_ops::disk_space_for_path);
+
         drives.push(DriveEntry {
             object_path: Some(obj_path.as_str().to_owned()),
             label,
@@ -309,12 +316,15 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
             fs_type,
             size,
             mount_point,
+            disk_space,
             removable,
             is_root,
         });
     }
 
     if !has_root {
+        let root_path = PathBuf::from("/");
+        let disk_space = fs_ops::disk_space_for_path(&root_path);
         drives.insert(
             0,
             DriveEntry {
@@ -322,8 +332,9 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
                 label: "Root (/)".to_owned(),
                 device: String::new(),
                 fs_type: String::new(),
-                size: 0,
-                mount_point: Some(PathBuf::from("/")),
+                size: disk_space.map(|d| d.total_bytes).unwrap_or(0),
+                mount_point: Some(root_path),
+                disk_space,
                 removable: false,
                 is_root: true,
             },

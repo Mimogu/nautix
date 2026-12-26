@@ -2,13 +2,16 @@ use std::fs;
 use std::io::{Cursor, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_THUMB_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const THUMB_DIM: u32 = 128;
+const THUMB_WORKERS: usize = 2;
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const FAIL_APP_DIR: &str = "rust-fm";
 
@@ -51,78 +54,102 @@ pub enum ThumbResult {
     },
 }
 
+struct QueueState {
+    pending: Vec<ThumbRequest>,
+    closed: bool,
+}
+
 pub struct ThumbnailWorker {
-    tx: Sender<ThumbRequest>,
+    queue: Arc<(Mutex<QueueState>, Condvar)>,
     rx: Receiver<ThumbResult>,
+}
+
+impl Drop for ThumbnailWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut state) = lock.lock() {
+            state.closed = true;
+            cvar.notify_all();
+        }
+    }
 }
 
 impl ThumbnailWorker {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<ThumbRequest>();
+        let queue = Arc::new((
+            Mutex::new(QueueState {
+                pending: Vec::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
         let (res_tx, res_rx) = mpsc::channel::<ThumbResult>();
 
-        thread::Builder::new()
-            .name("rust-fm-thumbs".to_owned())
-            .spawn(move || {
-                let cache_dir = freedesktop_normal_cache_dir();
-                let fail_dir = freedesktop_fail_cache_dir();
-                if let Some(dir) = &cache_dir {
-                    let _ = ensure_dir_0700(dir);
-                }
-                if let Some(dir) = &fail_dir {
-                    let _ = ensure_dir_0700(dir);
-                }
+        let cache_dir = freedesktop_normal_cache_dir();
+        let fail_dir = freedesktop_fail_cache_dir();
+        if let Some(dir) = &cache_dir {
+            let _ = ensure_dir_0700(dir);
+        }
+        if let Some(dir) = &fail_dir {
+            let _ = ensure_dir_0700(dir);
+        }
 
-                let mut pending: Vec<ThumbRequest> = Vec::new();
-                loop {
-                    if pending.is_empty() {
-                        match req_rx.recv() {
-                            Ok(req) => enqueue_dedup(&mut pending, req),
-                            Err(_) => break,
-                        }
-                    }
+        for worker_idx in 0..THUMB_WORKERS {
+            let queue = Arc::clone(&queue);
+            let res_tx = res_tx.clone();
+            let repaint_ctx = repaint_ctx.clone();
+            let cache_dir = cache_dir.clone();
+            let fail_dir = fail_dir.clone();
 
-                    let mut disconnected = false;
+            thread::Builder::new()
+                .name(format!("rust-fm-thumbs-{worker_idx}"))
+                .spawn(move || {
                     loop {
-                        match req_rx.try_recv() {
-                            Ok(req) => enqueue_dedup(&mut pending, req),
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => {
-                                disconnected = true;
+                        let req = {
+                            let (lock, cvar) = &*queue;
+                            let Ok(mut state) = lock.lock() else {
+                                break;
+                            };
+                            while state.pending.is_empty() && !state.closed {
+                                match cvar.wait(state) {
+                                    Ok(guard) => state = guard,
+                                    Err(_) => return,
+                                }
+                            }
+                            if state.closed && state.pending.is_empty() {
                                 break;
                             }
+                            state.pending.pop()
+                        };
+
+                        let Some(req) = req else {
+                            continue;
+                        };
+
+                        let result = generate_or_load_thumb(
+                            &req.path,
+                            req.modified,
+                            cache_dir.as_deref(),
+                            fail_dir.as_deref(),
+                        );
+                        if res_tx.send(result).is_err() {
+                            break;
                         }
+                        repaint_ctx.request_repaint();
                     }
-                    if disconnected {
-                        break;
-                    }
-
-                    let Some(req) = pending.pop() else {
-                        continue;
-                    };
-
-                    let result = generate_or_load_thumb(
-                        &req.path,
-                        req.modified,
-                        cache_dir.as_deref(),
-                        fail_dir.as_deref(),
-                    );
-                    if res_tx.send(result).is_err() {
-                        break;
-                    }
-                    repaint_ctx.request_repaint();
-                }
-            })
-            .expect("failed to spawn thumbnail worker thread");
-
-        Self {
-            tx: req_tx,
-            rx: res_rx,
+                })
+                .expect("failed to spawn thumbnail worker thread");
         }
+
+        Self { queue, rx: res_rx }
     }
 
     pub fn request(&self, path: PathBuf, modified: Option<SystemTime>) {
-        let _ = self.tx.send(ThumbRequest { path, modified });
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut state) = lock.lock() {
+            enqueue_dedup(&mut state.pending, ThumbRequest { path, modified });
+            cvar.notify_one();
+        }
     }
 
     pub fn drain(&self) -> Vec<ThumbResult> {
@@ -147,6 +174,222 @@ pub fn is_thumbnailable_image(path: &Path) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
     )
+}
+
+pub fn is_thumbnailable_video(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4"
+            | "mkv"
+            | "webm"
+            | "mov"
+            | "avi"
+            | "m4v"
+            | "flv"
+            | "wmv"
+            | "ogv"
+            | "ts"
+            | "mts"
+            | "m2ts"
+            | "3gp"
+            | "mpg"
+            | "mpeg"
+    )
+}
+
+pub fn is_thumbnailable_pdf(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+pub fn is_thumbnailable_svg(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+pub fn is_thumbnailable_media(path: &Path) -> bool {
+    is_thumbnailable_image(path) || is_thumbnailable_video(path)
+}
+
+pub fn is_thumbnailable(path: &Path) -> bool {
+    is_thumbnailable_media(path) || is_thumbnailable_pdf(path) || is_thumbnailable_svg(path)
+}
+
+/// Renders the first page of a PDF document scaled to fit within `max_dim x max_dim` via `pdftoppm`.
+pub fn extract_pdf_page(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let prefix = std::env::temp_dir().join(format!(
+        "rust-fm-pdf-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    let png_path = prefix.with_extension("png");
+
+    let status = Command::new("pdftoppm")
+        .args(["-png", "-f", "1", "-l", "1", "-singlefile", "-scale-to"])
+        .arg(max_dim.to_string())
+        .arg(path)
+        .arg(&prefix)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok();
+
+    let bytes = if status.is_some_and(|s| s.success()) {
+        fs::read(&png_path).ok()
+    } else {
+        None
+    };
+    let _ = fs::remove_file(&png_path);
+
+    let bytes = bytes?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(&bytes).ok()?;
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
+    } else {
+        img
+    };
+    Some(resized.to_rgba8())
+}
+
+/// Rasterizes an SVG file scaled to fit within `max_dim x max_dim` via `rsvg-convert`.
+pub fn extract_svg_image(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
+    let output = Command::new("rsvg-convert")
+        .arg("-w")
+        .arg(max_dim.to_string())
+        .arg("-h")
+        .arg(max_dim.to_string())
+        .arg("--keep-aspect-ratio")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(&output.stdout).ok()?;
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
+    } else {
+        img
+    };
+    Some(resized.to_rgba8())
+}
+
+/// Extracts a single representative video frame scaled to fit within `max_dim x max_dim`.
+///
+/// Uses `ffmpegthumbnailer` as the fast primary backend, falling back to `ffmpeg`
+/// (at 1s, then 0s for sub-second clips) if `ffmpegthumbnailer` is unavailable or fails.
+pub fn extract_video_frame(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
+    if let Some(img) = extract_video_frame_ffmpegthumbnailer(path, max_dim) {
+        return Some(img);
+    }
+    extract_video_frame_ffmpeg(path, max_dim, "1")
+        .or_else(|| extract_video_frame_ffmpeg(path, max_dim, "0"))
+}
+
+fn extract_video_frame_ffmpegthumbnailer(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_png = std::env::temp_dir().join(format!(
+        "rust-fm-vthumb-{}-{seq}-{nanos}.png",
+        std::process::id()
+    ));
+
+    let status = Command::new("ffmpegthumbnailer")
+        .arg("-i")
+        .arg(path)
+        .arg("-o")
+        .arg(&tmp_png)
+        .arg("-s")
+        .arg(max_dim.to_string())
+        .arg("-t")
+        .arg("10%")
+        .arg("-c")
+        .arg("png")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok();
+
+    let bytes = if status.is_some_and(|s| s.success()) {
+        fs::read(&tmp_png).ok()
+    } else {
+        None
+    };
+    let _ = fs::remove_file(&tmp_png);
+
+    let bytes = bytes?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(&bytes).ok()?;
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
+    } else {
+        img
+    };
+    Some(resized.to_rgba8())
+}
+
+fn extract_video_frame_ffmpeg(
+    path: &Path,
+    max_dim: u32,
+    seek_secs: &str,
+) -> Option<image::RgbaImage> {
+    let scale_filter = format!(
+        "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+    );
+    let output = Command::new("ffmpeg")
+        .arg("-nostdin")
+        .arg("-v")
+        .arg("error")
+        .arg("-ss")
+        .arg(seek_secs)
+        .arg("-i")
+        .arg(path)
+        .arg("-frames:v")
+        .arg("1")
+        .arg("-vf")
+        .arg(&scale_filter)
+        .arg("-f")
+        .arg("image2pipe")
+        .arg("-vcodec")
+        .arg("png")
+        .arg("pipe:1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(&output.stdout).ok()?;
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
+    } else {
+        img
+    };
+    Some(resized.to_rgba8())
 }
 
 /// Renders a generic folder icon into an `RgbaImage` of the given size.
@@ -598,16 +841,16 @@ fn generate_or_load_thumb(
             path: path.to_path_buf(),
         };
     };
-    if meta.len() > MAX_THUMB_FILE_BYTES {
+    let is_dir = meta.is_dir();
+    let is_video = !is_dir && is_thumbnailable_video(path);
+    let is_pdf = !is_dir && is_thumbnailable_pdf(path);
+    let is_svg = !is_dir && is_thumbnailable_svg(path);
+    // Videos & PDFs are decoded via external tools without loading the whole file into RAM,
+    // so only enforce the 25 MiB cap on raw image/SVG files.
+    if !is_dir && !is_video && !is_pdf && meta.len() > MAX_THUMB_FILE_BYTES {
         return ThumbResult::Failed {
             path: path.to_path_buf(),
         };
-    }
-
-    let is_dir = meta.is_dir();
-    if is_dir {
-        // Directories larger than a reasonable bound still get a generated icon;
-        // only enforce the byte cap for real files.
     }
 
     let (uri, filename) = canonical_uri_and_filename(path);
@@ -644,9 +887,39 @@ fn generate_or_load_thumb(
         };
     }
 
-    // Cache miss: decode source image, or render a generated folder icon for directories.
+    // Cache miss: render folder icon, extract video/pdf/svg, or decode source image.
     let rgba = if is_dir {
         render_folder_icon(THUMB_DIM)
+    } else if is_video {
+        let Some(frame) = extract_video_frame(path, THUMB_DIM) else {
+            if let Some(fp) = &fail_path {
+                write_fail_marker(fp, &uri, src_mtime_secs);
+            }
+            return ThumbResult::Failed {
+                path: path.to_path_buf(),
+            };
+        };
+        frame
+    } else if is_pdf {
+        let Some(page) = extract_pdf_page(path, THUMB_DIM) else {
+            if let Some(fp) = &fail_path {
+                write_fail_marker(fp, &uri, src_mtime_secs);
+            }
+            return ThumbResult::Failed {
+                path: path.to_path_buf(),
+            };
+        };
+        page
+    } else if is_svg {
+        let Some(raster) = extract_svg_image(path, THUMB_DIM) else {
+            if let Some(fp) = &fail_path {
+                write_fail_marker(fp, &uri, src_mtime_secs);
+            }
+            return ThumbResult::Failed {
+                path: path.to_path_buf(),
+            };
+        };
+        raster
     } else {
         let Ok(img) = image::open(path) else {
             if let Some(fp) = &fail_path {
@@ -1131,5 +1404,304 @@ mod tests {
 
     fn fail_file_for(fail_dir: &Path, path: &Path) -> PathBuf {
         fail_dir.join(thumbnail_cache_filename(path))
+    }
+
+    fn generate_test_video(path: &Path, duration_secs: &str, extra_args: &[&str]) -> bool {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.arg("-nostdin")
+            .arg("-v")
+            .arg("error")
+            .arg("-y")
+            .arg("-f")
+            .arg("lavfi")
+            .arg("-i")
+            .arg(format!("testsrc=duration={duration_secs}:size=320x180:rate=15"))
+            .args(extra_args)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.status().is_ok_and(|s| s.success()) && path.exists()
+    }
+
+    #[test]
+    fn video_extension_detection_covers_all_common_formats() {
+        for ext in [
+            "mp4", "MP4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ogv", "ts", "mts",
+            "m2ts", "3gp", "mpg", "mpeg",
+        ] {
+            let p = PathBuf::from(format!("/tmp/clip.{ext}"));
+            assert!(is_thumbnailable_video(&p), "expected video for .{ext}");
+            assert!(is_thumbnailable_media(&p), "expected media for .{ext}");
+            assert!(!is_thumbnailable_image(&p), "should not be image for .{ext}");
+        }
+        for ext in ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"] {
+            let p = PathBuf::from(format!("/tmp/photo.{ext}"));
+            assert!(is_thumbnailable_image(&p));
+            assert!(is_thumbnailable_media(&p));
+            assert!(!is_thumbnailable_video(&p));
+        }
+        for ext in ["txt", "rs", "pdf", "tar", "mp3", "flac", "bin"] {
+            let p = PathBuf::from(format!("/tmp/file.{ext}"));
+            assert!(!is_thumbnailable_media(&p));
+        }
+    }
+
+    #[test]
+    fn pdf_and_svg_thumbnail_detection_and_svg_extraction() {
+        assert!(is_thumbnailable_pdf(Path::new("/tmp/doc.pdf")));
+        assert!(is_thumbnailable(Path::new("/tmp/doc.pdf")));
+        assert!(is_thumbnailable_svg(Path::new("/tmp/logo.svg")));
+        assert!(is_thumbnailable(Path::new("/tmp/logo.svg")));
+
+        let scratch = ScratchDir::new("svg-thumb");
+        let svg = scratch.path.join("badge.svg");
+        fs::write(
+            &svg,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="120" height="120" rx="16" fill="#6ca2ff"/></svg>"##,
+        )
+        .unwrap();
+        let img = extract_svg_image(&svg, 128).expect("rsvg-convert should rasterize SVG");
+        assert!(img.width() > 0 && img.width() <= 128);
+        assert!(img.height() > 0 && img.height() <= 128);
+    }
+
+    #[test]
+    fn video_thumbnail_extraction_across_formats_and_short_clips() {
+        let scratch = ScratchDir::new("video-formats");
+        let normal_dir = scratch.path.join("thumbnails").join("normal");
+        let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
+
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("sample.mp4", "2", &["-c:v", "libx264", "-pix_fmt", "yuv420p"]),
+            ("sample.mkv", "2", &["-c:v", "mpeg4"]),
+            ("sample.webm", "2", &["-c:v", "libvpx"]),
+            ("sample.mov", "2", &["-c:v", "mpeg4"]),
+            ("sample.avi", "2", &["-c:v", "mpeg4"]),
+            ("ultra_short.mp4", "0.2", &["-c:v", "libx264", "-pix_fmt", "yuv420p"]),
+        ];
+
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_010_000);
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_700_010_050);
+
+        for &(filename, dur, args) in cases {
+            let vpath = scratch.path.join(filename);
+            assert!(
+                generate_test_video(&vpath, dur, args),
+                "ffmpeg failed to generate {filename}"
+            );
+
+            let res = generate_or_load_thumb(&vpath, Some(t1), Some(&normal_dir), Some(&fail_dir));
+            match res {
+                ThumbResult::Ready {
+                    width,
+                    height,
+                    rgba,
+                    ..
+                } => {
+                    assert!(width > 0 && width <= THUMB_DIM, "{filename} width={width}");
+                    assert!(height > 0 && height <= THUMB_DIM, "{filename} height={height}");
+                    assert_eq!(rgba.len(), (width * height * 4) as usize);
+                    assert!(
+                        rgba.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|px| px[3] > 0 && (px[0] > 0 || px[1] > 0 || px[2] > 0)),
+                        "{filename} thumbnail was completely blank"
+                    );
+                }
+                ThumbResult::Failed { .. } => panic!("expected Ready thumbnail for {filename}"),
+            }
+
+            // Verify Freedesktop cache file + 0o600 permissions + tEXt chunks
+            let cache_file = normal_dir.join(thumbnail_cache_filename(&vpath));
+            assert!(cache_file.exists(), "missing cache file for {filename}");
+            assert_eq!(
+                fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let cached_bytes = fs::read(&cache_file).unwrap();
+            let chunks = read_png_text_chunks(&cached_bytes).unwrap();
+            assert_eq!(png_text_value(&chunks, "Thumb::MTime"), Some("1700010000"));
+
+            // Cache hit on same mtime
+            let hit = generate_or_load_thumb(&vpath, Some(t1), Some(&normal_dir), Some(&fail_dir));
+            assert!(matches!(hit, ThumbResult::Ready { .. }));
+
+            // Cache invalidation on new mtime
+            let regen = generate_or_load_thumb(&vpath, Some(t2), Some(&normal_dir), Some(&fail_dir));
+            assert!(matches!(regen, ThumbResult::Ready { .. }));
+            let updated_chunks = read_png_text_chunks(&fs::read(&cache_file).unwrap()).unwrap();
+            assert_eq!(
+                png_text_value(&updated_chunks, "Thumb::MTime"),
+                Some("1700010050")
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_video_writes_fail_marker_and_recovers_on_mtime_change() {
+        let scratch = ScratchDir::new("corrupt-video");
+        let normal_dir = scratch.path.join("thumbnails").join("normal");
+        let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
+        let vpath = scratch.path.join("broken_clip.mp4");
+
+        fs::write(&vpath, b"not a valid mp4 container").unwrap();
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_020_000);
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_700_020_100);
+
+        let first = generate_or_load_thumb(&vpath, Some(t1), Some(&normal_dir), Some(&fail_dir));
+        assert!(matches!(first, ThumbResult::Failed { .. }));
+        assert!(fail_file_for(&fail_dir, &vpath).exists());
+
+        // Replace with valid video, same mtime -> short-circuited by fail marker
+        assert!(generate_test_video(
+            &vpath,
+            "1",
+            &["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        ));
+        let skipped = generate_or_load_thumb(&vpath, Some(t1), Some(&normal_dir), Some(&fail_dir));
+        assert!(matches!(skipped, ThumbResult::Failed { .. }));
+
+        // Bump mtime -> recovers cleanly and deletes fail marker
+        let recovered =
+            generate_or_load_thumb(&vpath, Some(t2), Some(&normal_dir), Some(&fail_dir));
+        assert!(matches!(recovered, ThumbResult::Ready { .. }));
+        assert!(!fail_file_for(&fail_dir, &vpath).exists());
+    }
+
+    #[test]
+    fn massive_parallel_thumbnail_worker_stress_60_mixed_items() {
+        let scratch = ScratchDir::new("massive-worker");
+        let mut expected_ready = Vec::new();
+        let mut expected_failed = Vec::new();
+
+        // 25 valid images
+        for i in 0..25u8 {
+            let p = scratch.path.join(format!("photo_{i:02}.png"));
+            let bytes = make_solid_png_bytes(160, 120, [i.wrapping_mul(10), 120, 200, 255]);
+            fs::write(&p, bytes).unwrap();
+            expected_ready.push(p);
+        }
+
+        // 15 valid videos (re-use 1 generated mp4 copied 15 times so test runs fast!)
+        let master_vid = scratch.path.join("master_video.mp4");
+        assert!(generate_test_video(
+            &master_vid,
+            "1",
+            &["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        ));
+        for i in 0..15 {
+            let ext = match i % 3 {
+                0 => "mp4",
+                1 => "mkv",
+                _ => "mov",
+            };
+            let p = scratch.path.join(format!("video_{i:02}.{ext}"));
+            fs::copy(&master_vid, &p).unwrap();
+            expected_ready.push(p);
+        }
+        let _ = fs::remove_file(&master_vid);
+
+        // 10 directories
+        for i in 0..10 {
+            let d = scratch.path.join(format!("folder_{i:02}"));
+            fs::create_dir(&d).unwrap();
+            expected_ready.push(d);
+        }
+
+        // 10 corrupt files (5 images + 5 videos)
+        for i in 0..5 {
+            let p = scratch.path.join(format!("bad_img_{i}.png"));
+            fs::write(&p, b"corrupt png").unwrap();
+            expected_failed.push(p);
+
+            let v = scratch.path.join(format!("bad_vid_{i}.mp4"));
+            fs::write(&v, b"corrupt mp4").unwrap();
+            expected_failed.push(v);
+        }
+
+        let total = expected_ready.len() + expected_failed.len();
+        assert_eq!(total, 60);
+
+        let worker = ThumbnailWorker::spawn(egui::Context::default());
+        let now = Some(SystemTime::now());
+        // Enqueue all 60 items (plus duplicates to exercise concurrent dedup)
+        for p in expected_ready.iter().chain(expected_failed.iter()) {
+            worker.request(p.clone(), now);
+        }
+        for p in expected_ready.iter().take(10) {
+            worker.request(p.clone(), now);
+        }
+
+        let mut ready_paths = std::collections::HashSet::new();
+        let mut failed_paths = std::collections::HashSet::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+
+        while ready_paths.len() + failed_paths.len() < total
+            && std::time::Instant::now() < deadline
+        {
+            for res in worker.drain() {
+                match res {
+                    ThumbResult::Ready {
+                        path,
+                        width,
+                        height,
+                        rgba,
+                    } => {
+                        assert!(width > 0 && height > 0);
+                        assert_eq!(rgba.len(), (width * height * 4) as usize);
+                        ready_paths.insert(path);
+                    }
+                    ThumbResult::Failed { path } => {
+                        failed_paths.insert(path);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        assert_eq!(
+            ready_paths.len(),
+            expected_ready.len(),
+            "expected all 50 ready thumbs, got {}",
+            ready_paths.len()
+        );
+        assert_eq!(
+            failed_paths.len(),
+            expected_failed.len(),
+            "expected all 10 failed thumbs, got {}",
+            failed_paths.len()
+        );
+    }
+
+    #[test]
+    fn pdf_multipage_and_corrupt_thumbnail_extraction() {
+        let scratch = ScratchDir::new("pdf-extract");
+        // Minimal valid 2-page PDF document
+        let pdf_bytes = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] >> endobj\n\
+4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] >> endobj\n\
+xref\n0 5\n\
+0000000000 65535 f \n\
+0000000009 00000 n \n\
+0000000058 00000 n \n\
+0000000123 00000 n \n\
+0000000192 00000 n \n\
+trailer << /Size 5 /Root 1 0 R >>\n\
+startxref\n261\n%%EOF\n";
+        let pdf_path = scratch.path.join("sample.pdf");
+        fs::write(&pdf_path, pdf_bytes).unwrap();
+
+        let img = extract_pdf_page(&pdf_path, 128)
+            .expect("pdftoppm must rasterize valid 2-page PDF");
+        assert!(img.width() > 0 && img.width() <= 128);
+        assert!(img.height() > 0 && img.height() <= 128);
+
+        let corrupt_pdf = scratch.path.join("broken.pdf");
+        fs::write(&corrupt_pdf, b"not a valid pdf file").unwrap();
+        assert!(extract_pdf_page(&corrupt_pdf, 128).is_none());
     }
 }

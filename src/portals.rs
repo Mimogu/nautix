@@ -31,11 +31,21 @@ impl PortalWorker {
             .name("rust-fm-portals".to_owned())
             .spawn(move || {
                 while let Ok(cmd) = cmd_rx.recv() {
-                    let message = match cmd {
-                        PortalCommand::OpenFile { path, ask } => open_file_via_portal(&path, ask),
-                    };
-                    let _ = res_tx.send(PortalStatus { message });
-                    repaint_ctx.request_repaint();
+                    let res_tx = res_tx.clone();
+                    let repaint_ctx = repaint_ctx.clone();
+                    // Run each open request on its own lightweight worker thread so an open
+                    // "Open With" chooser dialog never blocks subsequent double-clicks.
+                    let _ = thread::Builder::new()
+                        .name("rust-fm-open".to_owned())
+                        .spawn(move || {
+                            let message = match cmd {
+                                PortalCommand::OpenFile { path, ask } => {
+                                    open_file_via_portal(&path, ask)
+                                }
+                            };
+                            let _ = res_tx.send(PortalStatus { message });
+                            repaint_ctx.request_repaint();
+                        });
                 }
             })
             .expect("failed to spawn portal worker thread");
@@ -108,6 +118,39 @@ where
     }
 }
 
+fn open_file_with_strategy<D, P>(
+    name: &str,
+    ask: bool,
+    direct_open: D,
+    portal_open: P,
+) -> String
+where
+    D: FnOnce() -> Result<(), String>,
+    P: FnOnce() -> PortalOpenOutcome,
+{
+    if !ask {
+        // Native Linux file managers launch directly via `gio open` / `xdg-open`
+        // so Flatpak `--file-forwarding`, mounted USBs (`/run/media/...`), and
+        // filenames with spaces work without triggering portal parent-window failures.
+        match direct_open() {
+            Ok(()) => return format!("Opened {name}"),
+            Err(direct_err) => {
+                let outcome = portal_open();
+                return match outcome {
+                    PortalOpenOutcome::Opened => format!("Opened {name}"),
+                    PortalOpenOutcome::Cancelled => "Open cancelled".to_owned(),
+                    PortalOpenOutcome::Failed(portal_err) => {
+                        format!("{direct_err}; portal fallback failed: {portal_err}")
+                    }
+                };
+            }
+        }
+    }
+
+    let outcome = portal_open();
+    format_open_outcome(name, true, outcome, direct_open)
+}
+
 fn open_file_via_portal(path: &Path, ask: bool) -> String {
     let name = path
         .file_name()
@@ -118,21 +161,24 @@ fn open_file_via_portal(path: &Path, ask: bool) -> String {
         return format!("Cannot open {name}: file does not exist");
     }
 
-    let outcome = match File::open(path) {
-        Err(e) => PortalOpenOutcome::Failed(format!("Cannot open {name}: {e}")),
-        Ok(file) => pollster::block_on(async {
-            let request = match OpenFileRequest::default().ask(ask).send_file(&file).await {
-                Ok(req) => req,
-                Err(e) => return classify_portal_error(&e, "Portal OpenURI failed"),
-            };
-            match request.response() {
-                Ok(()) => PortalOpenOutcome::Opened,
-                Err(e) => classify_portal_error(&e, "Portal OpenURI response error"),
-            }
-        }),
-    };
-
-    format_open_outcome(&name, ask, outcome, || fs_ops::open_with_default_app(path))
+    open_file_with_strategy(
+        &name,
+        ask,
+        || fs_ops::open_with_default_app(path),
+        || match File::open(path) {
+            Err(e) => PortalOpenOutcome::Failed(format!("Cannot open {name}: {e}")),
+            Ok(file) => pollster::block_on(async {
+                let request = match OpenFileRequest::default().ask(ask).send_file(&file).await {
+                    Ok(req) => req,
+                    Err(e) => return classify_portal_error(&e, "Portal OpenURI failed"),
+                };
+                match request.response() {
+                    Ok(()) => PortalOpenOutcome::Opened,
+                    Err(e) => classify_portal_error(&e, "Portal OpenURI response error"),
+                }
+            }),
+        },
+    )
 }
 
 /// Fallback to `org.freedesktop.portal.Trash` if direct Freedesktop trash fails.
@@ -249,5 +295,62 @@ mod tests {
             msg,
             "Cannot open rust-fm-definitely-missing-file: file does not exist"
         );
+    }
+
+    #[test]
+    fn direct_open_runs_first_for_normal_open_and_falls_back_to_portal_on_error() {
+        // Normal open succeeds directly without touching portal
+        let mut portal_called = false;
+        let msg = open_file_with_strategy(
+            "FATIMA KEITA.pdf",
+            false,
+            || Ok(()),
+            || {
+                portal_called = true;
+                PortalOpenOutcome::Opened
+            },
+        );
+        assert_eq!(msg, "Opened FATIMA KEITA.pdf");
+        assert!(!portal_called);
+
+        // Normal open falls back to portal when direct launcher fails
+        let mut portal_called = false;
+        let msg = open_file_with_strategy(
+            "FATIMA KEITA.pdf",
+            false,
+            || Err("gio open failed".to_owned()),
+            || {
+                portal_called = true;
+                PortalOpenOutcome::Opened
+            },
+        );
+        assert_eq!(msg, "Opened FATIMA KEITA.pdf");
+        assert!(portal_called);
+
+        // Normal open reports both errors when direct and portal both fail
+        let msg = open_file_with_strategy(
+            "FATIMA KEITA.pdf",
+            false,
+            || Err("gio open failed".to_owned()),
+            || PortalOpenOutcome::Failed("portal unavailable".to_owned()),
+        );
+        assert_eq!(
+            msg,
+            "gio open failed; portal fallback failed: portal unavailable"
+        );
+
+        // Open With (`ask = true`) invokes portal directly without running direct open
+        let mut direct_called = false;
+        let msg = open_file_with_strategy(
+            "FATIMA KEITA.pdf",
+            true,
+            || {
+                direct_called = true;
+                Ok(())
+            },
+            || PortalOpenOutcome::Opened,
+        );
+        assert_eq!(msg, "Opened FATIMA KEITA.pdf via Open With portal");
+        assert!(!direct_called);
     }
 }
