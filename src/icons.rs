@@ -48,6 +48,7 @@ pub enum UiIcon {
     Archive,
     CustomAction,
     DefaultApps,
+    Settings,
 }
 
 pub fn classify_file(
@@ -782,6 +783,20 @@ pub fn paint_ui_icon(
                 painter.circle_filled(egui::pos2(kx, y), knob_r, color);
             }
         }
+        UiIcon::Settings => {
+            // Crisp Material 3 gear icon (inner hub, outer ring, 8 rounded radial teeth)
+            let dim = r.width().min(r.height());
+            let r_hub = (dim * 0.16).max(1.8);
+            let r_ring = dim * 0.33;
+            let r_outer = dim * 0.48;
+            painter.circle_stroke(c, r_hub, stroke);
+            painter.circle_stroke(c, r_ring, stroke);
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let dir = egui::vec2(angle.cos(), angle.sin());
+                painter.line_segment([c + dir * r_ring, c + dir * r_outer], stroke);
+            }
+        }
     }
 }
 
@@ -853,8 +868,9 @@ mod tests {
             UiIcon::Archive,
             UiIcon::CustomAction,
             UiIcon::DefaultApps,
+            UiIcon::Settings,
         ];
-        assert_eq!(icons.len(), 28);
+        assert_eq!(icons.len(), 29);
         for i in 0..icons.len() {
             for j in (i + 1)..icons.len() {
                 assert_ne!(icons[i], icons[j]);

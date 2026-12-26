@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
+#[cfg(test)]
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_IMAGE_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_PREVIEW_DIM: u32 = 1024;
@@ -176,6 +177,7 @@ pub fn probe_video_meta(path: &Path) -> Option<VideoMeta> {
 pub struct PreviewRequest {
     pub generation: u64,
     pub path: PathBuf,
+    pub max_text_bytes: usize,
 }
 
 pub struct PreviewResponse {
@@ -217,7 +219,7 @@ impl PreviewWorker {
                     while let Ok(newer) = req_rx.try_recv() {
                         latest = newer;
                     }
-                    let data = load_preview(&latest.path);
+                    let data = load_preview_with_limit(&latest.path, latest.max_text_bytes);
                     let _ = res_tx.send(PreviewResponse {
                         generation: latest.generation,
                         path: latest.path,
@@ -234,8 +236,17 @@ impl PreviewWorker {
         }
     }
 
+    #[cfg(test)]
     pub fn request(&self, generation: u64, path: PathBuf) {
-        let _ = self.tx.send(PreviewRequest { generation, path });
+        self.request_with_limit(generation, path, MAX_TEXT_BYTES);
+    }
+
+    pub fn request_with_limit(&self, generation: u64, path: PathBuf, max_text_bytes: usize) {
+        let _ = self.tx.send(PreviewRequest {
+            generation,
+            path,
+            max_text_bytes: max_text_bytes.clamp(8 * 1024, 1024 * 1024),
+        });
     }
 
     pub fn poll(&self) -> Option<PreviewResponse> {
@@ -247,7 +258,12 @@ impl PreviewWorker {
     }
 }
 
+#[cfg(test)]
 fn load_preview(path: &Path) -> PreviewData {
+    load_preview_with_limit(path, MAX_TEXT_BYTES)
+}
+
+fn load_preview_with_limit(path: &Path, max_text_bytes: usize) -> PreviewData {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) => return PreviewData::Error(format!("Cannot inspect file: {e}")),
@@ -318,10 +334,10 @@ fn load_preview(path: &Path) -> PreviewData {
                 video_meta: None,
             };
         }
-        return load_text_preview(path, meta.len());
+        return load_text_preview(path, meta.len(), max_text_bytes);
     }
 
-    load_text_preview(path, meta.len())
+    load_text_preview(path, meta.len(), max_text_bytes)
 }
 
 fn is_image_extension(path: &Path) -> bool {
@@ -405,21 +421,21 @@ fn decode_image_preview(path: &Path) -> PreviewData {
     }
 }
 
-fn load_text_preview(path: &Path, file_len: u64) -> PreviewData {
+fn load_text_preview(path: &Path, file_len: u64, max_text_bytes: usize) -> PreviewData {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) => return PreviewData::Error(format!("Cannot open file: {e}")),
     };
 
-    let mut buf = Vec::with_capacity((file_len as usize).min(MAX_TEXT_BYTES));
-    let mut handle = file.by_ref().take((MAX_TEXT_BYTES + 1) as u64);
+    let mut buf = Vec::with_capacity((file_len as usize).min(max_text_bytes));
+    let mut handle = file.by_ref().take((max_text_bytes + 1) as u64);
     if let Err(e) = handle.read_to_end(&mut buf) {
         return PreviewData::Error(format!("Read error: {e}"));
     }
 
-    let truncated = buf.len() > MAX_TEXT_BYTES;
+    let truncated = buf.len() > max_text_bytes;
     if truncated {
-        buf.truncate(MAX_TEXT_BYTES);
+        buf.truncate(max_text_bytes);
     }
 
     // Heuristic: NUL byte indicates binary content.

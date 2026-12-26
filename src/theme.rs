@@ -301,6 +301,11 @@ pub fn install_fonts(ctx: &egui::Context) {
 }
 
 pub fn apply_theme(ctx: &egui::Context, id: ThemeId) {
+    apply_theme_scaled(ctx, id, 1.0);
+}
+
+pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
+    let scale = font_scale.clamp(0.85, 1.35);
     let p = palette(id);
     let mut visuals = if p.is_light {
         egui::Visuals::light()
@@ -417,26 +422,26 @@ pub fn apply_theme(ctx: &egui::Context, id: ThemeId) {
             ..egui::style::ScrollStyle::floating()
         };
 
-        // Crisp Material 3 typography scale
+        // Crisp Material 3 typography scale (scaled by user font_scale 0.85..=1.35)
         style.text_styles.insert(
             egui::TextStyle::Heading,
-            egui::FontId::proportional(19.0),
+            egui::FontId::proportional(19.0 * scale),
         );
         style.text_styles.insert(
             egui::TextStyle::Body,
-            egui::FontId::proportional(14.0),
+            egui::FontId::proportional(14.0 * scale),
         );
         style.text_styles.insert(
             egui::TextStyle::Button,
-            egui::FontId::proportional(13.5),
+            egui::FontId::proportional(13.5 * scale),
         );
         style.text_styles.insert(
             egui::TextStyle::Monospace,
-            egui::FontId::monospace(12.5),
+            egui::FontId::monospace(12.5 * scale),
         );
         style.text_styles.insert(
             egui::TextStyle::Small,
-            egui::FontId::proportional(11.5),
+            egui::FontId::proportional(11.5 * scale),
         );
     });
 }
@@ -727,5 +732,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn apply_theme_scaled_clamps_and_scales_text_styles() {
+        let ctx = egui::Context::default();
+
+        // Low clamp: 0.5 -> 0.85
+        apply_theme_scaled(&ctx, ThemeId::Obsidian, 0.5);
+        let style_low = ctx.style_of(egui::Theme::Dark);
+        assert!((style_low.text_styles[&egui::TextStyle::Body].size - 14.0 * 0.85).abs() < 0.01);
+        assert!((style_low.text_styles[&egui::TextStyle::Heading].size - 19.0 * 0.85).abs() < 0.01);
+        assert!((style_low.text_styles[&egui::TextStyle::Monospace].size - 12.5 * 0.85).abs() < 0.01);
+
+        // Normal: 1.15
+        apply_theme_scaled(&ctx, ThemeId::Daylight, 1.15);
+        let style_mid = ctx.style_of(egui::Theme::Light);
+        assert!((style_mid.text_styles[&egui::TextStyle::Body].size - 14.0 * 1.15).abs() < 0.01);
+        assert!((style_mid.text_styles[&egui::TextStyle::Button].size - 13.5 * 1.15).abs() < 0.01);
+        assert!((style_mid.text_styles[&egui::TextStyle::Small].size - 11.5 * 1.15).abs() < 0.01);
+
+        // High clamp: 2.0 -> 1.35
+        apply_theme_scaled(&ctx, ThemeId::Midnight, 2.0);
+        let style_hi = ctx.style_of(egui::Theme::Dark);
+        assert!((style_hi.text_styles[&egui::TextStyle::Body].size - 14.0 * 1.35).abs() < 0.01);
+        assert!((style_hi.text_styles[&egui::TextStyle::Heading].size - 19.0 * 1.35).abs() < 0.01);
     }
 }
