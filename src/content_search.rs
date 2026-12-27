@@ -1,10 +1,11 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const MAX_MATCHES_PER_FILE: usize = 3;
 const FALLBACK_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const FALLBACK_MAX_VISITED_ENTRIES: usize = 50_000;
 const BINARY_SNIFF_BYTES: usize = 8192;
 const MAX_SNIPPET_CHARS: usize = 200;
 
@@ -57,28 +58,43 @@ fn search_with_rg(
     }
     cmd.arg("--").arg(query).arg(root);
 
-    let output = cmd
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
 
+    let stdout = child.stdout.take()?;
+    let reader = BufReader::new(stdout);
+    let mut results = Vec::new();
+    let mut hit_limit = false;
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        if let Some(m) = parse_rg_line(&line) {
+            results.push(m);
+            if results.len() >= max_results {
+                hit_limit = true;
+                break;
+            }
+        }
+    }
+
+    if hit_limit {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Some(results);
+    }
+
+    let status = child.wait().ok()?;
     // rg exit codes: 0 = matches found, 1 = no matches, 2 = error.
-    if output.status.code() == Some(2) {
+    if status.code() == Some(2) {
         return None;
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut results = Vec::new();
-    for line in stdout.lines() {
-        if results.len() >= max_results {
-            break;
-        }
-        if let Some(m) = parse_rg_line(line) {
-            results.push(m);
-        }
-    }
     Some(results)
 }
 
@@ -126,8 +142,9 @@ fn search_file_contents_fallback(
     }
 
     let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
-        if results.len() >= max_results {
+        if results.len() >= max_results || visited >= FALLBACK_MAX_VISITED_ENTRIES {
             break;
         }
         let Ok(read_dir) = std::fs::read_dir(&dir) else {
@@ -137,9 +154,10 @@ fn search_file_contents_fallback(
         entries.sort();
 
         for path in entries {
-            if results.len() >= max_results {
+            if results.len() >= max_results || visited >= FALLBACK_MAX_VISITED_ENTRIES {
                 break;
             }
+            visited += 1;
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -175,14 +193,26 @@ fn search_single_file(
     let Ok(mut file) = File::open(path) else {
         return;
     };
-    let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() {
+
+    // Sniff initial bytes first so binary files are skipped without reading up to 2 MiB.
+    let mut sniff = [0u8; BINARY_SNIFF_BYTES];
+    let mut sniff_len = 0usize;
+    while sniff_len < sniff.len() {
+        match file.read(&mut sniff[sniff_len..]) {
+            Ok(0) => break,
+            Ok(n) => sniff_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+    if sniff[..sniff_len].contains(&0u8) {
         return;
     }
 
-    // Skip binary files containing NUL bytes in the initial chunk.
-    let sniff_len = buf.len().min(BINARY_SNIFF_BYTES);
-    if buf[..sniff_len].contains(&0u8) {
+    let remaining = FALLBACK_MAX_FILE_BYTES.saturating_sub(sniff_len as u64);
+    let mut buf = Vec::with_capacity(sniff_len);
+    buf.extend_from_slice(&sniff[..sniff_len]);
+    if file.take(remaining).read_to_end(&mut buf).is_err() {
         return;
     }
 
@@ -192,7 +222,7 @@ fn search_single_file(
         if results.len() >= max_results || file_matches >= MAX_MATCHES_PER_FILE {
             break;
         }
-        if line.to_lowercase().contains(needle_lower) {
+        if crate::fs_ops::contains_ignore_case(line, needle_lower) {
             results.push(ContentMatch {
                 path: path.to_path_buf(),
                 line_number: idx + 1,
@@ -282,6 +312,21 @@ mod tests {
     fn empty_query_returns_empty() {
         let dir = unique_temp_dir("empty");
         assert!(search_file_contents(&dir, "   ", false, 10).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_respects_max_results_and_bounded_single_file_read() {
+        let dir = unique_temp_dir("bounded");
+        let big = dir.join("big.log");
+        // Write > 2 MiB with a needle only past the 2 MiB fallback cap.
+        let mut payload = vec![b'a'; (FALLBACK_MAX_FILE_BYTES as usize) + 1024];
+        payload.extend_from_slice(b"\ntrailing_needle_past_cap\n");
+        std::fs::write(&big, payload).unwrap();
+
+        let hits = search_file_contents_fallback(&big, "trailing_needle_past_cap", false, 10);
+        assert!(hits.is_empty(), "fallback single-file read must stay bounded");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

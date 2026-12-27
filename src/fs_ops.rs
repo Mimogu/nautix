@@ -2,12 +2,82 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::SystemTime;
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `content` to `path` via a unique sibling temp file + `rename(2)`.
+/// Fails cleanly if `path` is a directory or if the parent directory is not writable,
+/// leaving no stray temp files behind.
+pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(content)?;
+        f.flush()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+/// Case-insensitive substring check where `needle_lower` is already lowercased.
+/// Uses a zero-allocation fast path when both inputs are ASCII.
+pub fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb
+            .windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(&a, &b)| a.to_ascii_lowercase() == b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
 
 use chrono::{DateTime, Local};
 
@@ -115,6 +185,30 @@ pub fn read_directory(
     )
 }
 
+pub fn entry_from_path(path: &Path) -> Option<FileEntry> {
+    let sym_meta = fs::symlink_metadata(path).ok()?;
+    let is_symlink = sym_meta.file_type().is_symlink();
+    let meta = if is_symlink {
+        fs::metadata(path).ok().unwrap_or(sym_meta)
+    } else {
+        sym_meta
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let is_dir = meta.is_dir();
+    Some(FileEntry {
+        path: path.to_path_buf(),
+        name,
+        is_dir,
+        is_symlink,
+        size: if is_dir { 0 } else { meta.len() },
+        modified: meta.modified().ok(),
+        mode: meta.permissions().mode(),
+    })
+}
+
 pub fn read_directory_with_options(
     dir: &Path,
     show_hidden: bool,
@@ -135,12 +229,12 @@ pub fn read_directory_with_options(
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        if !filter_lower.is_empty() && !name.to_lowercase().contains(&filter_lower) {
+        if !filter_lower.is_empty() && !contains_ignore_case(&name, &filter_lower) {
             continue;
         }
 
-        // Use symlink_metadata so broken symlinks still appear safely.
-        let sym_meta = fs::symlink_metadata(&path).ok();
+        // DirEntry::metadata uses lstat (does not follow symlinks), so broken symlinks still appear safely.
+        let sym_meta = entry.metadata().ok();
         let is_symlink = sym_meta
             .as_ref()
             .is_some_and(|m| m.file_type().is_symlink());
@@ -237,10 +331,46 @@ pub fn compare_names(a: &str, b: &str, opts: SortOptions) -> Ordering {
     } else if opts.case_sensitive {
         a.cmp(b)
     } else {
-        a.to_lowercase()
-            .cmp(&b.to_lowercase())
-            .then_with(|| a.cmp(b))
+        compare_ci(a, b)
     }
+}
+
+fn compare_ci(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+    }
+
+    let mut ia = a.chars().flat_map(char::to_lowercase);
+    let mut ib = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => {
+                let ord = ca.cmp(&cb);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+        }
+    }
+}
+
+fn compare_ascii_ci(a: &str, b: &str) -> Ordering {
+    for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 fn compare_natural_cs(a: &str, b: &str) -> Ordering {
@@ -314,20 +444,15 @@ pub fn sort_entries_with_options(
                 .cmp(&b.modified)
                 .then_with(|| compare_names(&a.name, &b.name, opts)),
             SortColumn::Type => {
-                let ext_a = a
-                    .path
+                let ext_a = Path::new(&a.name)
                     .extension()
                     .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let ext_b = b
-                    .path
+                    .unwrap_or("");
+                let ext_b = Path::new(&b.name)
                     .extension()
                     .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                ext_a
-                    .cmp(&ext_b)
+                    .unwrap_or("");
+                compare_ascii_ci(ext_a, ext_b)
                     .then_with(|| compare_names(&a.name, &b.name, opts))
             }
         };
@@ -512,6 +637,69 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+/// Opens an existing regular file with `O_NOFOLLOW` so symlinks are never followed.
+/// Returns a raw fd that the caller owns; it must be closed with `libc::close`.
+pub fn open_nosymlink(path: &Path) -> io::Result<std::os::raw::c_int> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let fd = file.as_raw_fd();
+    // Forget the Rust wrapper so it won't close the fd; the caller owns it.
+    std::mem::forget(file);
+    Ok(fd)
+}
+
+/// Compares an fd's `(dev, ino)`, size, and mtime against expected metadata,
+/// failing closed if a concurrent path substitution or same-size edit changed it.
+pub fn fd_matches_expected(fd: std::os::raw::c_int, expected: &fs::Metadata) -> io::Result<bool> {
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut st) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st.st_dev == expected.dev()
+            && st.st_ino == expected.ino()
+            && st.st_size as u64 == expected.len()
+            && st.st_mtime == expected.mtime()
+            && st.st_mtime_nsec == expected.mtime_nsec())
+    }
+}
+
+/// Atomically swaps two existing paths (`renameat2(RENAME_EXCHANGE)`).
+/// After the swap `a` holds the former contents of `b` and `b` holds the former
+/// contents of `a`. Both paths must exist and both must be on the same filesystem.
+pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
+    let a_c = CString::new(a.as_os_str().as_bytes())?;
+    let b_c = CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated paths remain alive for the duration of renameat2.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD, a_c.as_ptr(), libc::AT_FDCWD, b_c.as_ptr(), libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Closes an fd safely, ignoring errors.
+pub fn close_fd(fd: std::os::raw::c_int) {
+    let _ = unsafe { libc::close(fd) };
+}
+
+/// Fail closed on filesystems without atomic no-replace support.
+pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    let src_c = CString::new(src.as_os_str().as_bytes())?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated paths remain alive for the duration of renameat2.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD, src_c.as_ptr(), libc::AT_FDCWD, dst_c.as_ptr(), libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 pub fn move_item(src: &Path, dst: &Path) -> io::Result<()> {
     if src == dst {
         return Ok(());
@@ -522,7 +710,7 @@ pub fn move_item(src: &Path, dst: &Path) -> io::Result<()> {
             "Cannot move a folder into itself",
         ));
     }
-    match fs::rename(src, dst) {
+    match rename_no_replace(src, dst) {
         Ok(()) => Ok(()),
         Err(e) if e.raw_os_error() == Some(18) => {
             // EXDEV: cross-device link; fall back to copy + remove.
@@ -890,7 +1078,7 @@ pub fn search_recursive(
             if is_dir && !is_symlink {
                 stack.push(path.clone());
             }
-            if name.to_lowercase().contains(&q) {
+            if contains_ignore_case(&name, &q) {
                 results.push(FileEntry {
                     path,
                     name,
@@ -1000,7 +1188,6 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(hasher.finalize_hex())
 }
 
-#[cfg(test)]
 pub fn sha256_bytes(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -1151,6 +1338,7 @@ pub struct FmPrefs {
     pub show_sidebar: bool,
     pub view_mode: String,
     pub grid_mode: bool,
+    pub zoom_percent: u16,
     pub thumb_size: f32,
     pub bookmarks: Vec<PathBuf>,
     pub session_tabs: Vec<PathBuf>,
@@ -1168,7 +1356,10 @@ pub struct FmPrefs {
     pub preview_width: f32,
     pub disk_usage_mode: bool,
     pub show_places_sidebar: bool,
+    /// Retired legacy preference (UI-06): tolerated/ignored on load without affecting migrated pins.
     pub show_bookmarks_sidebar: bool,
+    pub show_tags_sidebar: bool,
+    pub show_smart_searches_sidebar: bool,
     pub show_recent_sidebar: bool,
     pub show_drives_sidebar: bool,
     pub show_network_sidebar: bool,
@@ -1194,10 +1385,17 @@ pub struct FmPrefs {
     pub startup_custom_dir: String,
     pub enable_type_ahead: bool,
     pub inline_rename_enabled: bool,
+    pub destructive_dialog_focus_confirm: bool,
+    pub double_click_empty_goes_up: bool,
+    pub spring_loaded_folders: bool,
+    pub auto_select_created: bool,
+    pub show_toast_notifications: bool,
+    pub show_selection_checkboxes: bool,
     // Views & Sorting
     pub dirs_first: bool,
     pub natural_sort: bool,
     pub case_sensitive_sort: bool,
+    pub group_by: String,
     pub size_format: String,
     pub date_format: String,
     pub show_col_type: bool,
@@ -1210,10 +1408,12 @@ pub struct FmPrefs {
     pub thumbs_videos: bool,
     pub thumbs_pdfs: bool,
     pub thumbs_svgs: bool,
+    pub folder_previews: bool,
     pub max_thumb_image_mb: u64,
     pub max_text_preview_kb: usize,
     // Advanced
     pub custom_terminal: String,
+    pub hidden_toolbar_items: Vec<String>,
 }
 
 impl Default for FmPrefs {
@@ -1225,6 +1425,7 @@ impl Default for FmPrefs {
             show_sidebar: true,
             view_mode: "list".to_owned(),
             grid_mode: false,
+            zoom_percent: 100,
             thumb_size: 112.0,
             bookmarks: Vec::new(),
             session_tabs: Vec::new(),
@@ -1242,6 +1443,8 @@ impl Default for FmPrefs {
             disk_usage_mode: false,
             show_places_sidebar: true,
             show_bookmarks_sidebar: true,
+            show_tags_sidebar: true,
+            show_smart_searches_sidebar: true,
             show_recent_sidebar: true,
             show_drives_sidebar: true,
             show_network_sidebar: true,
@@ -1265,9 +1468,16 @@ impl Default for FmPrefs {
             startup_custom_dir: String::new(),
             enable_type_ahead: true,
             inline_rename_enabled: true,
+            destructive_dialog_focus_confirm: true,
+            double_click_empty_goes_up: true,
+            spring_loaded_folders: true,
+            auto_select_created: true,
+            show_toast_notifications: true,
+            show_selection_checkboxes: true,
             dirs_first: true,
             natural_sort: true,
             case_sensitive_sort: false,
+            group_by: "none".to_owned(),
             size_format: "binary".to_owned(),
             date_format: "iso".to_owned(),
             show_col_type: true,
@@ -1279,9 +1489,11 @@ impl Default for FmPrefs {
             thumbs_videos: true,
             thumbs_pdfs: true,
             thumbs_svgs: true,
+            folder_previews: true,
             max_thumb_image_mb: 25,
             max_text_preview_kb: 64,
             custom_terminal: "auto".to_owned(),
+            hidden_toolbar_items: Vec::new(),
         }
     }
 }
@@ -1301,6 +1513,8 @@ impl FmPrefs {
         };
         let mut prefs = Self::default();
         let mut saw_view_mode = false;
+        let mut saw_zoom_percent = false;
+        let mut saw_thumb_size = false;
         for line in raw.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -1318,9 +1532,16 @@ impl FmPrefs {
                     }
                 }
                 "grid_mode" => prefs.grid_mode = val == "true",
+                "zoom_percent" => {
+                    if let Ok(zp) = val.parse::<u16>() {
+                        prefs.zoom_percent = ((zp.clamp(50, 200) + 5) / 10) * 10;
+                        saw_zoom_percent = true;
+                    }
+                }
                 "thumb_size" => {
                     if let Ok(sz) = val.parse::<f32>() {
-                        prefs.thumb_size = sz.clamp(72.0, 220.0);
+                        prefs.thumb_size = sz.clamp(56.0, 224.0);
+                        saw_thumb_size = true;
                     }
                 }
                 "bookmark" => {
@@ -1370,7 +1591,7 @@ impl FmPrefs {
                 }
                 "sidebar_width" => {
                     if let Ok(w) = val.parse::<f32>() {
-                        prefs.sidebar_width = w.clamp(150.0, 360.0);
+                        prefs.sidebar_width = w.clamp(150.0, 420.0);
                     }
                 }
                 "preview_width" => {
@@ -1380,7 +1601,10 @@ impl FmPrefs {
                 }
                 "disk_usage_mode" => prefs.disk_usage_mode = val == "true",
                 "show_places_sidebar" => prefs.show_places_sidebar = val == "true",
-                "show_bookmarks_sidebar" => prefs.show_bookmarks_sidebar = val == "true",
+                // Legacy key (UI-06): tolerated and ignored so migrated bookmarks/pins are unaffected.
+                "show_bookmarks_sidebar" => {}
+                "show_tags_sidebar" => prefs.show_tags_sidebar = val == "true",
+                "show_smart_searches_sidebar" => prefs.show_smart_searches_sidebar = val == "true",
                 "show_recent_sidebar" => prefs.show_recent_sidebar = val == "true",
                 "show_drives_sidebar" => prefs.show_drives_sidebar = val == "true",
                 "show_network_sidebar" => prefs.show_network_sidebar = val == "true",
@@ -1428,9 +1652,22 @@ impl FmPrefs {
                 "startup_custom_dir" => prefs.startup_custom_dir = val.to_owned(),
                 "enable_type_ahead" => prefs.enable_type_ahead = val == "true",
                 "inline_rename_enabled" => prefs.inline_rename_enabled = val == "true",
+                "destructive_dialog_focus_confirm" => {
+                    prefs.destructive_dialog_focus_confirm = val == "true"
+                }
+                "double_click_empty_goes_up" => prefs.double_click_empty_goes_up = val == "true",
+                "spring_loaded_folders" => prefs.spring_loaded_folders = val == "true",
+                "auto_select_created" => prefs.auto_select_created = val == "true",
+                "show_toast_notifications" => prefs.show_toast_notifications = val == "true",
+                "show_selection_checkboxes" => prefs.show_selection_checkboxes = val == "true",
                 "dirs_first" => prefs.dirs_first = val == "true",
                 "natural_sort" => prefs.natural_sort = val == "true",
                 "case_sensitive_sort" => prefs.case_sensitive_sort = val == "true",
+                "group_by" => {
+                    if matches!(val, "none" | "type" | "date" | "size") {
+                        prefs.group_by = val.to_owned();
+                    }
+                }
                 "size_format" => {
                     if matches!(val, "binary" | "decimal") {
                         prefs.size_format = val.to_owned();
@@ -1450,6 +1687,12 @@ impl FmPrefs {
                 "thumbs_videos" => prefs.thumbs_videos = val == "true",
                 "thumbs_pdfs" => prefs.thumbs_pdfs = val == "true",
                 "thumbs_svgs" => prefs.thumbs_svgs = val == "true",
+                "folder_previews" => prefs.folder_previews = val == "true",
+                "hidden_toolbar_item" => {
+                    if !val.is_empty() && !prefs.hidden_toolbar_items.iter().any(|x| x == val) {
+                        prefs.hidden_toolbar_items.push(val.to_owned());
+                    }
+                }
                 "max_thumb_image_mb" => {
                     if let Ok(mb) = val.parse::<u64>() {
                         prefs.max_thumb_image_mb = mb.clamp(1, 200);
@@ -1469,23 +1712,30 @@ impl FmPrefs {
         if !saw_view_mode && prefs.grid_mode {
             prefs.view_mode = "grid".to_owned();
         }
+        if !saw_zoom_percent && saw_thumb_size {
+            let pct = ((prefs.thumb_size / 112.0 * 100.0).round() as u16).clamp(50, 200);
+            prefs.zoom_percent = ((pct + 5) / 10) * 10;
+        }
+        prefs.thumb_size = (112.0 * prefs.zoom_percent as f32 / 100.0)
+            .round()
+            .clamp(56.0, 224.0);
         prefs.grid_mode = prefs.view_mode == "grid";
         prefs
     }
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let zoom_pct = ((self.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
+        let synced_thumb = (112.0 * zoom_pct as f32 / 100.0).round().clamp(56.0, 224.0);
         let mut out = format!(
-            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\nview_mode={}\ngrid_mode={}\nthumb_size={:.0}\nsession_active_tab={}\nsplit_view={}\nsort_col={}\nsort_order={}\nsize_col_w={:.0}\nmod_col_w={:.0}\nperms_col_w={:.0}\nsidebar_width={:.0}\npreview_width={:.0}\ndisk_usage_mode={}\nshow_places_sidebar={}\nshow_bookmarks_sidebar={}\nshow_recent_sidebar={}\nshow_drives_sidebar={}\nshow_network_sidebar={}\nshow_trash_sidebar={}\nmax_recent_folders={}\nfont_scale={:.2}\nui_font={}\nmono_font={}\ncompact_toolbar={}\nrow_density={}\ngrid_label_lines={}\nshow_git_badges={}\nshow_drive_bars={}\nshow_video_badges={}\nsingle_click_open={}\nconfirm_trash={}\nconfirm_permanent_delete={}\nrestore_session_tabs={}\nremember_folder_views={}\nstartup_mode={}\nstartup_custom_dir={}\nenable_type_ahead={}\ninline_rename_enabled={}\ndirs_first={}\nnatural_sort={}\ncase_sensitive_sort={}\nsize_format={}\ndate_format={}\nshow_col_type={}\nshow_col_size={}\nshow_col_modified={}\nshow_col_perms={}\nthumbs_enabled={}\nthumbs_images={}\nthumbs_videos={}\nthumbs_pdfs={}\nthumbs_svgs={}\nmax_thumb_image_mb={}\nmax_text_preview_kb={}\ncustom_terminal={}\n",
+            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\nview_mode={}\ngrid_mode={}\nzoom_percent={}\nthumb_size={:.0}\nsession_active_tab={}\nsplit_view={}\nsort_col={}\nsort_order={}\nsize_col_w={:.0}\nmod_col_w={:.0}\nperms_col_w={:.0}\nsidebar_width={:.0}\npreview_width={:.0}\ndisk_usage_mode={}\nshow_places_sidebar={}\nshow_tags_sidebar={}\nshow_smart_searches_sidebar={}\nshow_recent_sidebar={}\nshow_drives_sidebar={}\nshow_network_sidebar={}\nshow_trash_sidebar={}\nmax_recent_folders={}\nfont_scale={:.2}\nui_font={}\nmono_font={}\ncompact_toolbar={}\nrow_density={}\ngrid_label_lines={}\nshow_git_badges={}\nshow_drive_bars={}\nshow_video_badges={}\nsingle_click_open={}\nconfirm_trash={}\nconfirm_permanent_delete={}\nrestore_session_tabs={}\nremember_folder_views={}\nstartup_mode={}\nstartup_custom_dir={}\nenable_type_ahead={}\ninline_rename_enabled={}\ndestructive_dialog_focus_confirm={}\ndouble_click_empty_goes_up={}\nspring_loaded_folders={}\nauto_select_created={}\nshow_toast_notifications={}\nshow_selection_checkboxes={}\ndirs_first={}\nnatural_sort={}\ncase_sensitive_sort={}\ngroup_by={}\nsize_format={}\ndate_format={}\nshow_col_type={}\nshow_col_size={}\nshow_col_modified={}\nshow_col_perms={}\nthumbs_enabled={}\nthumbs_images={}\nthumbs_videos={}\nthumbs_pdfs={}\nthumbs_svgs={}\nfolder_previews={}\nmax_thumb_image_mb={}\nmax_text_preview_kb={}\ncustom_terminal={}\n",
             self.theme,
             self.show_hidden,
             self.show_preview,
             self.show_sidebar,
             self.view_mode,
             self.view_mode == "grid",
-            self.thumb_size.clamp(72.0, 220.0),
+            zoom_pct,
+            synced_thumb,
             self.session_active_tab,
             self.split_view,
             self.sort_col,
@@ -1493,11 +1743,12 @@ impl FmPrefs {
             self.size_col_w.clamp(56.0, 240.0),
             self.mod_col_w.clamp(90.0, 260.0),
             self.perms_col_w.clamp(64.0, 180.0),
-            self.sidebar_width.clamp(150.0, 360.0),
+            self.sidebar_width.clamp(150.0, 420.0),
             self.preview_width.clamp(180.0, 560.0),
             self.disk_usage_mode,
             self.show_places_sidebar,
-            self.show_bookmarks_sidebar,
+            self.show_tags_sidebar,
+            self.show_smart_searches_sidebar,
             self.show_recent_sidebar,
             self.show_drives_sidebar,
             self.show_network_sidebar,
@@ -1521,9 +1772,16 @@ impl FmPrefs {
             self.startup_custom_dir,
             self.enable_type_ahead,
             self.inline_rename_enabled,
+            self.destructive_dialog_focus_confirm,
+            self.double_click_empty_goes_up,
+            self.spring_loaded_folders,
+            self.auto_select_created,
+            self.show_toast_notifications,
+            self.show_selection_checkboxes,
             self.dirs_first,
             self.natural_sort,
             self.case_sensitive_sort,
+            self.group_by,
             self.size_format,
             self.date_format,
             self.show_col_type,
@@ -1535,6 +1793,7 @@ impl FmPrefs {
             self.thumbs_videos,
             self.thumbs_pdfs,
             self.thumbs_svgs,
+            self.folder_previews,
             self.max_thumb_image_mb.clamp(1, 200),
             self.max_text_preview_kb.clamp(8, 1024),
             self.custom_terminal,
@@ -1559,7 +1818,12 @@ impl FmPrefs {
             out.push_str(&r.display().to_string());
             out.push('\n');
         }
-        fs::write(path, out)
+        for item in &self.hidden_toolbar_items {
+            out.push_str("hidden_toolbar_item=");
+            out.push_str(item);
+            out.push('\n');
+        }
+        atomic_write_file(path, out.as_bytes())
     }
 }
 
@@ -1607,11 +1871,8 @@ pub fn load_folder_views(path: &Path) -> HashMap<PathBuf, String> {
     map
 }
 
-/// Save per-folder view mode overrides to `folder_views.ini`.
+/// Save per-folder view mode overrides to `folder_views.ini` atomically.
 pub fn save_folder_views(path: &Path, map: &HashMap<PathBuf, String>) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let mut entries: Vec<(&PathBuf, &String)> = map.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     let mut out = String::new();
@@ -1626,7 +1887,7 @@ pub fn save_folder_views(path: &Path, map: &HashMap<PathBuf, String>) -> io::Res
             }
         }
     }
-    fs::write(path, out)
+    atomic_write_file(path, out.as_bytes())
 }
 
 pub struct FolderSizeResult {
@@ -1700,6 +1961,127 @@ impl FolderSizeWorker {
             out.push(item);
         }
         out
+    }
+}
+
+/// Encodes local file paths as RFC 2483 `text/uri-list` (`file:///...` lines).
+pub fn encode_uri_list(paths: &[PathBuf]) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::new();
+    for p in paths {
+        out.push_str("file://");
+        for &b in p.as_os_str().as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Parses an RFC 2483 `text/uri-list` string into local `PathBuf`s (skipping comments & invalid URIs).
+pub fn parse_uri_list_paths(raw: &str) -> Vec<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let rest = if let Some(r) = trimmed.strip_prefix("file://localhost") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("file://") {
+            r
+        } else {
+            continue;
+        };
+        if !rest.starts_with('/') {
+            continue;
+        }
+        let bytes = rest.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex_str, 16)
+            {
+                decoded.push(val);
+                i += 3;
+                continue;
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+        let path = PathBuf::from(OsString::from_vec(decoded));
+        if path.symlink_metadata().is_ok() && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Writes `text/uri-list` to the Linux OS clipboard (`wl-copy` on Wayland, `xclip` on X11) on a detached background thread.
+pub fn write_os_file_clipboard(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let payload = encode_uri_list(&paths);
+    std::thread::spawn(move || {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let mut cmd = if is_wayland {
+            let mut c = Command::new("wl-copy");
+            c.args(["--type", "text/uri-list"]);
+            c
+        } else {
+            let mut c = Command::new("xclip");
+            c.args(["-selection", "clipboard", "-t", "text/uri-list"]);
+            c
+        };
+        if let Ok(mut child) = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    });
+}
+
+/// Reads local file paths from the Linux OS clipboard (`text/uri-list`) if available.
+pub fn read_os_file_clipboard() -> Vec<PathBuf> {
+    use std::process::{Command, Stdio};
+
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let out = if is_wayland {
+        Command::new("wl-paste")
+            .args(["--no-newline", "--type", "text/uri-list"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+    } else {
+        Command::new("xclip")
+            .args(["-o", "-selection", "clipboard", "-t", "text/uri-list"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+    };
+    match out {
+        Ok(o) if o.status.success() => parse_uri_list_paths(&String::from_utf8_lossy(&o.stdout)),
+        _ => Vec::new(),
     }
 }
 
@@ -1985,7 +2367,8 @@ mod tests {
             show_sidebar: true,
             view_mode: "compact".to_owned(),
             grid_mode: false,
-            thumb_size: 160.0,
+            zoom_percent: 140,
+            thumb_size: 157.0,
             bookmarks: vec![dir.clone(), sub.clone()],
             session_tabs: vec![dir.clone(), sub.clone()],
             session_active_tab: 1,
@@ -2152,5 +2535,95 @@ mod tests {
         assert!(extracted.join("document_report_0002_final_v2.txt").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_show_bookmarks_sidebar_is_ignored_without_deleting_pins() {
+        let dir = make_temp_dir("ui06-bookmarks");
+        let prefs_file = dir.join("prefs.ini");
+        fs::write(
+            &prefs_file,
+            "theme=obsidian\nshow_bookmarks_sidebar=false\nbookmark=/tmp/pin_one\nbookmark=/tmp/pin_two\n",
+        )
+        .unwrap();
+
+        let loaded = FmPrefs::load_from(&prefs_file);
+        assert!(loaded.show_bookmarks_sidebar);
+        assert_eq!(
+            loaded.bookmarks,
+            vec![PathBuf::from("/tmp/pin_one"), PathBuf::from("/tmp/pin_two")]
+        );
+
+        loaded.save_to(&prefs_file).unwrap();
+        let saved = fs::read_to_string(&prefs_file).unwrap();
+        assert!(
+            !saved.contains("show_bookmarks_sidebar="),
+            "retired key should not be written back"
+        );
+        assert!(saved.contains("bookmark=/tmp/pin_one"));
+        assert!(saved.contains("bookmark=/tmp/pin_two"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_and_folder_views_save_report_errors_on_directory_and_readonly_parent() {
+        let dir = make_temp_dir("sys07-prefs-err");
+
+        // 1. Directory substituted at destination path must fail and leave no stray temp files.
+        let prefs_as_dir = dir.join("prefs.ini");
+        fs::create_dir(&prefs_as_dir).unwrap();
+        assert!(FmPrefs::default().save_to(&prefs_as_dir).is_err());
+
+        let fv_as_dir = dir.join("folder_views.ini");
+        fs::create_dir(&fv_as_dir).unwrap();
+        let mut map = HashMap::new();
+        map.insert(dir.clone(), "grid".to_owned());
+        assert!(save_folder_views(&fv_as_dir, &map).is_err());
+
+        let stray: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(stray.is_empty(), "expected no leftover temp files: {stray:?}");
+
+        // 2. Read-only parent directory fails, then retry succeeds after restoring permissions.
+        if unsafe { libc::geteuid() } != 0 {
+            let ro_dir = dir.join("readonly");
+            fs::create_dir(&ro_dir).unwrap();
+            let ro_prefs = ro_dir.join("prefs.ini");
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+            assert!(FmPrefs::default().save_to(&ro_prefs).is_err());
+
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let updated = FmPrefs {
+                theme: "nord".to_owned(),
+                ..FmPrefs::default()
+            };
+            updated.save_to(&ro_prefs).expect("retry save should succeed");
+            assert_eq!(FmPrefs::load_from(&ro_prefs).theme, "nord");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_alloc_case_insensitive_compare_and_substring_match() {
+        let opts = SortOptions {
+            dirs_first: true,
+            natural_sort: false,
+            case_sensitive: false,
+        };
+        assert_eq!(compare_names("Alpha", "alpha", opts), Ordering::Less);
+        assert_eq!(compare_names("alpha", "Beta", opts), Ordering::Less);
+        assert_eq!(compare_names("Übung", "übung", opts), Ordering::Less);
+        assert_eq!(compare_names("file10", "file2", opts), Ordering::Less);
+
+        assert!(contains_ignore_case("HelloWorld.TXT", "world"));
+        assert!(contains_ignore_case("ÜberFile.txt", "über"));
+        assert!(!contains_ignore_case("short", "longer_needle"));
+        assert!(contains_ignore_case("anything", ""));
     }
 }

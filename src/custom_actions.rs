@@ -61,17 +61,10 @@ pub fn load_actions_from(path: &Path) -> Vec<CustomAction> {
     parse_actions_ini(&content)
 }
 
-/// Save custom actions to an INI file, creating parent directories if needed.
+/// Save custom actions to an INI file atomically, creating parent directories if needed.
 pub fn save_actions_to(path: &Path, actions: &[CustomAction]) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create config directory {}: {e}", parent.display()))?;
-    }
-
     let serialized = serialize_actions_ini(actions);
-    fs::write(path, serialized)
+    crate::fs_ops::atomic_write_file(path, serialized.as_bytes())
         .map_err(|e| format!("Failed to write actions file {}: {e}", path.display()))
 }
 
@@ -577,5 +570,30 @@ mod tests {
         assert_eq!(written, "a 'b' $HOME.txt");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_actions_save_reports_error_on_directory_and_readonly_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir_target = unique_temp_path("actions.ini");
+        fs::create_dir_all(&dir_target).unwrap();
+        let actions = default_starter_actions();
+        assert!(save_actions_to(&dir_target, &actions).is_err());
+
+        let base = dir_target.parent().unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            let ro = base.join("ro");
+            fs::create_dir_all(&ro).unwrap();
+            let file = ro.join("actions.ini");
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(save_actions_to(&file, &actions).is_err());
+
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+            save_actions_to(&file, &actions).expect("retry should succeed");
+            assert_eq!(load_actions_from(&file), actions);
+        }
+
+        let _ = fs::remove_dir_all(base);
     }
 }

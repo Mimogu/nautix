@@ -272,7 +272,6 @@ fn system_font_search_dirs() -> Vec<PathBuf> {
         "/usr/share/fonts/opentype/cantarell",
         "/usr/share/fonts/opentype/fira",
         "/usr/share/fonts/google-noto",
-        "/usr/share/fonts/cantarell",
         "/usr/share/fonts",
     ] {
         let p = PathBuf::from(d);

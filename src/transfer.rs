@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -41,6 +42,7 @@ pub struct ConflictPrompt {
     pub dst_modified: Option<SystemTime>,
     pub src_is_dir: bool,
     pub dst_is_dir: bool,
+    pub can_overwrite: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -55,16 +57,122 @@ pub struct TransferProgress {
 
 #[derive(Debug)]
 pub enum TransferEvent {
-    Progress(TransferProgress),
-    Conflict(ConflictPrompt),
     Finished {
         op: TransferOp,
         ok_count: usize,
         skipped: usize,
         cancelled: bool,
-        moved_pairs: Vec<(PathBuf, PathBuf)>,
-        last_error: Option<String>,
+        completed_pairs: Vec<(PathBuf, PathBuf)>,
+        replacements: Vec<(PathBuf, PathBuf)>,
+        errors: Vec<String>,
         target_dir: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartialTransferItem {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub completed_children: Vec<PathBuf>,
+    pub cancelled_child: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnremovedMoveSource {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransferReport {
+    pub completed_items: usize,
+    pub skipped_items: usize,
+    pub partial_items: Vec<PartialTransferItem>,
+    pub cancelled_remaining: Vec<PathBuf>,
+    pub unremoved_move_sources: Vec<UnremovedMoveSource>,
+}
+
+impl TransferReport {
+    /// Returns a human-readable summary when a transfer had partial folder copies,
+    /// unstarted cancelled items, or cross-device moves whose source could not be removed.
+    pub fn status_detail(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.partial_items.is_empty() {
+            let details: Vec<String> = self
+                .partial_items
+                .iter()
+                .map(|p| {
+                    let src_name = p
+                        .src
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.src.display().to_string());
+                    let dst_name = p
+                        .dst
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.dst.display().to_string());
+                    match &p.cancelled_child {
+                        Some(child) => {
+                            let child_name = child
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| child.display().to_string());
+                            format!(
+                                "{src_name} -> {dst_name} ({} child item(s) copied, stopped at {child_name})",
+                                p.completed_children.len()
+                            )
+                        }
+                        None => format!(
+                            "{src_name} -> {dst_name} ({} child item(s) copied)",
+                            p.completed_children.len()
+                        ),
+                    }
+                })
+                .collect();
+            parts.push(format!("partial: {}", details.join("; ")));
+        }
+        if !self.cancelled_remaining.is_empty() {
+            parts.push(format!(
+                "{} remaining item(s) not started (completed {}, skipped {})",
+                self.cancelled_remaining.len(),
+                self.completed_items,
+                self.skipped_items
+            ));
+        }
+        if !self.unremoved_move_sources.is_empty() {
+            let details: Vec<String> = self
+                .unremoved_move_sources
+                .iter()
+                .map(|u| {
+                    format!(
+                        "{} -> {} (source kept: {})",
+                        u.src.display(),
+                        u.dst.display(),
+                        u.error
+                    )
+                })
+                .collect();
+            parts.push(format!(
+                "copied without removing source: {}",
+                details.join("; ")
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" | "))
+        }
+    }
+}
+
+enum WorkerEvent {
+    Progress(TransferProgress),
+    Conflict(ConflictPrompt),
+    Finished {
+        event: TransferEvent,
+        report: TransferReport,
     },
 }
 
@@ -73,7 +181,8 @@ pub struct ActiveTransfer {
     pub pending_conflict: Option<ConflictPrompt>,
     cancel_flag: Arc<AtomicBool>,
     resolve_tx: Sender<ConflictResolution>,
-    event_rx: Receiver<TransferEvent>,
+    event_rx: Receiver<WorkerEvent>,
+    report: Option<TransferReport>,
 }
 
 impl ActiveTransfer {
@@ -84,7 +193,7 @@ impl ActiveTransfer {
         repaint_ctx: egui::Context,
     ) -> Self {
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let (event_tx, event_rx) = mpsc::channel::<TransferEvent>();
+        let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
         let (resolve_tx, resolve_rx) = mpsc::channel::<ConflictResolution>();
 
         let initial_progress = TransferProgress {
@@ -100,7 +209,7 @@ impl ActiveTransfer {
         thread::Builder::new()
             .name("rust-fm-transfer".to_owned())
             .spawn(move || {
-                run_transfer(
+                run_transfer_with_hooks(
                     op,
                     sources,
                     target_dir,
@@ -108,6 +217,7 @@ impl ActiveTransfer {
                     event_tx,
                     resolve_rx,
                     repaint_ctx,
+                    TransferHooks::real(),
                 );
             })
             .expect("failed to spawn transfer worker");
@@ -118,6 +228,7 @@ impl ActiveTransfer {
             cancel_flag,
             resolve_tx,
             event_rx,
+            report: None,
         }
     }
 
@@ -145,19 +256,26 @@ impl ActiveTransfer {
         let mut finished = None;
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
-                TransferEvent::Progress(p) => {
+                WorkerEvent::Progress(p) => {
                     self.progress = p;
                 }
-                TransferEvent::Conflict(c) => {
+                WorkerEvent::Conflict(c) => {
                     self.pending_conflict = Some(c);
                 }
-                fin @ TransferEvent::Finished { .. } => {
+                WorkerEvent::Finished { event, report } => {
                     self.pending_conflict = None;
-                    finished = Some(fin);
+                    self.report = Some(report);
+                    finished = Some(event);
                 }
             }
         }
         finished
+    }
+
+    /// Returns and consumes the structured [`TransferReport`] captured when `poll()`
+    /// returned `Some(TransferEvent::Finished { .. })`.
+    pub fn take_report(&mut self) -> Option<TransferReport> {
+        self.report.take()
     }
 }
 
@@ -189,26 +307,65 @@ fn scan_total_bytes(sources: &[PathBuf]) -> u64 {
     total
 }
 
-fn run_transfer(
+#[derive(Clone, Copy)]
+struct TransferHooks {
+    rename_no_replace: fn(&Path, &Path) -> io::Result<()>,
+    remove_source: fn(&Path) -> io::Result<()>,
+}
+
+impl TransferHooks {
+    fn real() -> Self {
+        Self {
+            rename_no_replace: fs_ops::rename_no_replace,
+            remove_source: fs_ops::delete_permanently,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PartialDirState {
+    created_root: bool,
+    completed_children: Vec<PathBuf>,
+    cancelled_child: Option<PathBuf>,
+}
+
+impl PartialDirState {
+    fn has_partial_output(&self) -> bool {
+        self.created_root || !self.completed_children.is_empty()
+    }
+}
+
+enum MoveOutcome {
+    Completed,
+    CopiedSourceNotRemoved(io::Error),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_transfer_with_hooks(
     op: TransferOp,
     sources: Vec<PathBuf>,
     target_dir: PathBuf,
     cancel: Arc<AtomicBool>,
-    event_tx: Sender<TransferEvent>,
+    event_tx: Sender<WorkerEvent>,
     resolve_rx: Receiver<ConflictResolution>,
     repaint_ctx: egui::Context,
+    hooks: TransferHooks,
 ) {
     let bytes_total = scan_total_bytes(&sources);
     let items_total = sources.len();
     let mut bytes_done = 0u64;
     let mut ok_count = 0usize;
     let mut skipped = 0usize;
-    let mut last_error: Option<String> = None;
-    let mut moved_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut completed_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut replacements = Vec::new();
+    let mut partial_items: Vec<PartialTransferItem> = Vec::new();
+    let mut cancelled_remaining: Vec<PathBuf> = Vec::new();
+    let mut unremoved_move_sources: Vec<UnremovedMoveSource> = Vec::new();
     let mut sticky_policy: Option<ConflictAction> = None;
 
     let emit_progress = |name: &str, done_items: usize, done_bytes: u64| {
-        let _ = event_tx.send(TransferEvent::Progress(TransferProgress {
+        let _ = event_tx.send(WorkerEvent::Progress(TransferProgress {
             op,
             current_name: name.to_owned(),
             items_done: done_items,
@@ -221,161 +378,357 @@ fn run_transfer(
 
     for (idx, src) in sources.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
+            cancelled_remaining.extend(sources[idx..].iter().cloned());
             break;
         }
-        if src == &target_dir {
-            skipped += 1;
-            continue;
-        }
-        if op == TransferOp::Move && src.parent() == Some(target_dir.as_path()) {
-            skipped += 1;
-            continue;
-        }
-        let Some(file_name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        let Some(name) = src.file_name() else {
             continue;
         };
+        let file_name = name.to_string_lossy();
+
+        let is_same_dir = same_directory(src, &target_dir);
+        if op == TransferOp::Move && is_same_dir {
+            skipped += 1;
+            continue;
+        }
 
         emit_progress(&file_name, idx, bytes_done);
 
-        let mut dst = target_dir.join(&file_name);
+        // Same-folder copy always receives a distinct sibling name before conflict handling.
+        let mut dst = if op == TransferOp::Copy && is_same_dir {
+            fs_ops::unique_destination(&target_dir, &file_name)
+        } else {
+            target_dir.join(name)
+        };
+        let mut replacement = None;
 
-        // Guard against copying/moving a directory into itself BEFORE any conflict deletion!
-        // (Same-folder Copy of a folder onto itself auto-renames to a sibling copy instead.)
-        if !(op == TransferOp::Copy && src == &dst)
-            && fs::symlink_metadata(src).is_ok_and(|m| m.is_dir())
+        // Guard against copying/moving a directory into itself, a descendant, or a symlink
+        // alias to self/descendant BEFORE any conflict prompting or replacement!
+        if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir())
             && is_same_or_descendant(src, &dst)
         {
             let verb = if op == TransferOp::Copy { "copy" } else { "move" };
-            last_error = Some(format!("{file_name}: Cannot {verb} a folder into itself"));
+            errors.push(format!("{file_name}: Cannot {verb} a folder into itself"));
             continue;
         }
 
-        let dst_exists = dst.exists() || fs::symlink_metadata(&dst).is_ok();
-
-        if dst_exists {
-            // Same-folder copy always auto-renames cleanly without nagging.
-            if op == TransferOp::Copy && src == &dst {
-                dst = fs_ops::unique_destination(&target_dir, &file_name);
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+            let src_meta = fs::symlink_metadata(src).ok();
+            let can_overwrite = dst_meta.is_file()
+                && src_meta.as_ref().is_some_and(|m| {
+                    m.is_file() && (m.dev(), m.ino()) != (dst_meta.dev(), dst_meta.ino())
+                });
+            let action = if let Some(policy) = sticky_policy {
+                policy
             } else {
-                let action = if let Some(policy) = sticky_policy {
-                    policy
-                } else {
-                    let src_meta = fs::symlink_metadata(src).ok();
-                    let dst_meta = fs::symlink_metadata(&dst).ok();
-                    let prompt = ConflictPrompt {
-                        src: src.clone(),
-                        dst: dst.clone(),
-                        src_size: src_meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                        dst_size: dst_meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                        src_modified: src_meta.as_ref().and_then(|m| m.modified().ok()),
-                        dst_modified: dst_meta.as_ref().and_then(|m| m.modified().ok()),
-                        src_is_dir: src_meta.as_ref().is_some_and(|m| m.is_dir()),
-                        dst_is_dir: dst_meta.as_ref().is_some_and(|m| m.is_dir()),
-                    };
-                    let _ = event_tx.send(TransferEvent::Conflict(prompt));
-                    repaint_ctx.request_repaint();
-
-                    match resolve_rx.recv() {
-                        Ok(res) => {
-                            if res.apply_to_all && res.action != ConflictAction::Cancel {
-                                sticky_policy = Some(res.action);
-                            }
-                            res.action
-                        }
-                        Err(_) => ConflictAction::Cancel,
-                    }
+                let prompt = ConflictPrompt {
+                    src: src.clone(),
+                    dst: dst.clone(),
+                    src_size: src_meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                    dst_size: dst_meta.len(),
+                    src_modified: src_meta.as_ref().and_then(|m| m.modified().ok()),
+                    dst_modified: dst_meta.modified().ok(),
+                    src_is_dir: src_meta.as_ref().is_some_and(|m| m.is_dir()),
+                    dst_is_dir: dst_meta.is_dir(),
+                    can_overwrite,
                 };
+                let _ = event_tx.send(WorkerEvent::Conflict(prompt));
+                repaint_ctx.request_repaint();
 
-                match action {
-                    ConflictAction::Cancel => {
-                        cancel.store(true, Ordering::Relaxed);
-                        break;
+                match resolve_rx.recv() {
+                    Ok(res) => {
+                        if res.apply_to_all && res.action != ConflictAction::Cancel {
+                            sticky_policy = Some(res.action);
+                        }
+                        res.action
                     }
-                    ConflictAction::Skip => {
-                        skipped += 1;
+                    Err(_) => ConflictAction::Cancel,
+                }
+            };
+
+            match action {
+                ConflictAction::Cancel => {
+                    cancel.store(true, Ordering::Relaxed);
+                    cancelled_remaining.extend(sources[idx..].iter().cloned());
+                    break;
+                }
+                ConflictAction::Skip => {
+                    skipped += 1;
+                    continue;
+                }
+                ConflictAction::AutoRename => {
+                    dst = fs_ops::unique_destination(&target_dir, &file_name);
+                }
+                ConflictAction::Overwrite => {
+                    if !can_overwrite {
+                        errors.push(format!("Cannot overwrite {file_name}; use Auto-Rename"));
                         continue;
                     }
-                    ConflictAction::AutoRename => {
-                        dst = fs_ops::unique_destination(&target_dir, &file_name);
-                    }
-                    ConflictAction::Overwrite => {
-                        if let Err(e) = fs_ops::delete_permanently(&dst) {
-                            last_error = Some(format!("Cannot overwrite {file_name}: {e}"));
-                            continue;
-                        }
-                    }
+                    replacement = Some(dst_meta);
                 }
             }
         }
 
-        let res = match op {
-            TransferOp::Copy => copy_chunked_recursive(
+        let mut partial_state = PartialDirState::default();
+        let mut progress = |name: &str, done| emit_progress(name, idx, done);
+        let res: io::Result<MoveOutcome> = match (op, replacement.as_ref()) {
+            (TransferOp::Copy, Some(old)) => copy_file_chunked(
+                src,
+                &dst,
+                Some(old),
+                &cancel,
+                &mut bytes_done,
+                &mut progress,
+            )
+            .map(|()| MoveOutcome::Completed),
+            (TransferOp::Copy, None) => copy_chunked_recursive(
                 src,
                 &dst,
                 &cancel,
                 &mut bytes_done,
-                &mut |name, done_b| emit_progress(name, idx, done_b),
-            ),
-            TransferOp::Move => move_chunked(
+                &mut partial_state,
+                &mut progress,
+            )
+            .map(|()| MoveOutcome::Completed),
+            (TransferOp::Move, old) => move_chunked_with(
                 src,
                 &dst,
+                old,
                 &cancel,
                 &mut bytes_done,
-                &mut |name, done_b| emit_progress(name, idx, done_b),
+                &mut partial_state,
+                &mut progress,
+                hooks,
             ),
         };
 
         match res {
-            Ok(()) => {
+            Ok(MoveOutcome::Completed) => {
                 ok_count += 1;
-                if op == TransferOp::Move {
-                    moved_pairs.push((src.clone(), dst));
+                if replacement.is_some() {
+                    replacements.push((src.clone(), dst));
+                } else {
+                    completed_pairs.push((src.clone(), dst));
                 }
             }
+            Ok(MoveOutcome::CopiedSourceNotRemoved(rm_err)) => {
+                let err_str = rm_err.to_string();
+                errors.push(format!(
+                    "{file_name}: Copied to {}, but original source could not be removed ({err_str}); kept both copies",
+                    dst.display()
+                ));
+                unremoved_move_sources.push(UnremovedMoveSource {
+                    src: src.clone(),
+                    dst,
+                    error: err_str,
+                });
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted && cancel.load(Ordering::Relaxed) => {
+                if partial_state.has_partial_output() {
+                    partial_items.push(PartialTransferItem {
+                        src: src.clone(),
+                        dst,
+                        completed_children: partial_state.completed_children,
+                        cancelled_child: partial_state.cancelled_child,
+                    });
+                } else {
+                    cancelled_remaining.push(src.clone());
+                }
+                cancelled_remaining.extend(sources[idx + 1..].iter().cloned());
                 break;
             }
             Err(e) => {
-                last_error = Some(format!("{file_name}: {e}"));
+                let msg = format!("{file_name}: {e}");
+                errors.push(msg);
             }
         }
 
         emit_progress(&file_name, idx + 1, bytes_done);
     }
 
-    let _ = event_tx.send(TransferEvent::Finished {
+    let report = TransferReport {
+        completed_items: ok_count,
+        skipped_items: skipped,
+        partial_items,
+        cancelled_remaining,
+        unremoved_move_sources,
+    };
+    let event = TransferEvent::Finished {
         op,
         ok_count,
         skipped,
         cancelled: cancel.load(Ordering::Relaxed),
-        moved_pairs,
-        last_error,
+        completed_pairs,
+        replacements,
+        errors,
         target_dir,
-    });
+    };
+    let _ = event_tx.send(WorkerEvent::Finished { event, report });
     repaint_ctx.request_repaint();
+}
+
+fn same_directory(src: &Path, target_dir: &Path) -> bool {
+    let Some(parent) = src.parent() else {
+        return false;
+    };
+    if parent == target_dir {
+        return true;
+    }
+    match (fs::canonicalize(parent), fs::canonicalize(target_dir)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
     let Ok(canon_src) = fs::canonicalize(src) else {
         return false;
     };
-    for ancestor in dst.ancestors() {
-        if let Ok(canon_anc) = fs::canonicalize(ancestor) {
-            return canon_anc.starts_with(&canon_src);
+    // 1. Check dst itself if it already exists/resolves (catches symlink aliases pointing to src
+    //    or a descendant of src).
+    if let Ok(canon_dst) = fs::canonicalize(dst)
+        && canon_dst.starts_with(&canon_src)
+    {
+        return true;
+    }
+    // 2. Check the nearest existing ancestor of dst's parent (catches target_dir being src,
+    //    a descendant of src, or a symlink alias to either, even when dst already exists as a
+    //    symlink pointing outside src).
+    if let Some(parent) = dst.parent() {
+        for ancestor in parent.ancestors() {
+            if let Ok(canon_anc) = fs::canonicalize(ancestor) {
+                if canon_anc.starts_with(&canon_src) {
+                    return true;
+                }
+                break;
+            }
         }
     }
     false
 }
 
+// Exchange changes ctime, so only check it before the swap.
+fn same_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    stamp(a) == stamp(b)
+}
+
+fn check_unchanged(path: &Path, expected: &fs::Metadata) -> io::Result<()> {
+    let current = fs::symlink_metadata(path)?;
+    if !same_version(&current, expected)
+        || (current.ctime(), current.ctime_nsec()) != (expected.ctime(), expected.ctime_nsec())
+    {
+        return Err(io::Error::other(format!("{} changed; retry the transfer", path.display())));
+    }
+    Ok(())
+}
+
+fn replace_file(
+    incoming: &Path,
+    new: &fs::Metadata,
+    dst: &Path,
+    old: &fs::Metadata,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    // Hold `O_NOFOLLOW` fds on both endpoints to verify they still refer to the
+    // approved inodes right before the exchange. This closes the path-substitution
+    // window between conflict checking and the atomic renameat2 exchange.
+    let incoming_fd = fs_ops::open_nosymlink(incoming)?;
+    let dst_fd = fs_ops::open_nosymlink(dst)?;
+    let result = (|| {
+        if !fs_ops::fd_matches_expected(incoming_fd, new)? {
+            return Err(io::Error::other("Incoming file changed before overwrite"));
+        }
+        if !fs_ops::fd_matches_expected(dst_fd, old)? {
+            return Err(io::Error::other("Destination changed; retry the transfer"));
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+        }
+
+        // Atomically swap the two paths. `renameat2(RENAME_EXCHANGE)` is atomic:
+        // no other process can interleave between removing and inserting entries.
+        fs_ops::rename_exchange(incoming, dst)?;
+
+        // Post-exchange, verify the paths hold the expected inodes. If a path was
+        // substituted between fd verification and the exchange, this catches it.
+        let current_incoming = fs::symlink_metadata(incoming)?;
+        let current_dst = fs::symlink_metadata(dst)?;
+        let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        if stamp(&current_incoming) != stamp(old) || stamp(&current_dst) != stamp(new) {
+            // Roll back: swap again to restore both endpoints.
+            let _ = fs_ops::rename_exchange(incoming, dst);
+            return Err(io::Error::other("File changed; overwrite rolled back"));
+        }
+
+        Ok(())
+    })();
+    fs_ops::close_fd(incoming_fd);
+    fs_ops::close_fd(dst_fd);
+    if result.is_ok() {
+        let _ = fs::remove_file(incoming);
+    }
+    result
+}
+
 fn copy_file_chunked(
     src: &Path,
     dst: &Path,
+    old: Option<&fs::Metadata>,
     cancel: &AtomicBool,
     bytes_done: &mut u64,
     on_progress: &mut impl FnMut(&str, u64),
 ) -> io::Result<()> {
     let mut reader = File::open(src)?;
-    let mut writer = File::create(dst)?;
+    let meta = reader.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("Expected a regular file"));
+    }
+    // Only publish a replacement after every write has succeeded. Exclusive creation
+    // also protects an unoccupied destination that appeared after conflict checking.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let output = if old.is_some() {
+        dst.with_file_name(format!(
+            ".rust-fm-{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    } else {
+        dst.to_owned()
+    };
+    let mut writer = File::options().write(true).create_new(true).mode(0o600).open(&output)?;
+    let result = (|| {
+        stream_contents(src, &mut reader, &mut writer, cancel, bytes_done, on_progress)?;
+        if reader.metadata()?.len() != meta.len() || writer.metadata()?.len() != meta.len() {
+            return Err(io::Error::other("Source size changed during copy"));
+        }
+        writer.set_permissions(meta.permissions())?;
+        if let Some(old) = old {
+            writer.sync_all()?;
+            check_unchanged(src, &meta)?;
+            replace_file(&output, &writer.metadata()?, dst, old, cancel)?;
+            // `replace_file` exchanged output with dst; output now holds the old content,
+            // so remove it to complete the replacement.
+            let _ = fs::remove_file(&output);
+        }
+        Ok(())
+    })();
+    if result.is_err()
+        && let (Ok(owned), Ok(current)) = (writer.metadata(), fs::symlink_metadata(&output))
+        && (owned.dev(), owned.ino()) == (current.dev(), current.ino())
+    {
+        let _ = fs::remove_file(&output);
+    }
+    result
+}
+
+fn stream_contents(
+    src: &Path,
+    reader: &mut File,
+    writer: &mut File,
+    cancel: &AtomicBool,
+    bytes_done: &mut u64,
+    on_progress: &mut impl FnMut(&str, u64),
+) -> io::Result<()> {
     let name = src
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -384,8 +737,6 @@ fn copy_file_chunked(
     let mut buf = vec![0u8; CHUNK_SIZE];
     loop {
         if cancel.load(Ordering::Relaxed) {
-            drop(writer);
-            let _ = fs::remove_file(dst);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
         }
         let n = reader.read(&mut buf)?;
@@ -396,9 +747,6 @@ fn copy_file_chunked(
         *bytes_done = bytes_done.saturating_add(n as u64);
         on_progress(&name, *bytes_done);
     }
-    if let Ok(meta) = fs::metadata(src) {
-        let _ = fs::set_permissions(dst, meta.permissions());
-    }
     Ok(())
 }
 
@@ -407,6 +755,7 @@ fn copy_chunked_recursive(
     dst: &Path,
     cancel: &AtomicBool,
     bytes_done: &mut u64,
+    partial: &mut PartialDirState,
     on_progress: &mut impl FnMut(&str, u64),
 ) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
@@ -425,16 +774,43 @@ fn copy_chunked_recursive(
                 "Cannot copy a folder into itself",
             ));
         }
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
+        fs::create_dir(dst)?;
+        partial.created_root = true;
+        let mut entries: Vec<_> = fs::read_dir(src)?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
             let child_dst = dst.join(entry.file_name());
-            copy_chunked_recursive(&entry.path(), &child_dst, cancel, bytes_done, on_progress)?;
+            if cancel.load(Ordering::Relaxed) {
+                if partial.cancelled_child.is_none() {
+                    partial.cancelled_child = Some(child_dst);
+                }
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+            }
+            match copy_chunked_recursive(
+                &entry.path(),
+                &child_dst,
+                cancel,
+                bytes_done,
+                partial,
+                on_progress,
+            ) {
+                Ok(()) => partial.completed_children.push(child_dst),
+                Err(e)
+                    if e.kind() == io::ErrorKind::Interrupted
+                        && cancel.load(Ordering::Relaxed) =>
+                {
+                    if partial.cancelled_child.is_none() {
+                        partial.cancelled_child = Some(child_dst);
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
         }
         let _ = fs::set_permissions(dst, meta.permissions());
         Ok(())
     } else if meta.is_file() {
-        copy_file_chunked(src, dst, cancel, bytes_done, on_progress)
+        copy_file_chunked(src, dst, None, cancel, bytes_done, on_progress)
     } else {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -443,15 +819,19 @@ fn copy_chunked_recursive(
     }
 }
 
-fn move_chunked(
+#[allow(clippy::too_many_arguments)]
+fn move_chunked_with(
     src: &Path,
     dst: &Path,
+    old: Option<&fs::Metadata>,
     cancel: &AtomicBool,
     bytes_done: &mut u64,
+    partial: &mut PartialDirState,
     on_progress: &mut impl FnMut(&str, u64),
-) -> io::Result<()> {
+    hooks: TransferHooks,
+) -> io::Result<MoveOutcome> {
     if src == dst {
-        return Ok(());
+        return Ok(MoveOutcome::Completed);
     }
     if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir()) && is_same_or_descendant(src, dst) {
         return Err(io::Error::new(
@@ -459,7 +839,16 @@ fn move_chunked(
             "Cannot move a folder into itself",
         ));
     }
-    match fs::rename(src, dst) {
+    let moved = if let Some(old) = old {
+        let new = fs::symlink_metadata(src)?;
+        if !new.is_file() {
+            return Err(io::Error::other("Move source changed; retry the transfer"));
+        }
+        replace_file(src, &new, dst, old, cancel)
+    } else {
+        (hooks.rename_no_replace)(src, dst)
+    };
+    match moved {
         Ok(()) => {
             if let Ok(meta) = fs::symlink_metadata(dst) {
                 if meta.is_file() {
@@ -469,12 +858,18 @@ fn move_chunked(
                         bytes_done.saturating_add(scan_total_bytes(&[dst.to_path_buf()]));
                 }
             }
-            Ok(())
+            Ok(MoveOutcome::Completed)
         }
-        Err(e) if e.raw_os_error() == Some(18) => {
-            copy_chunked_recursive(src, dst, cancel, bytes_done, on_progress)?;
-            fs_ops::delete_permanently(src)
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) && old.is_none() => {
+            copy_chunked_recursive(src, dst, cancel, bytes_done, partial, on_progress)?;
+            match (hooks.remove_source)(src) {
+                Ok(()) => Ok(MoveOutcome::Completed),
+                Err(rm_err) => Ok(MoveOutcome::CopiedSourceNotRemoved(rm_err)),
+            }
         }
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => Err(io::Error::other(
+            "Cannot overwrite across drives during a move; use Auto-Rename",
+        )),
         Err(e) => Err(e),
     }
 }
@@ -493,10 +888,154 @@ mod tests {
             .unwrap()
             .as_nanos();
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = PathBuf::from("/var/tmp/pip-scratch/opencode")
+        let p = std::env::temp_dir()
             .join(format!("rust-fm-transfer-test-{label}-{nanos}-{n}"));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    fn move_chunked(
+        src: &Path,
+        dst: &Path,
+        old: Option<&fs::Metadata>,
+        cancel: &AtomicBool,
+        bytes_done: &mut u64,
+        on_progress: &mut impl FnMut(&str, u64),
+    ) -> io::Result<()> {
+        let mut partial = PartialDirState::default();
+        move_chunked_with(
+            src,
+            dst,
+            old,
+            cancel,
+            bytes_done,
+            &mut partial,
+            on_progress,
+            TransferHooks::real(),
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn overwrite_rejects_same_size_destination_edits() {
+        let base = temp_dir("edited-destination");
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::write(&src, b"new").unwrap();
+        for op in [TransferOp::Copy, TransferOp::Move] {
+            fs::write(&dst, b"old").unwrap();
+            File::options().write(true).open(&dst).unwrap().set_modified(UNIX_EPOCH).unwrap();
+            let old = fs::metadata(&dst).unwrap();
+            fs::write(&dst, b"abc").unwrap();
+            let cancel = AtomicBool::new(false);
+            let result = match op {
+                TransferOp::Copy => copy_file_chunked(&src, &dst, Some(&old), &cancel, &mut 0, &mut |_, _| {}),
+                TransferOp::Move => move_chunked(&src, &dst, Some(&old), &cancel, &mut 0, &mut |_, _| {}),
+            };
+            assert_eq!(fs::read(&dst).unwrap(), b"abc");
+            assert_eq!(fs::read(&src).unwrap(), b"new");
+            assert!(result.is_err());
+        }
+        let approved = fs::metadata(&dst).unwrap();
+        move_chunked(&src, &dst, Some(&approved), &AtomicBool::new(false), &mut 0, &mut |_, _| {}).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+        assert!(!src.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn overwrite_preserves_destination_on_source_edit_or_cancel() {
+        let base = temp_dir("interrupted");
+        let src = base.join("src");
+        let dst = base.join("dst");
+        for edit in [true, false] {
+            fs::write(&src, b"new").unwrap();
+            File::options().write(true).open(&src).unwrap().set_modified(UNIX_EPOCH).unwrap();
+            fs::write(&dst, b"old").unwrap();
+            let old = fs::metadata(&dst).unwrap();
+            let cancel = AtomicBool::new(false);
+            let result = copy_file_chunked(&src, &dst, Some(&old), &cancel, &mut 0, &mut |_, _| {
+                if edit {
+                    fs::write(&src, b"abc").unwrap();
+                } else {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            });
+            assert_eq!(fs::read(&dst).unwrap(), b"old");
+            assert!(result.is_err());
+            assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn failed_overwrite_preserves_old_file() {
+        for op in [TransferOp::Copy, TransferOp::Move] {
+            let base = temp_dir("failed-overwrite");
+            let src = base.join("notes");
+            let target = base.join("out");
+            fs::create_dir(&target).unwrap();
+            let dst = target.join("notes");
+            fs::write(&src, b"new").unwrap();
+            fs::write(&dst, b"old").unwrap();
+            let mut job = ActiveTransfer::spawn(op, vec![src.clone()], target, egui::Context::default());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline);
+                if let Some(TransferEvent::Finished { errors, ok_count, .. }) = job.poll() {
+                    assert_eq!(ok_count, 0);
+                    assert!(!errors.is_empty());
+                    break;
+                }
+                if job.pending_conflict.is_some() {
+                    fs::rename(&src, base.join("relocated")).unwrap();
+                    job.resolve_conflict(ConflictAction::Overwrite, false);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(fs::read(&dst).ok().as_deref(), Some(&b"old"[..]));
+            assert_eq!(fs::read(base.join("relocated")).unwrap(), b"new");
+            fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[test]
+    fn overwrite_all_cannot_erase_a_directory() {
+        let base = temp_dir("mixed-conflicts");
+        let out = base.join("out");
+        fs::create_dir_all(out.join("folder")).unwrap();
+        fs::write(out.join("folder/keep"), b"safe").unwrap();
+        fs::create_dir(base.join("folder")).unwrap();
+        fs::write(out.join("file"), b"old").unwrap();
+        fs::write(base.join("file"), b"new").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (answers, decisions) = mpsc::channel();
+        answers.send(ConflictResolution { action: ConflictAction::Overwrite, apply_to_all: true }).unwrap();
+        drop(answers);
+        run_transfer_with_hooks(
+            TransferOp::Copy,
+            vec![base.join("file"), base.join("folder")],
+            out.clone(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            decisions,
+            egui::Context::default(),
+            TransferHooks::real(),
+        );
+        assert_eq!(fs::read(out.join("file")).unwrap(), b"new");
+        assert_eq!(fs::read(out.join("folder/keep")).unwrap(), b"safe");
+        assert!(matches!(
+            rx.iter().last(),
+            Some(WorkerEvent::Finished {
+                event: TransferEvent::Finished {
+                    ok_count: 1,
+                    errors,
+                    ..
+                },
+                ..
+            }) if !errors.is_empty()
+        ));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -585,8 +1124,8 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saw_err = false;
         while Instant::now() < deadline {
-            if let Some(TransferEvent::Finished { last_error, .. }) = xfer3.poll() {
-                saw_err = last_error.is_some();
+            if let Some(TransferEvent::Finished { errors, .. }) = xfer3.poll() {
+                saw_err = !errors.is_empty();
                 break;
             }
             thread::sleep(Duration::from_millis(10));
@@ -620,6 +1159,400 @@ mod tests {
         }
         assert_eq!(xfer4.progress.bytes_total, 4096);
         assert_eq!(xfer4.progress.bytes_done, 4096);
+        let report4 = xfer4.take_report().expect("report captured on finish");
+        assert_eq!(report4.completed_items, 1);
+        assert!(report4.status_detail().is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn safe07_mid_folder_cancellation_preserves_preexisting_and_reports_partial() {
+        let base = temp_dir("safe07-mid-folder-cancel");
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        fs::create_dir_all(src_dir.join("folder_a")).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        // Pre-existing files in target that must survive untouched
+        fs::write(dst_dir.join("preexisting.txt"), b"keep-me").unwrap();
+        fs::write(dst_dir.join("skip_me.txt"), b"original-skip-bytes").unwrap();
+
+        let skip_src = src_dir.join("skip_me.txt");
+        let done_src = src_dir.join("done_first.txt");
+        let folder_src = src_dir.join("folder_a");
+        let tail_src = src_dir.join("unstarted_tail.txt");
+        fs::write(&skip_src, b"incoming-skip").unwrap();
+        fs::write(&done_src, b"done-bytes").unwrap();
+        fs::write(folder_src.join("01_first.txt"), b"child-one-bytes").unwrap();
+        // > 256KB so stream_contents performs >= 2 reads and honors cancel mid-file deterministically
+        fs::write(folder_src.join("02_cancel_here.bin"), vec![0xABu8; CHUNK_SIZE * 2]).unwrap();
+        fs::write(folder_src.join("03_unstarted.txt"), b"never-copied").unwrap();
+        fs::write(&tail_src, b"tail-bytes").unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let (resolve_tx, resolve_rx) = mpsc::channel();
+
+        let worker = thread::spawn(move || {
+            run_transfer_with_hooks(
+                TransferOp::Copy,
+                vec![skip_src, done_src, folder_src, tail_src],
+                dst_dir,
+                cancel,
+                tx,
+                resolve_rx,
+                egui::Context::default(),
+                TransferHooks::real(),
+            );
+        });
+
+        let mut finished = None;
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                WorkerEvent::Conflict(_) => {
+                    resolve_tx
+                        .send(ConflictResolution {
+                            action: ConflictAction::Skip,
+                            apply_to_all: false,
+                        })
+                        .unwrap();
+                }
+                WorkerEvent::Progress(p) => {
+                    if p.current_name == "02_cancel_here.bin" {
+                        cancel_trigger.store(true, Ordering::Relaxed);
+                    }
+                }
+                WorkerEvent::Finished { event, report } => {
+                    finished = Some((event, report));
+                    break;
+                }
+            }
+        }
+        worker.join().unwrap();
+
+        let (
+            TransferEvent::Finished {
+                ok_count,
+                skipped,
+                cancelled,
+                completed_pairs,
+                errors,
+                target_dir,
+                ..
+            },
+            report,
+        ) = finished.expect("finished event");
+
+        assert!(cancelled);
+        assert!(errors.is_empty(), "cancellation is not an error: {errors:?}");
+        assert_eq!(ok_count, 1);
+        assert_eq!(skipped, 1);
+        assert_eq!(completed_pairs.len(), 1);
+        assert_eq!(completed_pairs[0].1, target_dir.join("done_first.txt"));
+
+        assert_eq!(report.completed_items, 1);
+        assert_eq!(report.skipped_items, 1);
+        assert_eq!(report.partial_items.len(), 1);
+        let partial = &report.partial_items[0];
+        assert_eq!(partial.dst, target_dir.join("folder_a"));
+        assert_eq!(
+            partial.completed_children,
+            vec![target_dir.join("folder_a/01_first.txt")]
+        );
+        assert_eq!(
+            partial.cancelled_child,
+            Some(target_dir.join("folder_a/02_cancel_here.bin"))
+        );
+        assert_eq!(report.cancelled_remaining, vec![src_dir.join("unstarted_tail.txt")]);
+        assert!(report.status_detail().is_some());
+
+        // Pre-existing files preserved, completed child intact, interrupted child cleaned up
+        assert_eq!(fs::read(target_dir.join("preexisting.txt")).unwrap(), b"keep-me");
+        assert_eq!(
+            fs::read(target_dir.join("skip_me.txt")).unwrap(),
+            b"original-skip-bytes"
+        );
+        assert_eq!(fs::read(target_dir.join("done_first.txt")).unwrap(), b"done-bytes");
+        assert_eq!(
+            fs::read(target_dir.join("folder_a/01_first.txt")).unwrap(),
+            b"child-one-bytes"
+        );
+        assert!(
+            !target_dir.join("folder_a/02_cancel_here.bin").exists(),
+            "partially written cancelled file must be removed"
+        );
+        assert!(!target_dir.join("folder_a/03_unstarted.txt").exists());
+        assert!(!target_dir.join("unstarted_tail.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn safe08_cross_device_move_source_removal_failure_preserves_intact_copy() {
+        fn exdev_rename(_src: &Path, _dst: &Path) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EXDEV))
+        }
+        fn fail_remove(_src: &Path) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated source removal failure",
+            ))
+        }
+        fn panic_remove(_src: &Path) -> io::Result<()> {
+            panic!("remove_source must never be called when copy fails or is cancelled");
+        }
+
+        let base = temp_dir("safe08-exdev");
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        fs::create_dir_all(src_dir.join("dir_item")).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("doc.txt");
+        let src_folder = src_dir.join("dir_item");
+        fs::write(&src_file, b"file-payload").unwrap();
+        fs::write(src_folder.join("nested.txt"), b"nested-payload").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let (_resolve_tx, resolve_rx) = mpsc::channel();
+        run_transfer_with_hooks(
+            TransferOp::Move,
+            vec![src_file.clone(), src_folder.clone()],
+            dst_dir.clone(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            resolve_rx,
+            egui::Context::default(),
+            TransferHooks {
+                rename_no_replace: exdev_rename,
+                remove_source: fail_remove,
+            },
+        );
+
+        let Some(WorkerEvent::Finished {
+            event:
+                TransferEvent::Finished {
+                    ok_count,
+                    completed_pairs,
+                    errors,
+                    ..
+                },
+            report,
+        }) = rx.iter().last()
+        else {
+            panic!("expected Finished event");
+        };
+
+        // Must NOT be reported as a completed move!
+        assert_eq!(ok_count, 0);
+        assert!(completed_pairs.is_empty());
+        assert_eq!(errors.len(), 2);
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.contains("original source could not be removed"))
+        );
+        assert_eq!(report.unremoved_move_sources.len(), 2);
+        assert_eq!(report.unremoved_move_sources[0].src, src_file);
+        assert_eq!(report.unremoved_move_sources[0].dst, dst_dir.join("doc.txt"));
+        assert_eq!(report.unremoved_move_sources[1].src, src_folder);
+        assert_eq!(report.unremoved_move_sources[1].dst, dst_dir.join("dir_item"));
+        assert!(
+            report
+                .status_detail()
+                .is_some_and(|s| s.contains("copied without removing source"))
+        );
+
+        // Both original and copied data remain intact; never delete the only intact copy
+        assert_eq!(fs::read(&src_file).unwrap(), b"file-payload");
+        assert_eq!(fs::read(dst_dir.join("doc.txt")).unwrap(), b"file-payload");
+        assert_eq!(fs::read(src_folder.join("nested.txt")).unwrap(), b"nested-payload");
+        assert_eq!(
+            fs::read(dst_dir.join("dir_item/nested.txt")).unwrap(),
+            b"nested-payload"
+        );
+
+        // If cross-device copy is cancelled before finishing, source removal must NEVER run
+        let dst_dir2 = base.join("dst2");
+        fs::create_dir_all(&dst_dir2).unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let (tx2, rx2) = mpsc::channel();
+        let (_rtx2, rrx2) = mpsc::channel();
+        run_transfer_with_hooks(
+            TransferOp::Move,
+            vec![src_file.clone()],
+            dst_dir2,
+            cancel,
+            tx2,
+            rrx2,
+            egui::Context::default(),
+            TransferHooks {
+                rename_no_replace: exdev_rename,
+                remove_source: panic_remove,
+            },
+        );
+        let Some(WorkerEvent::Finished {
+            event: TransferEvent::Finished { cancelled, ok_count, .. },
+            ..
+        }) = rx2.iter().last()
+        else {
+            panic!("expected Finished event");
+        };
+        assert!(cancelled);
+        assert_eq!(ok_count, 0);
+        assert_eq!(fs::read(&src_file).unwrap(), b"file-payload");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn safe09_self_descendant_aliases_refused_before_conflict_and_same_dir_copy_uses_sibling() {
+        let base = temp_dir("safe09-aliases");
+        let root_dir = base.join("root");
+        let folder = root_dir.join("folder");
+        let sub = folder.join("sub");
+        let outside = base.join("outside");
+        let outside_escape = base.join("escape_target");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&outside_escape).unwrap();
+        fs::write(folder.join("inside.txt"), b"inside").unwrap();
+        fs::write(outside_escape.join("precious.txt"), b"keep-escape").unwrap();
+
+        // Symlink aliases:
+        // 1. alias_self -> folder
+        // 2. alias_sub -> folder/sub
+        // 3. folder/sub/folder -> outside_escape (exists inside descendant, points outside!)
+        // 4. outside/folder -> folder/sub (dst itself is a symlink to descendant!)
+        // 5. alias_root -> root (alias to folder's parent)
+        let alias_self = base.join("alias_self");
+        let alias_sub = base.join("alias_sub");
+        let alias_root = base.join("alias_root");
+        std::os::unix::fs::symlink(&folder, &alias_self).unwrap();
+        std::os::unix::fs::symlink(&sub, &alias_sub).unwrap();
+        std::os::unix::fs::symlink(&outside_escape, sub.join("folder")).unwrap();
+        std::os::unix::fs::symlink(&sub, outside.join("folder")).unwrap();
+        std::os::unix::fs::symlink(&root_dir, &alias_root).unwrap();
+
+        // All 4 self/descendant cases must fail BEFORE conflict handling (no Conflict event!)
+        for op in [TransferOp::Copy, TransferOp::Move] {
+            for target in [folder.clone(), alias_self.clone(), alias_sub.clone(), outside.clone()] {
+                let (tx, rx) = mpsc::channel();
+                let (_rtx, rrx) = mpsc::channel();
+                run_transfer_with_hooks(
+                    op,
+                    vec![folder.clone()],
+                    target.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                    tx,
+                    rrx,
+                    egui::Context::default(),
+                    TransferHooks::real(),
+                );
+                let events: Vec<_> = rx.iter().collect();
+                assert!(
+                    !events.iter().any(|e| matches!(e, WorkerEvent::Conflict(_))),
+                    "must refuse {op:?} into {} before conflict prompt",
+                    target.display()
+                );
+                assert!(matches!(
+                    events.last(),
+                    Some(WorkerEvent::Finished {
+                        event: TransferEvent::Finished {
+                            ok_count: 0,
+                            errors,
+                            ..
+                        },
+                        ..
+                    }) if !errors.is_empty()
+                ));
+            }
+        }
+        assert_eq!(
+            fs::read(outside_escape.join("precious.txt")).unwrap(),
+            b"keep-escape"
+        );
+
+        // Same-directory Copy (direct parent AND symlink alias to parent) uses distinct sibling names
+        // with NO conflict prompt.
+        let file = root_dir.join("note.txt");
+        fs::write(&file, b"note-bytes").unwrap();
+        for target in [root_dir.clone(), alias_root.clone()] {
+            let (tx, rx) = mpsc::channel();
+            let (_rtx, rrx) = mpsc::channel();
+            run_transfer_with_hooks(
+                TransferOp::Copy,
+                vec![folder.clone(), file.clone()],
+                target.clone(),
+                Arc::new(AtomicBool::new(false)),
+                tx,
+                rrx,
+                egui::Context::default(),
+                TransferHooks::real(),
+            );
+            let events: Vec<_> = rx.iter().collect();
+            assert!(
+                !events.iter().any(|e| matches!(e, WorkerEvent::Conflict(_))),
+                "same-dir copy into {} must not prompt conflict",
+                target.display()
+            );
+            assert!(matches!(
+                events.last(),
+                Some(WorkerEvent::Finished {
+                    event: TransferEvent::Finished {
+                        ok_count: 2,
+                        errors,
+                        ..
+                    },
+                    ..
+                }) if errors.is_empty()
+            ));
+        }
+        assert_eq!(
+            fs::read(root_dir.join("folder (copy)/inside.txt")).unwrap(),
+            b"inside"
+        );
+        assert_eq!(
+            fs::read(root_dir.join("folder (copy 2)/inside.txt")).unwrap(),
+            b"inside"
+        );
+        assert_eq!(
+            fs::read(root_dir.join("note (copy).txt")).unwrap(),
+            b"note-bytes"
+        );
+        assert_eq!(
+            fs::read(root_dir.join("note (copy 2).txt")).unwrap(),
+            b"note-bytes"
+        );
+
+        // Same-directory Move via symlink alias to parent skips cleanly as a no-op
+        let (tx, rx) = mpsc::channel();
+        let (_rtx, rrx) = mpsc::channel();
+        run_transfer_with_hooks(
+            TransferOp::Move,
+            vec![file.clone()],
+            alias_root,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            rrx,
+            egui::Context::default(),
+            TransferHooks::real(),
+        );
+        assert!(matches!(
+            rx.iter().last(),
+            Some(WorkerEvent::Finished {
+                event: TransferEvent::Finished {
+                    ok_count: 0,
+                    skipped: 1,
+                    errors,
+                    ..
+                },
+                ..
+            }) if errors.is_empty()
+        ));
+        assert_eq!(fs::read(&file).unwrap(), b"note-bytes");
 
         let _ = fs::remove_dir_all(&base);
     }

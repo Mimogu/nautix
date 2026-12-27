@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -380,63 +379,9 @@ pub fn list_sibling_subdirs(parent: &Path, show_hidden: bool, limit: usize) -> V
         }
     }
 
-    dirs.sort_by(|(a, _), (b, _)| natural_cmp_ci(a, b).then_with(|| a.cmp(b)));
+    dirs.sort_by(|(a, _), (b, _)| fs_ops::compare_natural_ci(a, b));
     dirs.truncate(limit);
     dirs
-}
-
-fn natural_cmp_ci(a: &str, b: &str) -> Ordering {
-    let mut ia = a.chars().peekable();
-    let mut ib = b.chars().peekable();
-
-    loop {
-        match (ia.peek(), ib.peek()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(&ca), Some(&cb)) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    let mut na = String::new();
-                    while let Some(&c) = ia.peek() {
-                        if c.is_ascii_digit() {
-                            na.push(c);
-                            ia.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    let mut nb = String::new();
-                    while let Some(&c) = ib.peek() {
-                        if c.is_ascii_digit() {
-                            nb.push(c);
-                            ib.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    let ta = na.trim_start_matches('0');
-                    let tb = nb.trim_start_matches('0');
-                    let ord = ta
-                        .len()
-                        .cmp(&tb.len())
-                        .then_with(|| ta.cmp(tb))
-                        .then_with(|| na.len().cmp(&nb.len()));
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                } else {
-                    let la = ca.to_ascii_lowercase();
-                    let lb = cb.to_ascii_lowercase();
-                    ia.next();
-                    ib.next();
-                    let ord = la.cmp(&lb);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

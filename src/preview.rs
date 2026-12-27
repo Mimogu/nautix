@@ -486,10 +486,9 @@ fn is_image_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
-    )
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 fn has_image_magic(path: &Path) -> bool {
@@ -569,7 +568,7 @@ fn load_text_preview(path: &Path, file_len: u64, max_text_bytes: usize) -> Previ
         Err(e) => return PreviewData::Error(format!("Cannot open file: {e}")),
     };
 
-    let mut buf = Vec::with_capacity((file_len as usize).min(max_text_bytes));
+    let mut buf = Vec::with_capacity((file_len as usize).min(max_text_bytes + 1));
     let mut handle = file.by_ref().take((max_text_bytes + 1) as u64);
     if let Err(e) = handle.read_to_end(&mut buf) {
         return PreviewData::Error(format!("Read error: {e}"));
@@ -578,6 +577,12 @@ fn load_text_preview(path: &Path, file_len: u64, max_text_bytes: usize) -> Previ
     let truncated = buf.len() > max_text_bytes;
     if truncated {
         buf.truncate(max_text_bytes);
+        // Trim any incomplete trailing UTF-8 sequence split by the byte cap.
+        if let Err(err) = std::str::from_utf8(&buf)
+            && err.error_len().is_none()
+        {
+            buf.truncate(err.valid_up_to());
+        }
     }
 
     // Heuristic: NUL byte indicates binary content.
@@ -611,43 +616,7 @@ pub fn is_code_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "rs" | "py"
-            | "pyi"
-            | "js"
-            | "jsx"
-            | "mjs"
-            | "cjs"
-            | "ts"
-            | "tsx"
-            | "c"
-            | "h"
-            | "cc"
-            | "cpp"
-            | "cxx"
-            | "hpp"
-            | "hh"
-            | "go"
-            | "json"
-            | "jsonc"
-            | "toml"
-            | "yaml"
-            | "yml"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "html"
-            | "htm"
-            | "xml"
-            | "svg"
-            | "css"
-            | "scss"
-            | "sql"
-            | "md"
-            | "markdown"
-    )
+    lang_from_ext(ext) != Lang::Other
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -669,7 +638,16 @@ enum Lang {
 }
 
 fn lang_from_ext(ext: &str) -> Lang {
-    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+    let trimmed = ext.trim_start_matches('.');
+    if trimmed.len() > 12 || !trimmed.is_ascii() {
+        return Lang::Other;
+    }
+    let mut lower = [0u8; 12];
+    for (dst, &b) in lower.iter_mut().zip(trimmed.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let key = std::str::from_utf8(&lower[..trimmed.len()]).unwrap_or("");
+    match key {
         "rs" => Lang::Rust,
         "py" | "pyi" => Lang::Python,
         "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => Lang::JsTs,
@@ -1160,44 +1138,14 @@ fn is_keyword(lang: Lang, word: &str) -> bool {
                 | "unset"
                 | "while"
         ),
-        Lang::Sql => matches!(
-            word.to_ascii_uppercase().as_str(),
-            "SELECT"
-                | "FROM"
-                | "WHERE"
-                | "INSERT"
-                | "INTO"
-                | "VALUES"
-                | "UPDATE"
-                | "SET"
-                | "DELETE"
-                | "CREATE"
-                | "TABLE"
-                | "DROP"
-                | "ALTER"
-                | "JOIN"
-                | "LEFT"
-                | "RIGHT"
-                | "INNER"
-                | "OUTER"
-                | "ON"
-                | "AND"
-                | "OR"
-                | "NOT"
-                | "NULL"
-                | "AS"
-                | "ORDER"
-                | "BY"
-                | "GROUP"
-                | "HAVING"
-                | "LIMIT"
-                | "OFFSET"
-                | "DISTINCT"
-                | "UNION"
-                | "INDEX"
-                | "PRIMARY"
-                | "KEY"
-        ),
+        Lang::Sql => [
+            "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE",
+            "CREATE", "TABLE", "DROP", "ALTER", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "ON",
+            "AND", "OR", "NOT", "NULL", "AS", "ORDER", "BY", "GROUP", "HAVING", "LIMIT", "OFFSET",
+            "DISTINCT", "UNION", "INDEX", "PRIMARY", "KEY",
+        ]
+        .iter()
+        .any(|kw| word.eq_ignore_ascii_case(kw)),
         Lang::Html | Lang::Css | Lang::Markdown | Lang::Other => false,
     }
 }
@@ -1301,6 +1249,18 @@ mod tests {
                 assert!(truncated);
             }
             _ => panic!("expected truncated text preview for large file"),
+        }
+
+        // Multibyte UTF-8 truncation must not emit a trailing U+FFFD replacement character.
+        let utf8_file = tmp.path().join("utf8.txt");
+        fs::write(&utf8_file, "日".repeat(4000)).unwrap();
+        match load_preview_with_limit(&utf8_file, 100, None) {
+            PreviewData::Text { content, truncated } => {
+                assert!(truncated);
+                assert!(!content.contains('\u{FFFD}'));
+                assert_eq!(content.len(), 99);
+            }
+            _ => panic!("expected clean UTF-8 truncated preview"),
         }
     }
 

@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use regex::RegexBuilder;
+
+use crate::fs_ops;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaseTransform {
@@ -351,16 +354,50 @@ pub fn execute_plan(plan: &BulkRenamePlan) -> Result<Vec<(PathBuf, PathBuf)>, St
 
 /// Safely renames a batch of `(src, dst)` pairs using a two-phase temporary sibling rename.
 /// Handles cyclic/overlapping renames (`a -> b, b -> a` or `1 -> 2, 2 -> 3`) without
-/// overwriting any file, and rolls back all staged/completed renames if any step fails.
+/// overwriting any file, and rolls back all staged/completed renames using two-phase rollback
+/// if any step fails, surfacing any rollback/cleanup failures and recovery paths.
 pub fn execute_pairs_two_phase(
     pairs: &[(PathBuf, PathBuf)],
 ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    execute_pairs_two_phase_with(pairs, fs_ops::rename_no_replace)
+}
+
+fn format_rollback_error(
+    primary: &str,
+    rollback_errors: &[String],
+    recovery_paths: &[(PathBuf, PathBuf)],
+) -> String {
+    if rollback_errors.is_empty() {
+        return format!("{primary} (rolled back all changes)");
+    }
+    let rb_detail = rollback_errors.join("; ");
+    let rec_detail = recovery_paths
+        .iter()
+        .map(|(cur, orig)| format!("{} -> {}", cur.display(), orig.display()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{primary}; rollback failed ({rb_detail}); recovery paths (current -> original): {rec_detail}"
+    )
+}
+
+fn execute_pairs_two_phase_with<F>(
+    pairs: &[(PathBuf, PathBuf)],
+    mut rename_fn: F,
+) -> Result<Vec<(PathBuf, PathBuf)>, String>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
     if pairs.is_empty() {
         return Ok(Vec::new());
     }
 
-    // Validate no destination outside the batch already exists on disk (prevents silent clobber).
-    let src_set: HashSet<&Path> = pairs.iter().map(|(s, _)| s.as_path()).collect();
+    // Validate no destination outside the moving set already exists on disk (prevents silent clobber).
+    let src_set: HashSet<&Path> = pairs
+        .iter()
+        .filter(|(s, d)| s != d)
+        .map(|(s, _)| s.as_path())
+        .collect();
     let mut dst_seen: HashSet<&Path> = HashSet::with_capacity(pairs.len());
     for (src, dst) in pairs {
         if src == dst {
@@ -376,7 +413,7 @@ pub fn execute_pairs_two_phase(
         }
     }
 
-    // Phase 1: move each source to a unique temporary sibling path.
+    // Phase 1: move each source to a unique temporary sibling path using no-replace semantics.
     let pid = std::process::id();
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(pairs.len());
     for (i, (src, dst)) in pairs.iter().enumerate() {
@@ -390,40 +427,80 @@ pub fn execute_pairs_two_phase(
             salt += 1;
             temp = parent.join(format!(".rust-fm-bulkrename-{pid}-{i}-{salt}"));
         }
-        if let Err(e) = fs::rename(src, &temp) {
-            // Roll back already-staged items
+        if let Err(e) = rename_fn(src, &temp) {
+            let mut rollback_errors = Vec::new();
+            let mut recovery_paths = Vec::new();
             for (orig, tmp, _) in staged.into_iter().rev() {
-                let _ = fs::rename(&tmp, &orig);
+                if let Err(rb_err) = rename_fn(&tmp, &orig) {
+                    rollback_errors.push(format!(
+                        "restore {} -> {}: {rb_err}",
+                        tmp.display(),
+                        orig.display()
+                    ));
+                    recovery_paths.push((tmp, orig));
+                }
             }
-            return Err(format!("Rename failed for {}: {e}", src.display()));
+            return Err(format_rollback_error(
+                &format!("Rename failed for {}: {e}", src.display()),
+                &rollback_errors,
+                &recovery_paths,
+            ));
         }
         staged.push((src.clone(), temp, dst.clone()));
     }
 
     // Phase 2: move each staged temp path to its final destination.
-    let mut completed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
+    let mut completed: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
     let mut iter = staged.into_iter();
     while let Some((orig, temp, dst)) = iter.next() {
-        if let Err(e) = fs::rename(&temp, &dst) {
-            // Roll back this item, all remaining unfinalized staged items, and completed items.
-            let mut rollback_temps: Vec<(PathBuf, PathBuf)> = Vec::new();
-            rollback_temps.push((temp, orig));
+        if let Err(e) = rename_fn(&temp, &dst) {
+            // Two-phase rollback:
+            // Step A: move already-finalized destinations back to their unique temp paths
+            //         so cyclic/overlapping names (e.g. a->b, b->c) never collide or clobber.
+            // Step B: move every staged temp path back to its original path without clobbering.
+            let mut rollback_errors = Vec::new();
+            let mut recovery_paths = Vec::new();
+            let mut to_restore: Vec<(PathBuf, PathBuf)> = Vec::new();
+            to_restore.push((temp, orig));
             for (rem_orig, rem_temp, _) in iter {
-                rollback_temps.push((rem_temp, rem_orig));
+                to_restore.push((rem_temp, rem_orig));
             }
-            for (comp_orig, comp_dst) in completed.into_iter().rev() {
-                // Move completed destinations back to temp first if needed, or directly to orig
-                let _ = fs::rename(&comp_dst, &comp_orig);
+            for (comp_orig, comp_temp, comp_dst) in completed.into_iter().rev() {
+                match rename_fn(&comp_dst, &comp_temp) {
+                    Ok(()) => to_restore.push((comp_temp, comp_orig)),
+                    Err(rb_err) => {
+                        rollback_errors.push(format!(
+                            "re-stage {} -> {}: {rb_err}",
+                            comp_dst.display(),
+                            comp_temp.display()
+                        ));
+                        recovery_paths.push((comp_dst, comp_orig));
+                    }
+                }
             }
-            for (tmp, orig_path) in rollback_temps {
-                let _ = fs::rename(&tmp, &orig_path);
+            for (tmp, orig_path) in to_restore {
+                if let Err(rb_err) = rename_fn(&tmp, &orig_path) {
+                    rollback_errors.push(format!(
+                        "restore {} -> {}: {rb_err}",
+                        tmp.display(),
+                        orig_path.display()
+                    ));
+                    recovery_paths.push((tmp, orig_path));
+                }
             }
-            return Err(format!("Finalize rename failed for {}: {e}", dst.display()));
+            return Err(format_rollback_error(
+                &format!("Finalize rename failed for {}: {e}", dst.display()),
+                &rollback_errors,
+                &recovery_paths,
+            ));
         }
-        completed.push((orig, dst));
+        completed.push((orig, temp, dst));
     }
 
-    Ok(completed)
+    Ok(completed
+        .into_iter()
+        .map(|(orig, _, dst)| (orig, dst))
+        .collect())
 }
 
 #[cfg(test)]
@@ -440,7 +517,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = PathBuf::from("/var/tmp/pip-scratch/opencode")
+        let p = std::env::temp_dir()
             .join(format!("rust-fm-bulk-test-{label}-{nanos}-{n}"));
         fs::create_dir_all(&p).unwrap();
         p
@@ -505,15 +582,6 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("003.txt")).unwrap(), "two");
 
         // Duplicate target collision detection
-        let dup_cfg = BulkRenameConfig {
-            find: "00".to_owned(),
-            replace: "same".to_owned(),
-            numbering: NumberingMode::ReplaceStem,
-            num_start: 1,
-            num_step: 0, // coerced to 1 in plan, so test literal collision instead
-            ..Default::default()
-        };
-        let _ = dup_cfg;
         let collide_cfg = BulkRenameConfig {
             find: r"\d+".to_owned(),
             replace: "same".to_owned(),
@@ -549,6 +617,130 @@ mod tests {
         let clobber = vec![(dir.join("001.txt"), ext.clone())];
         assert!(execute_pairs_two_phase(&clobber).is_err());
         assert_eq!(fs::read_to_string(&ext).unwrap(), "precious");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe10_swap_failure_after_first_final_rename_restores_every_byte() {
+        let dir = temp_dir("safe10-swap-rollback");
+        let a = dir.join("alpha.bin");
+        let b = dir.join("beta.bin");
+        let a_bytes = b"alpha-original-bytes-\x00\x01\xff";
+        let b_bytes = b"beta-original-bytes-\xfe\x02\x00";
+        fs::write(&a, a_bytes).unwrap();
+        fs::write(&b, b_bytes).unwrap();
+
+        let swap = vec![(a.clone(), b.clone()), (b.clone(), a.clone())];
+        let mut call_num = 0usize;
+        let err = execute_pairs_two_phase_with(&swap, |src, dst| {
+            call_num += 1;
+            // Calls 1 & 2: Phase 1 staging (a -> temp0, b -> temp1)
+            // Call 3: Phase 2 first final rename (temp0 -> b) succeeds
+            // Call 4: Phase 2 second final rename (temp1 -> a) fails!
+            if call_num == 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected second final rename failure",
+                ));
+            }
+            fs_ops::rename_no_replace(src, dst)
+        })
+        .unwrap_err();
+
+        assert!(err.contains("Finalize rename failed"), "unexpected error: {err}");
+        assert!(err.contains("rolled back all changes"), "unexpected error: {err}");
+        assert_eq!(fs::read(&a).unwrap(), a_bytes);
+        assert_eq!(fs::read(&b).unwrap(), b_bytes);
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 2, "no leftover staging files should remain");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe10_shift_failure_after_two_final_renames_preserves_every_byte() {
+        let dir = temp_dir("safe10-shift-rollback");
+        let f1 = dir.join("001.txt");
+        let f2 = dir.join("002.txt");
+        let f3 = dir.join("003.txt");
+        let f4 = dir.join("004.txt");
+        fs::write(&f1, b"first-bytes").unwrap();
+        fs::write(&f2, b"second-bytes").unwrap();
+        fs::write(&f3, b"third-bytes").unwrap();
+
+        // Overlapping shift: 001->002, 002->003, 003->004
+        // Fail on the 3rd final rename (call 6: temp2 -> 004) after 001->002 and 002->003 finalized.
+        let pairs = vec![
+            (f1.clone(), f2.clone()),
+            (f2.clone(), f3.clone()),
+            (f3.clone(), f4.clone()),
+        ];
+        let mut call_num = 0usize;
+        let err = execute_pairs_two_phase_with(&pairs, |src, dst| {
+            call_num += 1;
+            if call_num == 6 {
+                return Err(io::Error::other("injected third final rename failure"));
+            }
+            fs_ops::rename_no_replace(src, dst)
+        })
+        .unwrap_err();
+
+        assert!(err.contains("rolled back all changes"), "unexpected error: {err}");
+        assert_eq!(fs::read(&f1).unwrap(), b"first-bytes");
+        assert_eq!(fs::read(&f2).unwrap(), b"second-bytes");
+        assert_eq!(fs::read(&f3).unwrap(), b"third-bytes");
+        assert!(!f4.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe10_rollback_failure_surfaces_errors_and_retains_recovery_paths() {
+        let dir = temp_dir("safe10-rollback-fail");
+        let a = dir.join("alpha.txt");
+        let b = dir.join("beta.txt");
+        fs::write(&a, b"alpha-bytes").unwrap();
+        fs::write(&b, b"beta-bytes").unwrap();
+
+        let swap = vec![(a.clone(), b.clone()), (b.clone(), a.clone())];
+        let mut call_num = 0usize;
+        let mut staged_a_temp = PathBuf::new();
+        let err = execute_pairs_two_phase_with(&swap, |src, dst| {
+            call_num += 1;
+            if call_num == 1 {
+                staged_a_temp = dst.to_path_buf();
+            }
+            if call_num == 4 {
+                // Before the 2nd final rename (temp1 -> a), an external process creates a new file at `a`.
+                // `rename_no_replace` fails with EEXIST for temp1 -> a, AND during rollback
+                // `rename_no_replace` refuses to clobber the intruder at `a` when restoring temp0 -> a!
+                fs::write(&a, b"external-intruder").unwrap();
+            }
+            fs_ops::rename_no_replace(src, dst)
+        })
+        .unwrap_err();
+
+        assert!(err.contains("rollback failed"), "rollback failure must be surfaced: {err}");
+        assert!(
+            err.contains("recovery paths (current -> original)"),
+            "recovery paths must be reported: {err}"
+        );
+        assert!(
+            err.contains(&staged_a_temp.display().to_string()),
+            "error must retain exact recovery temp path {}: {err}",
+            staged_a_temp.display()
+        );
+        assert!(
+            err.contains(&a.display().to_string()),
+            "error must retain original target path {}: {err}",
+            a.display()
+        );
+        // External file at `a` is NOT clobbered; `b` is restored; `alpha-bytes` survives at recovery path!
+        assert_eq!(fs::read(&a).unwrap(), b"external-intruder");
+        assert_eq!(fs::read(&b).unwrap(), b"beta-bytes");
+        assert_eq!(fs::read(&staged_a_temp).unwrap(), b"alpha-bytes");
 
         let _ = fs::remove_dir_all(&dir);
     }

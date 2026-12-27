@@ -1,21 +1,164 @@
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Cursor, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_THUMB_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_PENDING_QUEUE: usize = 512;
 const THUMB_DIM: u32 = 256;
-const THUMB_WORKERS: usize = 3;
+
+/// Default entry cap for the worker's in-memory decoded thumbnail LRU cache.
+pub const DEFAULT_MAX_CACHED_THUMBS: usize = 512;
+/// Default RGBA memory budget (64 MiB) for the worker's in-memory decoded thumbnail LRU cache.
+pub const DEFAULT_MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+static MAX_THUMB_IMAGE_BYTES: AtomicU64 = AtomicU64::new(MAX_THUMB_FILE_BYTES);
+
+pub fn max_thumb_image_bytes() -> u64 {
+    MAX_THUMB_IMAGE_BYTES.load(Ordering::Relaxed)
+}
+
+pub fn set_max_thumb_image_bytes(bytes: u64) {
+    MAX_THUMB_IMAGE_BYTES.store(bytes.clamp(1024 * 1024, 200 * 1024 * 1024), Ordering::Relaxed);
+}
+
+#[derive(Clone)]
+struct CachedThumb {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    duration: Option<String>,
+    src_mtime: Option<SystemTime>,
+}
+
+struct LruEntry<V> {
+    value: V,
+    byte_size: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU cache keyed by file path that enforces BOTH an entry count limit and
+/// an approximate RGBA memory byte limit so large media directories cannot grow RAM unboundedly.
+pub struct BoundedThumbCache<V> {
+    entries: HashMap<PathBuf, LruEntry<V>>,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl<V> BoundedThumbCache<V> {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
+            clock: 0,
+        }
+    }
+
+    pub fn with_defaults() -> Self {
+        Self::new(DEFAULT_MAX_CACHED_THUMBS, DEFAULT_MAX_CACHE_BYTES)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub fn peek(&self, path: &Path) -> Option<&V> {
+        self.entries.get(path).map(|e| &e.value)
+    }
+
+    pub fn get(&mut self, path: &Path) -> Option<&V> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.last_used = tick;
+            Some(&entry.value)
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, path: PathBuf, value: V, byte_size: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(old) = self.entries.insert(
+            path,
+            LruEntry {
+                value,
+                byte_size,
+                last_used: tick,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(byte_size);
+        self.evict_to_budget(|_, _| false);
+    }
+
+    /// Evicts least-recently-used entries until both `len() <= max_entries` and
+    /// `total_bytes() <= max_bytes`, skipping any entry for which `protect(path, value)` is true.
+    pub fn evict_to_budget(&mut self, protect: impl Fn(&Path, &V) -> bool) -> usize {
+        let mut evicted = 0usize;
+        while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(p, e)| !protect(p.as_path(), &e.value))
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(p, _)| p.clone());
+            let Some(victim_path) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_path) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+}
+/// Number of thumbnail worker threads, derived from available CPU cores.
+/// Clamped to 1..=4 so low-end dual-core machines aren't oversubscribed
+/// while high-core machines still get parallelism. Override via
+/// `RUST_FM_THUMB_WORKERS` for testing or special workloads.
+fn thumb_worker_count() -> usize {
+    let env = std::env::var("RUST_FM_THUMB_WORKERS").ok().and_then(|v| v.parse().ok());
+    let detected = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let count = env.unwrap_or(detected).clamp(1, 4);
+    if count == 0 { 1 } else { count }
+}
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const FAIL_APP_DIR: &str = "rust-fm";
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static FOLDER_PREVIEWS_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn folder_previews_enabled() -> bool {
+    FOLDER_PREVIEWS_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_folder_previews_enabled(enabled: bool) {
+    FOLDER_PREVIEWS_ENABLED.store(enabled, Ordering::Relaxed);
+}
 
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -56,7 +199,7 @@ pub enum ThumbResult {
 }
 
 struct QueueState {
-    pending: Vec<ThumbRequest>,
+    pending: VecDeque<ThumbRequest>,
     closed: bool,
 }
 
@@ -79,7 +222,7 @@ impl ThumbnailWorker {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
         let queue = Arc::new((
             Mutex::new(QueueState {
-                pending: Vec::new(),
+                pending: VecDeque::new(),
                 closed: false,
             }),
             Condvar::new(),
@@ -95,12 +238,15 @@ impl ThumbnailWorker {
             let _ = ensure_dir_0700(dir);
         }
 
-        for worker_idx in 0..THUMB_WORKERS {
+        let mem_cache = Arc::new(Mutex::new(BoundedThumbCache::<CachedThumb>::with_defaults()));
+
+        for worker_idx in 0..thumb_worker_count() {
             let queue = Arc::clone(&queue);
             let res_tx = res_tx.clone();
             let repaint_ctx = repaint_ctx.clone();
             let cache_dir = cache_dir.clone();
             let fail_dir = fail_dir.clone();
+            let mem_cache = Arc::clone(&mem_cache);
 
             thread::Builder::new()
                 .name(format!("rust-fm-thumbs-{worker_idx}"))
@@ -120,19 +266,63 @@ impl ThumbnailWorker {
                             if state.closed && state.pending.is_empty() {
                                 break;
                             }
-                            state.pending.pop()
+                            state.pending.pop_back()
                         };
 
                         let Some(req) = req else {
                             continue;
                         };
 
-                        let result = generate_or_load_thumb(
-                            &req.path,
-                            req.modified,
-                            cache_dir.as_deref(),
-                            fail_dir.as_deref(),
-                        );
+                        // Check bounded in-memory LRU cache first when mtime is known & unchanged.
+                        let mem_hit = req.modified.and_then(|req_mtime| {
+                            let mut cache = mem_cache.lock().ok()?;
+                            let entry = cache.get(&req.path)?;
+                            if entry.src_mtime == Some(req_mtime) {
+                                Some(ThumbResult::Ready {
+                                    path: req.path.clone(),
+                                    width: entry.width,
+                                    height: entry.height,
+                                    rgba: entry.rgba.clone(),
+                                    duration: entry.duration.clone(),
+                                })
+                            } else {
+                                None
+                            }
+                        });
+
+                        let result = if let Some(hit) = mem_hit {
+                            hit
+                        } else {
+                            let computed = generate_or_load_thumb(
+                                &req.path,
+                                req.modified,
+                                cache_dir.as_deref(),
+                                fail_dir.as_deref(),
+                            );
+                            if let ThumbResult::Ready {
+                                ref path,
+                                width,
+                                height,
+                                ref rgba,
+                                ref duration,
+                            } = computed
+                                && let Ok(mut cache) = mem_cache.lock()
+                            {
+                                let byte_size = rgba.len();
+                                cache.insert(
+                                    path.clone(),
+                                    CachedThumb {
+                                        width,
+                                        height,
+                                        rgba: rgba.clone(),
+                                        duration: duration.clone(),
+                                        src_mtime: req.modified,
+                                    },
+                                    byte_size,
+                                );
+                            }
+                            computed
+                        };
                         if res_tx.send(result).is_err() {
                             break;
                         }
@@ -163,6 +353,14 @@ impl ThumbnailWorker {
         }
     }
 
+    /// Clears queued (not yet started) thumbnail requests, e.g. after navigating folders.
+    pub fn clear_pending(&self) {
+        let (lock, _) = &*self.queue;
+        if let Ok(mut state) = lock.lock() {
+            state.pending.clear();
+        }
+    }
+
     pub fn drain(&self) -> Vec<ThumbResult> {
         let mut out = Vec::new();
         while let Ok(item) = self.rx.try_recv() {
@@ -172,50 +370,42 @@ impl ThumbnailWorker {
     }
 }
 
-fn enqueue_dedup(pending: &mut Vec<ThumbRequest>, req: ThumbRequest) {
-    pending.retain(|queued| queued.path != req.path);
-    pending.push(req);
+fn enqueue_dedup(pending: &mut VecDeque<ThumbRequest>, req: ThumbRequest) {
+    if let Some(pos) = pending.iter().position(|queued| queued.path == req.path) {
+        pending.remove(pos);
+    }
+    while pending.len() >= MAX_PENDING_QUEUE {
+        pending.pop_front();
+    }
+    pending.push_back(req);
 }
 
-fn enqueue_prefetch(pending: &mut Vec<ThumbRequest>, req: ThumbRequest) {
-    if pending.iter().any(|queued| queued.path == req.path) {
+fn enqueue_prefetch(pending: &mut VecDeque<ThumbRequest>, req: ThumbRequest) {
+    if pending.len() >= MAX_PENDING_QUEUE || pending.iter().any(|queued| queued.path == req.path) {
         return;
     }
-    pending.insert(0, req);
+    pending.push_front(req);
 }
 
 pub fn is_thumbnailable_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
-    )
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 pub fn is_thumbnailable_video(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "mp4"
-            | "mkv"
-            | "webm"
-            | "mov"
-            | "avi"
-            | "m4v"
-            | "flv"
-            | "wmv"
-            | "ogv"
-            | "ts"
-            | "mts"
-            | "m2ts"
-            | "3gp"
-            | "mpg"
-            | "mpeg"
-    )
+    [
+        "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ogv", "ts", "mts", "m2ts",
+        "3gp", "mpg", "mpeg",
+    ]
+    .iter()
+    .any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 pub fn is_thumbnailable_pdf(path: &Path) -> bool {
@@ -501,6 +691,209 @@ fn render_folder_icon(size: u32) -> image::RgbaImage {
     img
 }
 
+/// Renders a Dolphin-style folder preview collage containing up to 4 thumbnailable media files
+/// inside the folder silhouette. Falls back to `render_folder_icon(size)` if disabled or empty.
+pub fn render_folder_collage_icon(
+    dir: &Path,
+    size: u32,
+    cache_dir: Option<&Path>,
+    fail_dir: Option<&Path>,
+) -> image::RgbaImage {
+    let mut base = render_folder_icon(size);
+    if !folder_previews_enabled() || size < 32 {
+        return base;
+    }
+
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return base;
+    };
+
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    for entry in read_dir.take(40).flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if is_thumbnailable(&path) {
+            candidates.push((name.to_ascii_lowercase(), path));
+        }
+    }
+
+    if candidates.is_empty() {
+        return base;
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut tiles: Vec<image::RgbaImage> = Vec::with_capacity(4);
+    for (_, child_path) in candidates {
+        if tiles.len() >= 4 {
+            break;
+        }
+        if let ThumbResult::Ready {
+            width,
+            height,
+            rgba,
+            ..
+        } = generate_or_load_thumb(&child_path, None, cache_dir, fail_dir)
+            && let Some(img) = image::RgbaImage::from_raw(width, height, rgba)
+        {
+            tiles.push(img);
+        }
+    }
+
+    if tiles.is_empty() {
+        return base;
+    }
+
+    let s = size as f32;
+    let body_x0 = (s * 0.09).round() as u32;
+    let body_x1 = (s * 0.91).round() as u32;
+    let body_y0 = (s * 0.30).round() as u32;
+    let body_y1 = (s * 0.90).round() as u32;
+    let body_w = body_x1.saturating_sub(body_x0);
+    let body_h = body_y1.saturating_sub(body_y0);
+    let gap = (size / 32).max(4);
+    let border = 2u32;
+
+    let slots: Vec<(u32, u32, u32, u32)> = match tiles.len() {
+        1 => {
+            let inset = gap / 2;
+            vec![(
+                body_x0 + inset,
+                body_y0,
+                body_w.saturating_sub(inset * 2),
+                body_h,
+            )]
+        }
+        2 => {
+            let cell_w = body_w.saturating_sub(gap) / 2;
+            vec![
+                (body_x0, body_y0, cell_w, body_h),
+                (body_x0 + cell_w + gap, body_y0, cell_w, body_h),
+            ]
+        }
+        _ => {
+            let cell_w = body_w.saturating_sub(gap) / 2;
+            let cell_h = body_h.saturating_sub(gap) / 2;
+            vec![
+                (body_x0, body_y0, cell_w, cell_h),
+                (body_x0 + cell_w + gap, body_y0, cell_w, cell_h),
+                (body_x0, body_y0 + cell_h + gap, cell_w, cell_h),
+                (
+                    body_x0 + cell_w + gap,
+                    body_y0 + cell_h + gap,
+                    cell_w,
+                    cell_h,
+                ),
+            ]
+        }
+    };
+
+    for (tile, (rx, ry, rw, rh)) in tiles.iter().zip(slots) {
+        composite_framed_tile(&mut base, tile, rx, ry, rw, rh, border);
+    }
+
+    base
+}
+
+fn composite_framed_tile(
+    dst: &mut image::RgbaImage,
+    src: &image::RgbaImage,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    border: u32,
+) {
+    if rw <= border * 2 || rh <= border * 2 {
+        return;
+    }
+    let (dst_w, dst_h) = dst.dimensions();
+    let frame_color = image::Rgba([16, 22, 34, 215]);
+
+    // Draw subtle dark translucent border around the card.
+    for y in ry..(ry + rh).min(dst_h) {
+        for x in rx..(rx + rw).min(dst_w) {
+            let on_border =
+                x < rx + border || x >= rx + rw - border || y < ry + border || y >= ry + rh - border;
+            if on_border {
+                blend_pixel(dst, x, y, frame_color);
+            }
+        }
+    }
+
+    let inner_x = rx + border;
+    let inner_y = ry + border;
+    let inner_w = rw - border * 2;
+    let inner_h = rh - border * 2;
+
+    // Center-crop source to match inner aspect ratio, then resize crisply.
+    let (sw, sh) = src.dimensions();
+    if sw == 0 || sh == 0 {
+        return;
+    }
+    let target_ratio = inner_w as f32 / inner_h as f32;
+    let src_ratio = sw as f32 / sh as f32;
+    let (crop_x, crop_y, crop_w, crop_h) = if src_ratio > target_ratio {
+        let cw = ((sh as f32 * target_ratio).round() as u32).clamp(1, sw);
+        ((sw - cw) / 2, 0, cw, sh)
+    } else {
+        let ch = ((sw as f32 / target_ratio).round() as u32).clamp(1, sh);
+        (0, (sh - ch) / 2, sw, ch)
+    };
+
+    let cropped = image::imageops::crop_imm(src, crop_x, crop_y, crop_w, crop_h).to_image();
+    let scaled = image::imageops::resize(
+        &cropped,
+        inner_w,
+        inner_h,
+        image::imageops::FilterType::Triangle,
+    );
+
+    for dy in 0..inner_h {
+        let ty = inner_y + dy;
+        if ty >= dst_h {
+            break;
+        }
+        for dx in 0..inner_w {
+            let tx = inner_x + dx;
+            if tx >= dst_w {
+                break;
+            }
+            let px = *scaled.get_pixel(dx, dy);
+            blend_pixel(dst, tx, ty, px);
+        }
+    }
+}
+
+fn blend_pixel(dst: &mut image::RgbaImage, x: u32, y: u32, color: image::Rgba<u8>) {
+    let prev = dst.get_pixel(x, y);
+    let ca = color[3] as f32 / 255.0;
+    let pa = prev[3] as f32 / 255.0;
+    let out_a = ca + pa * (1.0 - ca);
+    if out_a > 0.0 {
+        let inv_ca = 1.0 - ca;
+        let r = (color[0] as f32 * ca + prev[0] as f32 * pa * inv_ca) / out_a;
+        let g = (color[1] as f32 * ca + prev[1] as f32 * pa * inv_ca) / out_a;
+        let b = (color[2] as f32 * ca + prev[2] as f32 * pa * inv_ca) / out_a;
+        let a = (out_a * 255.0).round() as u8;
+        dst.put_pixel(
+            x,
+            y,
+            image::Rgba([r.round() as u8, g.round() as u8, b.round() as u8, a]),
+        );
+    }
+}
+
 /// Formats a video duration in seconds as `M:SS` (e.g. `0:05`, `2:14`) or `H:MM:SS` (`1:05:09`).
 pub fn format_video_duration(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;
@@ -545,12 +938,6 @@ pub fn probe_video_duration(path: &Path) -> Option<String> {
 /// Returns `$XDG_CACHE_HOME/thumbnails/large` (256px) per the Freedesktop Thumbnail Managing Standard.
 pub fn freedesktop_large_cache_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|d| d.join("thumbnails").join("large"))
-}
-
-/// Returns `$XDG_CACHE_HOME/thumbnails/normal` per the Freedesktop Thumbnail Managing Standard.
-#[allow(dead_code)]
-pub fn freedesktop_normal_cache_dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("thumbnails").join("normal"))
 }
 
 /// Returns `$XDG_CACHE_HOME/thumbnails/fail/rust-fm` per the Freedesktop Thumbnail Managing Standard.
@@ -821,16 +1208,12 @@ fn png_text_value<'a>(chunks: &'a [(String, String)], key: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
-fn is_cache_fresh_bytes(
-    png_bytes: &[u8],
+fn is_cache_fresh_chunks(
+    chunks: &[(String, String)],
     cache_mtime: Option<SystemTime>,
     src_modified: Option<SystemTime>,
 ) -> bool {
-    let Some(chunks) = read_png_text_chunks(png_bytes) else {
-        return false;
-    };
-
-    if let Some(mtime_str) = png_text_value(&chunks, "Thumb::MTime") {
+    if let Some(mtime_str) = png_text_value(chunks, "Thumb::MTime") {
         let Ok(thumb_secs) = mtime_str.trim().parse::<i64>() else {
             return false;
         };
@@ -847,6 +1230,18 @@ fn is_cache_fresh_bytes(
         Some(src_m) => cm >= src_m,
         None => true,
     }
+}
+
+#[cfg(test)]
+fn is_cache_fresh_bytes(
+    png_bytes: &[u8],
+    cache_mtime: Option<SystemTime>,
+    src_modified: Option<SystemTime>,
+) -> bool {
+    let Some(chunks) = read_png_text_chunks(png_bytes) else {
+        return false;
+    };
+    is_cache_fresh_chunks(&chunks, cache_mtime, src_modified)
 }
 
 fn is_fail_marker_fresh(fail_path: &Path, src_modified: Option<SystemTime>) -> bool {
@@ -911,8 +1306,9 @@ fn generate_or_load_thumb(
     let is_pdf = !is_dir && is_thumbnailable_pdf(path);
     let is_svg = !is_dir && is_thumbnailable_svg(path);
     // Videos & PDFs are decoded via external tools without loading the whole file into RAM,
-    // so only enforce the 25 MiB cap on raw image/SVG files.
-    if !is_dir && !is_video && !is_pdf && meta.len() > MAX_THUMB_FILE_BYTES {
+    // so only enforce the configured image byte cap on raw image/SVG files.
+    let img_byte_cap = max_thumb_image_bytes();
+    if !is_dir && !is_video && !is_pdf && meta.len() > img_byte_cap {
         return ThumbResult::Failed {
             path: path.to_path_buf(),
         };
@@ -926,15 +1322,16 @@ fn generate_or_load_thumb(
     let fail_path = fail_dir.map(|dir| dir.join(&filename));
 
     // Try Freedesktop thumbnail cache hit first if fresh via Thumb::MTime (or mtime fallback).
+    // Parse PNG tEXt chunks once to check freshness and extract video duration in one pass.
     if let Some(cp) = &cache_path
         && let Ok(cache_meta) = fs::metadata(cp)
         && cache_meta.len() <= MAX_THUMB_FILE_BYTES
         && let Ok(bytes) = fs::read(cp)
-        && is_cache_fresh_bytes(&bytes, cache_meta.modified().ok(), src_mtime)
+        && let Some(chunks) = read_png_text_chunks(&bytes)
+        && is_cache_fresh_chunks(&chunks, cache_meta.modified().ok(), src_mtime)
         && let Ok(img) = image::load_from_memory(&bytes)
     {
-        let duration = read_png_text_chunks(&bytes)
-            .and_then(|chunks| png_text_value(&chunks, "Thumb::VideoDuration").map(str::to_owned));
+        let duration = png_text_value(&chunks, "Thumb::VideoDuration").map(str::to_owned);
         let rgba = img.to_rgba8();
         let (width, height) = rgba.dimensions();
         return ThumbResult::Ready {
@@ -955,10 +1352,10 @@ fn generate_or_load_thumb(
         };
     }
 
-    // Cache miss: render folder icon, extract video/pdf/svg, or decode source image.
+    // Cache miss: render folder icon/collage, extract video/pdf/svg, or decode source image.
     let mut duration: Option<String> = None;
     let rgba = if is_dir {
-        render_folder_icon(THUMB_DIM)
+        render_folder_collage_icon(path, THUMB_DIM, cache_dir, fail_dir)
     } else if is_video {
         let Some(frame) = extract_video_frame(path, THUMB_DIM) else {
             if let Some(fp) = &fail_path {
@@ -1105,7 +1502,7 @@ mod tests {
     fn lifo_dedup_queue_replaces_older_and_pops_newest_first() {
         let t1 = UNIX_EPOCH + Duration::from_secs(100);
         let t2 = UNIX_EPOCH + Duration::from_secs(200);
-        let mut pending = Vec::new();
+        let mut pending = VecDeque::new();
 
         enqueue_dedup(
             &mut pending,
@@ -1139,14 +1536,14 @@ mod tests {
 
         assert_eq!(pending.len(), 3);
 
-        let first = pending.pop().unwrap();
+        let first = pending.pop_back().unwrap();
         assert_eq!(first.path, PathBuf::from("/img/a.png"));
         assert_eq!(first.modified, Some(t2));
 
-        let second = pending.pop().unwrap();
+        let second = pending.pop_back().unwrap();
         assert_eq!(second.path, PathBuf::from("/img/c.png"));
 
-        let third = pending.pop().unwrap();
+        let third = pending.pop_back().unwrap();
         assert_eq!(third.path, PathBuf::from("/img/b.png"));
         assert!(pending.is_empty());
     }
@@ -1842,7 +2239,7 @@ startxref\n261\n%%EOF\n";
     #[test]
     fn request_prefetch_stays_below_visible_and_promotes_when_visible() {
         let t1 = UNIX_EPOCH + Duration::from_secs(100);
-        let mut pending = Vec::new();
+        let mut pending = VecDeque::new();
 
         // Visible item A queued first.
         enqueue_dedup(
@@ -1878,7 +2275,7 @@ startxref\n261\n%%EOF\n";
 
         // Top of LIFO stack must still be visible_a.
         assert_eq!(
-            pending.last().map(|r| r.path.as_path()),
+            pending.back().map(|r| r.path.as_path()),
             Some(Path::new("/img/visible_a.png"))
         );
 
@@ -1890,9 +2287,129 @@ startxref\n261\n%%EOF\n";
                 modified: Some(t1),
             },
         );
-        assert_eq!(pending.pop().unwrap().path, PathBuf::from("/img/prefetch_b.png"));
-        assert_eq!(pending.pop().unwrap().path, PathBuf::from("/img/visible_a.png"));
-        assert_eq!(pending.pop().unwrap().path, PathBuf::from("/img/prefetch_c.png"));
+        assert_eq!(pending.pop_back().unwrap().path, PathBuf::from("/img/prefetch_b.png"));
+        assert_eq!(pending.pop_back().unwrap().path, PathBuf::from("/img/visible_a.png"));
+        assert_eq!(pending.pop_back().unwrap().path, PathBuf::from("/img/prefetch_c.png"));
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pending_queue_is_bounded_and_bounded_lru_cache_evicts_by_entries_and_bytes() {
+        let mut pending = VecDeque::new();
+        for i in 0..(MAX_PENDING_QUEUE + 120) {
+            enqueue_dedup(
+                &mut pending,
+                ThumbRequest {
+                    path: PathBuf::from(format!("/img/{i}.png")),
+                    modified: None,
+                },
+            );
+        }
+        assert_eq!(pending.len(), MAX_PENDING_QUEUE);
+        // Most recent visible item stays on top
+        assert_eq!(
+            pending.back().unwrap().path,
+            PathBuf::from(format!("/img/{}.png", MAX_PENDING_QUEUE + 119))
+        );
+
+        // BoundedThumbCache enforces both entry cap and byte cap with LRU ordering
+        let mut cache = BoundedThumbCache::new(3, 1000);
+        let a = PathBuf::from("/a.png");
+        let b = PathBuf::from("/b.png");
+        let c = PathBuf::from("/c.png");
+        let d = PathBuf::from("/d.png");
+
+        cache.insert(a.clone(), "a", 300);
+        cache.insert(b.clone(), "b", 300);
+        cache.insert(c.clone(), "c", 300);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_bytes(), 900);
+
+        // Touch `a` so `b` becomes least-recently-used.
+        assert_eq!(cache.get(&a), Some(&"a"));
+        cache.insert(d.clone(), "d", 300);
+        assert_eq!(cache.len(), 3);
+        assert!(cache.peek(&b).is_none(), "LRU entry b should be evicted");
+        assert!(cache.peek(&a).is_some());
+        assert!(cache.peek(&c).is_some());
+        assert!(cache.peek(&d).is_some());
+
+        // Byte budget eviction: inserting a 700-byte entry evicts oldest entries until <= 1000 bytes.
+        let big = PathBuf::from("/big.png");
+        cache.insert(big.clone(), "big", 700);
+        assert!(cache.total_bytes() <= 1000);
+        assert!(cache.peek(&big).is_some());
+    }
+
+    #[test]
+    fn folder_collage_thumbnail_composites_child_images_into_folder_icon() {
+        let scratch = ScratchDir::new("folder-collage");
+        let cache_dir = scratch.path.join("thumbnails").join("large");
+        let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
+
+        let album = scratch.path.join("album");
+        fs::create_dir_all(&album).unwrap();
+        fs::write(
+            album.join("01_red.png"),
+            make_solid_png_bytes(64, 64, [240, 20, 20, 255]),
+        )
+        .unwrap();
+        fs::write(
+            album.join("02_green.png"),
+            make_solid_png_bytes(64, 64, [20, 220, 20, 255]),
+        )
+        .unwrap();
+        fs::write(
+            album.join("03_blue.png"),
+            make_solid_png_bytes(64, 64, [20, 40, 240, 255]),
+        )
+        .unwrap();
+        fs::write(
+            album.join("04_yellow.png"),
+            make_solid_png_bytes(64, 64, [240, 220, 20, 255]),
+        )
+        .unwrap();
+
+        set_folder_previews_enabled(true);
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_040_000);
+        let res = generate_or_load_thumb(&album, Some(t1), Some(&cache_dir), Some(&fail_dir));
+        let (width, height, rgba) = match res {
+            ThumbResult::Ready {
+                width,
+                height,
+                rgba,
+                ..
+            } => (width, height, rgba),
+            ThumbResult::Failed { .. } => panic!("expected Ready folder collage"),
+        };
+        assert_eq!((width, height), (256, 256));
+        let collage = image::RgbaImage::from_raw(width, height, rgba).unwrap();
+
+        // Sample the center of each of the 4 quadrants inside the folder body:
+        // body_x: 23..233, body_y: 77..230 -> TL~(73, 113), TR~(182, 113), BL~(73, 193), BR~(182, 193)
+        let tl = collage.get_pixel(73, 113).0;
+        let tr = collage.get_pixel(182, 113).0;
+        let bl = collage.get_pixel(73, 193).0;
+        let br = collage.get_pixel(182, 193).0;
+
+        assert!(tl[0] > 200 && tl[1] < 50 && tl[2] < 50, "top-left should be red: {tl:?}");
+        assert!(tr[1] > 180 && tr[0] < 50 && tr[2] < 50, "top-right should be green: {tr:?}");
+        assert!(bl[2] > 200 && bl[0] < 50 && bl[1] < 70, "bottom-left should be blue: {bl:?}");
+        assert!(br[0] > 200 && br[1] > 180 && br[2] < 50, "bottom-right should be yellow: {br:?}");
+
+        // Empty folder still produces the clean folder blue icon.
+        let empty = scratch.path.join("empty_folder");
+        fs::create_dir_all(&empty).unwrap();
+        let empty_img =
+            render_folder_collage_icon(&empty, 256, Some(&cache_dir), Some(&fail_dir));
+        let center = empty_img.get_pixel(128, 150).0;
+        assert_eq!(center, [70, 116, 196, 255], "empty folder should stay folder blue");
+
+        // Disabling folder previews produces plain folder icon even for non-empty album.
+        set_folder_previews_enabled(false);
+        let disabled_img =
+            render_folder_collage_icon(&album, 256, Some(&cache_dir), Some(&fail_dir));
+        assert_eq!(disabled_img.get_pixel(73, 113).0, [70, 116, 196, 255]);
+        set_folder_previews_enabled(true);
     }
 }

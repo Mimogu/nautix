@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::fs_ops;
 
 const HOTPLUG_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_MOUNT_BLOCKERS: usize = 8;
 
 struct UDisksHandle {
     conn: udisks2::zbus::Connection,
@@ -44,7 +45,14 @@ pub enum DriveCommand {
     Unmount {
         object_path: String,
     },
+    ForceUnmount {
+        object_path: String,
+    },
     PowerOff {
+        fs_object_path: String,
+        drive_object_path: String,
+    },
+    ForcePowerOff {
         fs_object_path: String,
         drive_object_path: String,
     },
@@ -52,9 +60,24 @@ pub enum DriveCommand {
 
 pub enum DriveEvent {
     Updated(Vec<DriveEntry>),
-    Mounted { mount_point: PathBuf, label: String },
-    Unmounted { label: String },
-    PoweredOff { label: String },
+    Mounted {
+        mount_point: PathBuf,
+        label: String,
+    },
+    Unmounted {
+        label: String,
+    },
+    PoweredOff {
+        label: String,
+    },
+    Busy {
+        object_path: String,
+        drive_object_path: Option<String>,
+        label: String,
+        mount_point: PathBuf,
+        blockers: Vec<String>,
+        is_power_off: bool,
+    },
     Error(String),
 }
 
@@ -112,14 +135,61 @@ impl DriveWorker {
                                 }
                                 DriveCommand::Unmount { object_path } => {
                                     if let Some(u) = udisks.as_ref() {
-                                        match pollster::block_on(unmount_object(u, &object_path)) {
-                                            Ok(label) => {
+                                        match pollster::block_on(unmount_object(
+                                            u,
+                                            &object_path,
+                                            false,
+                                        )) {
+                                            UnmountOutcome::Ok(label) => {
                                                 last_fp = storage_fingerprint();
                                                 let list = scan_drives(Some(u));
                                                 let _ = ev_tx.send(DriveEvent::Updated(list));
                                                 let _ = ev_tx.send(DriveEvent::Unmounted { label });
                                             }
-                                            Err(err) => {
+                                            UnmountOutcome::Busy {
+                                                label,
+                                                mount_point,
+                                                blockers,
+                                                drive_object_path,
+                                            } => {
+                                                let _ = ev_tx.send(DriveEvent::Busy {
+                                                    object_path,
+                                                    drive_object_path,
+                                                    label,
+                                                    mount_point,
+                                                    blockers,
+                                                    is_power_off: false,
+                                                });
+                                            }
+                                            UnmountOutcome::Err(err) => {
+                                                let _ = ev_tx.send(DriveEvent::Error(err));
+                                            }
+                                        }
+                                    } else {
+                                        let _ = ev_tx.send(DriveEvent::Error(
+                                            "UDisks2 service unavailable".to_owned(),
+                                        ));
+                                    }
+                                }
+                                DriveCommand::ForceUnmount { object_path } => {
+                                    if let Some(u) = udisks.as_ref() {
+                                        match pollster::block_on(unmount_object(
+                                            u,
+                                            &object_path,
+                                            true,
+                                        )) {
+                                            UnmountOutcome::Ok(label) => {
+                                                last_fp = storage_fingerprint();
+                                                let list = scan_drives(Some(u));
+                                                let _ = ev_tx.send(DriveEvent::Updated(list));
+                                                let _ = ev_tx.send(DriveEvent::Unmounted { label });
+                                            }
+                                            UnmountOutcome::Busy { label, .. } => {
+                                                let _ = ev_tx.send(DriveEvent::Error(format!(
+                                                    "Could not force unmount {label}: drive is still busy."
+                                                )));
+                                            }
+                                            UnmountOutcome::Err(err) => {
                                                 let _ = ev_tx.send(DriveEvent::Error(err));
                                             }
                                         }
@@ -138,15 +208,63 @@ impl DriveWorker {
                                             u,
                                             &fs_object_path,
                                             &drive_object_path,
+                                            false,
                                         )) {
-                                            Ok(label) => {
+                                            PowerOffOutcome::Ok(label) => {
                                                 last_fp = storage_fingerprint();
                                                 let list = scan_drives(Some(u));
                                                 let _ = ev_tx.send(DriveEvent::Updated(list));
                                                 let _ =
                                                     ev_tx.send(DriveEvent::PoweredOff { label });
                                             }
-                                            Err(err) => {
+                                            PowerOffOutcome::Busy {
+                                                label,
+                                                mount_point,
+                                                blockers,
+                                            } => {
+                                                let _ = ev_tx.send(DriveEvent::Busy {
+                                                    object_path: fs_object_path,
+                                                    drive_object_path: Some(drive_object_path),
+                                                    label,
+                                                    mount_point,
+                                                    blockers,
+                                                    is_power_off: true,
+                                                });
+                                            }
+                                            PowerOffOutcome::Err(err) => {
+                                                let _ = ev_tx.send(DriveEvent::Error(err));
+                                            }
+                                        }
+                                    } else {
+                                        let _ = ev_tx.send(DriveEvent::Error(
+                                            "UDisks2 service unavailable".to_owned(),
+                                        ));
+                                    }
+                                }
+                                DriveCommand::ForcePowerOff {
+                                    fs_object_path,
+                                    drive_object_path,
+                                } => {
+                                    if let Some(u) = udisks.as_ref() {
+                                        match pollster::block_on(power_off_object(
+                                            u,
+                                            &fs_object_path,
+                                            &drive_object_path,
+                                            true,
+                                        )) {
+                                            PowerOffOutcome::Ok(label) => {
+                                                last_fp = storage_fingerprint();
+                                                let list = scan_drives(Some(u));
+                                                let _ = ev_tx.send(DriveEvent::Updated(list));
+                                                let _ =
+                                                    ev_tx.send(DriveEvent::PoweredOff { label });
+                                            }
+                                            PowerOffOutcome::Busy { label, .. } => {
+                                                let _ = ev_tx.send(DriveEvent::Error(format!(
+                                                    "Could not force safely remove {label}: drive is still busy."
+                                                )));
+                                            }
+                                            PowerOffOutcome::Err(err) => {
                                                 let _ = ev_tx.send(DriveEvent::Error(err));
                                             }
                                         }
@@ -192,8 +310,19 @@ impl DriveWorker {
         let _ = self.tx.send(DriveCommand::Unmount { object_path });
     }
 
+    pub fn force_unmount(&self, object_path: String) {
+        let _ = self.tx.send(DriveCommand::ForceUnmount { object_path });
+    }
+
     pub fn power_off(&self, fs_object_path: String, drive_object_path: String) {
         let _ = self.tx.send(DriveCommand::PowerOff {
+            fs_object_path,
+            drive_object_path,
+        });
+    }
+
+    pub fn force_power_off(&self, fs_object_path: String, drive_object_path: String) {
+        let _ = self.tx.send(DriveCommand::ForcePowerOff {
             fs_object_path,
             drive_object_path,
         });
@@ -434,17 +563,114 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
     Ok(drives)
 }
 
+/// Returns `true` if a UDisks2 D-Bus or `udisksctl` error indicates the mount target is busy.
+pub fn is_busy_error(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("devicebusy")
+        || lower.contains("device is busy")
+        || lower.contains("target is busy")
+        || lower.contains("is busy")
+        || lower.contains("ebusy")
+}
+
+/// Scans `/proc/<pid>/fd/*` and `/proc/<pid>/cwd` (skipping this process) to identify
+/// processes holding open files or working directories inside `mount_point`.
+pub fn find_mount_blockers(mount_point: &Path) -> Vec<String> {
+    find_mount_blockers_with_self(mount_point, false)
+}
+
+fn find_mount_blockers_with_self(mount_point: &Path, include_self: bool) -> Vec<String> {
+    if mount_point.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let canon_mp = std::fs::canonicalize(mount_point).unwrap_or_else(|_| mount_point.to_path_buf());
+    let my_pid = std::process::id();
+
+    let Ok(proc_entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+
+    let mut seen = HashSet::new();
+    let mut blockers = Vec::new();
+
+    for entry in proc_entries.flatten() {
+        if blockers.len() >= MAX_MOUNT_BLOCKERS {
+            break;
+        }
+        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if !include_self && pid == my_pid {
+            continue;
+        }
+
+        let pid_dir = entry.path();
+        let comm = std::fs::read_to_string(pid_dir.join("comm"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("pid-{pid}"));
+
+        // Check /proc/<pid>/cwd
+        if let Ok(cwd) = std::fs::read_link(pid_dir.join("cwd"))
+            && (cwd.starts_with(&canon_mp) || cwd.starts_with(mount_point))
+        {
+            let desc = format!("{comm} (PID {pid}) — working directory");
+            if seen.insert(desc.clone()) {
+                blockers.push(desc);
+                if blockers.len() >= MAX_MOUNT_BLOCKERS {
+                    break;
+                }
+            }
+        }
+
+        // Check /proc/<pid>/fd/*
+        let Ok(fds) = std::fs::read_dir(pid_dir.join("fd")) else {
+            continue;
+        };
+        for fd_entry in fds.flatten() {
+            if blockers.len() >= MAX_MOUNT_BLOCKERS {
+                break;
+            }
+            let Ok(target) = std::fs::read_link(fd_entry.path()) else {
+                continue;
+            };
+            let rel_match = target
+                .strip_prefix(&canon_mp)
+                .or_else(|_| target.strip_prefix(mount_point))
+                .ok();
+            if let Some(rel) = rel_match {
+                let rel_str = rel.to_string_lossy();
+                let clean = rel_str.strip_suffix(" (deleted)").unwrap_or(&rel_str);
+                let detail = if clean.is_empty() {
+                    "mount root".to_owned()
+                } else {
+                    Path::new(clean)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| clean.to_owned())
+                };
+                let desc = format!("{comm} (PID {pid}) — {detail}");
+                if seen.insert(desc.clone()) {
+                    blockers.push(desc);
+                }
+            }
+        }
+    }
+
+    blockers
+}
+
 /// Translates raw UDisks2 D-Bus / `udisksctl` error strings into clear user-facing messages.
 pub fn translate_drive_error(raw: &str, action: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("already mounted") || lower.contains("alreadymounted") {
         return "Drive is already mounted.".to_owned();
     }
-    if lower.contains("devicebusy")
-        || lower.contains("device is busy")
-        || lower.contains("target is busy")
-        || lower.contains("is busy")
-    {
+    if is_busy_error(raw) {
         return "Drive is busy — close open files or terminals using it and try again.".to_owned();
     }
     if lower.contains("notauthorized") || lower.contains("not authorized") {
@@ -497,12 +723,39 @@ fn udisksctl_mount(device: &str) -> Result<Option<PathBuf>, String> {
     }
 }
 
-fn udisksctl_unmount(device: &str) -> Result<(), String> {
-    let output = Command::new("udisksctl")
-        .args(["unmount", "-b", device, "--no-user-interaction"])
+fn udisksctl_unmount(device: &str, force: bool) -> Result<(), String> {
+    let mut cmd = Command::new("udisksctl");
+    cmd.args(["unmount", "-b", device]);
+    if force {
+        cmd.arg("--force");
+    }
+    let output = cmd
+        .arg("--no-user-interaction")
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Failed to run udisksctl: {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        Err(detail.to_owned())
+    }
+}
+
+fn lazy_umount(mount_point: &Path) -> Result<(), String> {
+    let output = Command::new("umount")
+        .arg("-l")
+        .arg(mount_point)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to run umount -l: {e}"))?;
 
     if output.status.success() {
         Ok(())
@@ -653,43 +906,132 @@ async fn mount_object(
     }
 }
 
-async fn unmount_object(udisks: &UDisksHandle, object_path: &str) -> Result<String, String> {
-    let conn = &udisks.conn;
-    let obj_path = udisks2::zbus::ObjectPath::try_from(object_path)
-        .map_err(|e| format!("Invalid drive path: {e}"))?;
-    let fs_proxy = udisks2::filesystem::FilesystemProxy::builder(conn)
+enum UnmountOutcome {
+    Ok(String),
+    Busy {
+        label: String,
+        mount_point: PathBuf,
+        blockers: Vec<String>,
+        drive_object_path: Option<String>,
+    },
+    Err(String),
+}
+
+enum PowerOffOutcome {
+    Ok(String),
+    Busy {
+        label: String,
+        mount_point: PathBuf,
+        blockers: Vec<String>,
+    },
+    Err(String),
+}
+
+async fn resolve_drive_object_path(
+    conn: &udisks2::zbus::Connection,
+    obj_path: &udisks2::zbus::ObjectPath<'_>,
+) -> Option<String> {
+    let block = udisks2::block::BlockProxy::builder(conn)
         .path(obj_path.clone())
         .build()
         .await
-        .map_err(|e| format!("No filesystem interface: {e}"))?;
+        .ok()?;
+    let drive_path = block.drive().await.ok()?;
+    if drive_path.as_str() != "/" {
+        Some(drive_path.as_str().to_owned())
+    } else {
+        None
+    }
+}
+
+async fn unmount_object(
+    udisks: &UDisksHandle,
+    object_path: &str,
+    force: bool,
+) -> UnmountOutcome {
+    let conn = &udisks.conn;
+    let obj_path = match udisks2::zbus::ObjectPath::try_from(object_path) {
+        Ok(p) => p,
+        Err(e) => return UnmountOutcome::Err(format!("Invalid drive path: {e}")),
+    };
+    let fs_proxy = match udisks2::filesystem::FilesystemProxy::builder(conn)
+        .path(obj_path.clone())
+        .build()
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => return UnmountOutcome::Err(format!("No filesystem interface: {e}")),
+    };
     let (label, device) = resolve_block_label_and_device(conn, &obj_path, "Volume").await;
 
+    let mount_point = fs_proxy
+        .mount_points()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .next()
+        .and_then(cbytes_to_path);
+
     // If already unmounted, treat as success.
-    if fs_proxy.mount_points().await.unwrap_or_default().is_empty() {
-        return Ok(label);
+    let Some(mount_point) = mount_point else {
+        return UnmountOutcome::Ok(label);
+    };
+
+    let mut opts = udisks2::standard_options(false);
+    if force {
+        opts.insert("force", true.into());
     }
 
-    match fs_proxy.unmount(udisks2::standard_options(false)).await {
-        Ok(()) => Ok(label),
+    match fs_proxy.unmount(opts).await {
+        Ok(()) => UnmountOutcome::Ok(label),
         Err(dbus_err) => {
             let raw = dbus_err.to_string();
             let lower = raw.to_ascii_lowercase();
             if lower.contains("notmounted") || lower.contains("not mounted") {
-                return Ok(label);
+                return UnmountOutcome::Ok(label);
             }
+
             if !device.is_empty() {
-                match udisksctl_unmount(&device) {
-                    Ok(()) => return Ok(label),
+                match udisksctl_unmount(&device, force) {
+                    Ok(()) => return UnmountOutcome::Ok(label),
                     Err(cli_err) => {
                         let cli_lower = cli_err.to_ascii_lowercase();
                         if cli_lower.contains("notmounted") || cli_lower.contains("not mounted") {
-                            return Ok(label);
+                            return UnmountOutcome::Ok(label);
                         }
-                        return Err(translate_drive_error(&cli_err, "unmount"));
+                        if force && is_busy_error(&cli_err) && lazy_umount(&mount_point).is_ok() {
+                            return UnmountOutcome::Ok(label);
+                        }
+                        if !force && (is_busy_error(&cli_err) || is_busy_error(&raw)) {
+                            let blockers = find_mount_blockers(&mount_point);
+                            let drive_object_path =
+                                resolve_drive_object_path(conn, &obj_path).await;
+                            return UnmountOutcome::Busy {
+                                label,
+                                mount_point,
+                                blockers,
+                                drive_object_path,
+                            };
+                        }
+                        return UnmountOutcome::Err(translate_drive_error(&cli_err, "unmount"));
                     }
                 }
             }
-            Err(translate_drive_error(&raw, "unmount"))
+
+            if force && is_busy_error(&raw) && lazy_umount(&mount_point).is_ok() {
+                return UnmountOutcome::Ok(label);
+            }
+            if !force && is_busy_error(&raw) {
+                let blockers = find_mount_blockers(&mount_point);
+                let drive_object_path = resolve_drive_object_path(conn, &obj_path).await;
+                return UnmountOutcome::Busy {
+                    label,
+                    mount_point,
+                    blockers,
+                    drive_object_path,
+                };
+            }
+            UnmountOutcome::Err(translate_drive_error(&raw, "unmount"))
         }
     }
 }
@@ -698,7 +1040,8 @@ async fn power_off_object(
     udisks: &UDisksHandle,
     fs_object_path: &str,
     drive_object_path: &str,
-) -> Result<String, String> {
+    force: bool,
+) -> PowerOffOutcome {
     let conn = &udisks.conn;
     let mut label = "Drive".to_owned();
     let mut device = String::new();
@@ -710,30 +1053,53 @@ async fn power_off_object(
         let (lbl, dev) = resolve_block_label_and_device(conn, &fs_obj, "Drive").await;
         label = lbl;
         device = dev;
-        unmount_object(udisks, fs_object_path).await?;
+        match unmount_object(udisks, fs_object_path, force).await {
+            UnmountOutcome::Ok(_) => {}
+            UnmountOutcome::Busy {
+                label,
+                mount_point,
+                blockers,
+                ..
+            } => {
+                return PowerOffOutcome::Busy {
+                    label,
+                    mount_point,
+                    blockers,
+                };
+            }
+            UnmountOutcome::Err(err) => return PowerOffOutcome::Err(err),
+        }
     }
 
-    let drive_obj = udisks2::zbus::ObjectPath::try_from(drive_object_path)
-        .map_err(|e| format!("Invalid drive object path: {e}"))?;
-    let drive_proxy = udisks2::drive::DriveProxy::builder(conn)
+    let drive_obj = match udisks2::zbus::ObjectPath::try_from(drive_object_path) {
+        Ok(p) => p,
+        Err(e) => return PowerOffOutcome::Err(format!("Invalid drive object path: {e}")),
+    };
+    let drive_proxy = match udisks2::drive::DriveProxy::builder(conn)
         .path(drive_obj)
         .build()
         .await
-        .map_err(|e| format!("No drive interface: {e}"))?;
+    {
+        Ok(p) => p,
+        Err(e) => return PowerOffOutcome::Err(format!("No drive interface: {e}")),
+    };
 
     match drive_proxy.power_off(udisks2::standard_options(false)).await {
-        Ok(()) => Ok(label),
+        Ok(()) => PowerOffOutcome::Ok(label),
         Err(dbus_err) => {
             let raw = dbus_err.to_string();
             if !device.is_empty() {
                 match udisksctl_power_off(&device) {
-                    Ok(()) => return Ok(label),
+                    Ok(()) => return PowerOffOutcome::Ok(label),
                     Err(cli_err) => {
-                        return Err(translate_drive_error(&cli_err, "safely remove"));
+                        return PowerOffOutcome::Err(translate_drive_error(
+                            &cli_err,
+                            "safely remove",
+                        ));
                     }
                 }
             }
-            Err(translate_drive_error(&raw, "safely remove"))
+            PowerOffOutcome::Err(translate_drive_error(&raw, "safely remove"))
         }
     }
 }
@@ -963,5 +1329,50 @@ mod tests {
                 "BackupUnmounted",
             ]
         );
+    }
+
+    #[test]
+    fn is_busy_error_detects_dbus_and_cli_busy_variants() {
+        assert!(is_busy_error(
+            "org.freedesktop.UDisks2.Error.DeviceBusy: Error unmounting /dev/sdb1"
+        ));
+        assert!(is_busy_error("umount: /run/media/user/Ventoy: target is busy."));
+        assert!(is_busy_error("Device or resource busy (EBUSY)"));
+        assert!(!is_busy_error("org.freedesktop.UDisks2.Error.NotAuthorized"));
+        assert!(!is_busy_error("org.freedesktop.UDisks2.Error.NotMounted"));
+    }
+
+    #[test]
+    fn find_mount_blockers_detects_open_file_handle() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rust-fm-blocker-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("held_document.pdf");
+        let _open_file = std::fs::File::create(&file_path).unwrap();
+
+        // Excluding self should not report our own test process.
+        let others = find_mount_blockers(&dir);
+        assert!(others.is_empty(), "unexpected external blockers: {others:?}");
+
+        // Including self must detect our open FD on `held_document.pdf`.
+        let with_self = find_mount_blockers_with_self(&dir, true);
+        assert!(
+            with_self
+                .iter()
+                .any(|b| b.contains(&format!("PID {}", std::process::id()))
+                    && b.contains("held_document.pdf")),
+            "expected blocker referencing held_document.pdf, got: {with_self:?}"
+        );
+
+        drop(_open_file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

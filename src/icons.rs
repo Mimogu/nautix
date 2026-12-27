@@ -56,6 +56,18 @@ pub enum UiIcon {
     ZoomOut,
     ResetZoom,
     Close,
+    Tag,
+    Duplicates,
+    Diff,
+    CommandDrawer,
+    Template,
+    ImageTools,
+    Checksum,
+    SmartSearch,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
 }
 
 pub fn classify_file(
@@ -945,6 +957,267 @@ pub fn paint_ui_icon(
             painter.line_segment([cr.left_top(), cr.right_bottom()], stroke);
             painter.line_segment([cr.right_top(), cr.left_bottom()], stroke);
         }
+        UiIcon::Tag => {
+            // Material label tag polygon + eyelet dot
+            let pts = vec![
+                egui::pos2(r.min.x + r.width() * 0.08, r.min.y + r.height() * 0.08),
+                egui::pos2(r.min.x + r.width() * 0.50, r.min.y + r.height() * 0.08),
+                egui::pos2(r.max.x - r.width() * 0.06, c.y + r.height() * 0.04),
+                egui::pos2(c.x + r.width() * 0.04, r.max.y - r.height() * 0.06),
+                egui::pos2(r.min.x + r.width() * 0.08, r.min.y + r.height() * 0.50),
+                egui::pos2(r.min.x + r.width() * 0.08, r.min.y + r.height() * 0.08),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+            let hole_r = (r.width().min(r.height()) * 0.09).max(1.3);
+            painter.circle_filled(
+                egui::pos2(r.min.x + r.width() * 0.28, r.min.y + r.height() * 0.28),
+                hole_r,
+                color,
+            );
+        }
+        UiIcon::Duplicates => {
+            // Layered overlapping rounded sheets
+            let front = egui::Rect::from_min_max(
+                egui::pos2(r.min.x + r.width() * 0.28, r.min.y + r.height() * 0.28),
+                r.max,
+            );
+            painter.rect_stroke(front, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x + r.width() * 0.72, r.min.y + r.height() * 0.24),
+                    egui::pos2(r.min.x + r.width() * 0.72, r.min.y),
+                    r.left_top(),
+                    egui::pos2(r.min.x, r.min.y + r.height() * 0.72),
+                    egui::pos2(r.min.x + r.width() * 0.24, r.min.y + r.height() * 0.72),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::Diff => {
+            // Split compare columns with left '-' and right '+' marks
+            painter.rect_stroke(r, rad_box, stroke, egui::StrokeKind::Inside);
+            painter.line_segment([egui::pos2(c.x, r.min.y), egui::pos2(c.x, r.max.y)], stroke);
+            let lx = r.min.x + r.width() * 0.25;
+            let rx = r.min.x + r.width() * 0.75;
+            let arm = (r.width() * 0.12).max(1.8);
+            painter.line_segment(
+                [egui::pos2(lx - arm, c.y), egui::pos2(lx + arm, c.y)],
+                thin_stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(rx - arm, c.y), egui::pos2(rx + arm, c.y)],
+                thin_stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(rx, c.y - arm), egui::pos2(rx, c.y + arm)],
+                thin_stroke,
+            );
+        }
+        UiIcon::CommandDrawer => {
+            // Rounded window with bottom terminal drawer split + prompt chevron
+            painter.rect_stroke(r, rad_box, stroke, egui::StrokeKind::Inside);
+            let split_y = r.min.y + r.height() * 0.48;
+            painter.line_segment(
+                [egui::pos2(r.min.x, split_y), egui::pos2(r.max.x, split_y)],
+                stroke,
+            );
+            let py = (split_y + r.max.y) * 0.5;
+            let ph = (r.max.y - split_y) * 0.24;
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x + r.width() * 0.22, py - ph),
+                    egui::pos2(r.min.x + r.width() * 0.38, py),
+                    egui::pos2(r.min.x + r.width() * 0.22, py + ph),
+                ],
+                thin_stroke,
+            ));
+            painter.line_segment(
+                [
+                    egui::pos2(r.min.x + r.width() * 0.48, py + ph),
+                    egui::pos2(r.max.x - r.width() * 0.22, py + ph),
+                ],
+                thin_stroke,
+            );
+        }
+        UiIcon::Template => {
+            // Document with folded top-right corner and crisp '+' badge inside
+            let doc = r.shrink2(egui::vec2(r.width() * 0.12, 0.0));
+            let fold = doc.width() * 0.32;
+            painter.add(egui::Shape::line(
+                vec![
+                    doc.left_top(),
+                    egui::pos2(doc.max.x - fold, doc.min.y),
+                    egui::pos2(doc.max.x, doc.min.y + fold),
+                    doc.right_bottom(),
+                    doc.left_bottom(),
+                    doc.left_top(),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(doc.max.x - fold, doc.min.y),
+                    egui::pos2(doc.max.x - fold, doc.min.y + fold),
+                    egui::pos2(doc.max.x, doc.min.y + fold),
+                ],
+                thin_stroke,
+            ));
+            let pc = egui::pos2(doc.center().x, doc.min.y + doc.height() * 0.64);
+            let arm = (doc.width() * 0.22).max(2.0);
+            painter.line_segment([egui::pos2(pc.x - arm, pc.y), egui::pos2(pc.x + arm, pc.y)], thin_stroke);
+            painter.line_segment([egui::pos2(pc.x, pc.y - arm), egui::pos2(pc.x, pc.y + arm)], thin_stroke);
+        }
+        UiIcon::ImageTools => {
+            // Rounded image frame with sun dot and diagonal edit wand/sparkle
+            painter.rect_stroke(r, rad_box, stroke, egui::StrokeKind::Inside);
+            painter.circle_filled(
+                egui::pos2(r.min.x + r.width() * 0.30, r.min.y + r.height() * 0.32),
+                (r.width() * 0.09).max(1.3),
+                color,
+            );
+            let wand_start = egui::pos2(r.min.x + r.width() * 0.24, r.max.y - r.height() * 0.22);
+            let wand_tip = egui::pos2(r.max.x - r.width() * 0.24, r.min.y + r.height() * 0.30);
+            painter.line_segment([wand_start, wand_tip], stroke);
+            let sp = (r.width() * 0.11).max(1.6);
+            painter.line_segment(
+                [egui::pos2(wand_tip.x - sp, wand_tip.y), egui::pos2(wand_tip.x + sp, wand_tip.y)],
+                thin_stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(wand_tip.x, wand_tip.y - sp), egui::pos2(wand_tip.x, wand_tip.y + sp)],
+                thin_stroke,
+            );
+        }
+        UiIcon::Checksum => {
+            // Shield outline with crisp inner checkmark
+            let pts = vec![
+                egui::pos2(c.x, r.min.y),
+                egui::pos2(r.max.x - r.width() * 0.08, r.min.y + r.height() * 0.16),
+                egui::pos2(r.max.x - r.width() * 0.12, c.y + r.height() * 0.08),
+                egui::pos2(c.x, r.max.y),
+                egui::pos2(r.min.x + r.width() * 0.12, c.y + r.height() * 0.08),
+                egui::pos2(r.min.x + r.width() * 0.08, r.min.y + r.height() * 0.16),
+                egui::pos2(c.x, r.min.y),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x - r.width() * 0.18, c.y),
+                    egui::pos2(c.x - r.width() * 0.03, c.y + r.height() * 0.16),
+                    egui::pos2(c.x + r.width() * 0.20, c.y - r.height() * 0.14),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::SmartSearch => {
+            // Funnel filter with crisp sparkle star in bottom-right
+            let top_y = r.min.y + r.height() * 0.10;
+            let neck_y = c.y + r.height() * 0.04;
+            let neck_w = r.width() * 0.11;
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x + r.width() * 0.06, top_y),
+                    egui::pos2(r.max.x - r.width() * 0.06, top_y),
+                    egui::pos2(c.x + neck_w, neck_y),
+                    egui::pos2(c.x + neck_w, r.max.y - r.height() * 0.08),
+                    egui::pos2(c.x - neck_w, r.max.y - r.height() * 0.16),
+                    egui::pos2(c.x - neck_w, neck_y),
+                    egui::pos2(r.min.x + r.width() * 0.06, top_y),
+                ],
+                stroke,
+            ));
+            let sc = egui::pos2(r.max.x - r.width() * 0.18, r.max.y - r.height() * 0.22);
+            let sr = (r.width() * 0.14).max(1.8);
+            painter.line_segment([egui::pos2(sc.x - sr, sc.y), egui::pos2(sc.x + sr, sc.y)], thin_stroke);
+            painter.line_segment([egui::pos2(sc.x, sc.y - sr), egui::pos2(sc.x, sc.y + sr)], thin_stroke);
+        }
+        UiIcon::Cut => {
+            // Crisp scissors: two handle rings on the left + crossing blades to the right
+            let ring_r = (r.width().min(r.height()) * 0.16).max(1.8);
+            let top_ring = egui::pos2(r.min.x + ring_r + 0.4, r.min.y + ring_r + 0.6);
+            let bot_ring = egui::pos2(r.min.x + ring_r + 0.4, r.max.y - ring_r - 0.6);
+            painter.circle_stroke(top_ring, ring_r, stroke);
+            painter.circle_stroke(bot_ring, ring_r, stroke);
+            painter.line_segment(
+                [
+                    egui::pos2(top_ring.x + ring_r * 0.75, top_ring.y + ring_r * 0.65),
+                    egui::pos2(r.max.x, r.max.y - r.height() * 0.18),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(bot_ring.x + ring_r * 0.75, bot_ring.y - ring_r * 0.65),
+                    egui::pos2(r.max.x, r.min.y + r.height() * 0.18),
+                ],
+                stroke,
+            );
+        }
+        UiIcon::Copy => {
+            // Two overlapping rounded sheets
+            let front = egui::Rect::from_min_max(
+                egui::pos2(r.min.x + r.width() * 0.28, r.min.y + r.height() * 0.28),
+                r.max,
+            );
+            painter.rect_stroke(front, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x + r.width() * 0.72, r.min.y + r.height() * 0.22),
+                    egui::pos2(r.min.x + r.width() * 0.72, r.min.y),
+                    r.left_top(),
+                    egui::pos2(r.min.x, r.min.y + r.height() * 0.72),
+                    egui::pos2(r.min.x + r.width() * 0.22, r.min.y + r.height() * 0.72),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::Paste => {
+            // Clipboard board with top clip and subtle text lines
+            let board = egui::Rect::from_min_max(
+                egui::pos2(r.min.x + r.width() * 0.10, r.min.y + r.height() * 0.18),
+                egui::pos2(r.max.x - r.width() * 0.10, r.max.y),
+            );
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(c.x - r.width() * 0.20, r.min.y),
+                egui::pos2(c.x + r.width() * 0.20, r.min.y + r.height() * 0.24),
+            );
+            painter.rect_stroke(board, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(clip, 1.5, stroke, egui::StrokeKind::Inside);
+            let lx = board.min.x + board.width() * 0.22;
+            let rx = board.max.x - board.width() * 0.22;
+            painter.line_segment(
+                [
+                    egui::pos2(lx, board.min.y + board.height() * 0.44),
+                    egui::pos2(rx, board.min.y + board.height() * 0.44),
+                ],
+                thin_stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(lx, board.min.y + board.height() * 0.68),
+                    egui::pos2(rx - board.width() * 0.16, board.min.y + board.height() * 0.68),
+                ],
+                thin_stroke,
+            );
+        }
+        UiIcon::Rename => {
+            // Crisp diagonal edit pencil with rename baseline
+            let tip = egui::pos2(r.min.x + r.width() * 0.14, r.max.y - r.height() * 0.22);
+            let top = egui::pos2(r.max.x - r.width() * 0.22, r.min.y + r.height() * 0.08);
+            let top_r = egui::pos2(r.max.x - r.width() * 0.06, r.min.y + r.height() * 0.24);
+            let mid_b = egui::pos2(r.min.x + r.width() * 0.30, r.max.y - r.height() * 0.06);
+            painter.add(egui::Shape::line(
+                vec![tip, top, top_r, mid_b, tip],
+                stroke,
+            ));
+            painter.line_segment(
+                [
+                    egui::pos2(r.min.x + r.width() * 0.10, r.max.y),
+                    egui::pos2(r.max.x - r.width() * 0.08, r.max.y),
+                ],
+                thin_stroke,
+            );
+        }
     }
 }
 
@@ -1024,8 +1297,20 @@ mod tests {
             UiIcon::ZoomOut,
             UiIcon::ResetZoom,
             UiIcon::Close,
+            UiIcon::Tag,
+            UiIcon::Duplicates,
+            UiIcon::Diff,
+            UiIcon::CommandDrawer,
+            UiIcon::Template,
+            UiIcon::ImageTools,
+            UiIcon::Checksum,
+            UiIcon::SmartSearch,
+            UiIcon::Cut,
+            UiIcon::Copy,
+            UiIcon::Paste,
+            UiIcon::Rename,
         ];
-        assert_eq!(icons.len(), 36);
+        assert_eq!(icons.len(), 48);
         for i in 0..icons.len() {
             for j in (i + 1)..icons.len() {
                 assert_ne!(icons[i], icons[j]);
