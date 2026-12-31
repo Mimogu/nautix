@@ -1,8 +1,8 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::ffi::CString;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::fd::AsRawFd;
@@ -866,10 +866,27 @@ pub fn detect_mounts() -> Vec<(String, PathBuf)> {
 }
 
 fn unescape_mount_path(raw: &str) -> String {
-    raw.replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\")
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val = ((bytes[i + 1] - b'0') << 6)
+                | ((bytes[i + 2] - b'0') << 3)
+                | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Create a new empty file at `path`, failing if it already exists.
@@ -999,6 +1016,19 @@ pub fn set_executable(path: &Path, executable: bool) -> io::Result<u32> {
     Ok(mode)
 }
 
+/// Set exact Unix permission bits (`mode & 0o7777`) on `path`.
+/// Refuses to follow symbolic links.
+pub fn set_unix_mode(path: &Path, mode: u32) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to change permissions on a symbolic link",
+        ));
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+}
+
 /// True if `path` has a recognized archive extension that can be extracted.
 pub fn is_extractable_archive(path: &Path) -> bool {
     let lower = path
@@ -1008,41 +1038,6 @@ pub fn is_extractable_archive(path: &Path) -> bool {
     [".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tar", ".zip"]
         .iter()
         .any(|ext| lower.ends_with(ext))
-}
-
-/// Compress `sources` (inside `base_dir`) into a `.tar.gz` archive next to them.
-#[cfg(test)]
-pub fn compress_to_tar_gz(base_dir: &Path, sources: &[PathBuf]) -> Result<PathBuf, String> {
-    if sources.is_empty() {
-        return Err("Nothing selected to compress".to_owned());
-    }
-    let stem = if sources.len() == 1 {
-        sources[0]
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "archive".to_owned())
-    } else {
-        "archive".to_owned()
-    };
-    let archive_path = unique_destination(base_dir, &format!("{stem}.tar.gz"));
-    let mut cmd = Command::new("tar");
-    cmd.arg("-czf")
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(base_dir);
-    for src in sources {
-        if let Some(name) = src.file_name() {
-            cmd.arg(name);
-        }
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to run tar: {e}"))?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&archive_path);
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-    }
-    Ok(archive_path)
 }
 
 /// Extract a `.tar.*` or `.zip` archive into a non-colliding folder beside it.
@@ -1205,23 +1200,427 @@ impl DiskSpace {
 
 /// Queries filesystem total and user-available disk space for `path` via `statvfs(2)`.
 pub fn disk_space_for_path(path: &Path) -> Option<DiskSpace> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return None;
-    }
+    let stat = statvfs_for_path(path)?;
     let frsize = if stat.f_frsize > 0 {
-        stat.f_frsize as u64
+        stat.f_frsize
     } else {
-        stat.f_bsize as u64
+        stat.f_bsize
     };
-    let total_bytes = (stat.f_blocks as u64).saturating_mul(frsize);
-    let available_bytes = (stat.f_bavail as u64).saturating_mul(frsize);
+    let total_bytes = stat.f_blocks.saturating_mul(frsize);
+    let available_bytes = stat.f_bavail.saturating_mul(frsize);
     Some(DiskSpace {
         total_bytes,
         available_bytes,
     })
+}
+
+fn statvfs_for_path(path: &Path) -> Option<libc::statvfs> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc == 0 { Some(stat) } else { None }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountStorageInfo {
+    pub device: String,
+    pub mount_point: PathBuf,
+    pub fs_type: String,
+    pub mount_options: String,
+    pub total_bytes: u64,
+    pub avail_bytes: u64,
+    pub used_bytes: u64,
+    pub inodes_total: u64,
+    pub inodes_free: u64,
+    pub read_only: bool,
+}
+
+fn parse_best_mount_entry(
+    proc_mounts: &str,
+    target: &Path,
+) -> Option<(String, PathBuf, String, String)> {
+    let mut best: Option<(usize, String, PathBuf, String, String)> = None;
+    for line in proc_mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(raw_dev), Some(raw_mount), Some(fs_type), Some(mount_opts)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let mount_str = unescape_mount_path(raw_mount);
+        let mount_point = PathBuf::from(&mount_str);
+        if !target.starts_with(&mount_point) {
+            continue;
+        }
+        let len = mount_point.as_os_str().len();
+        if best.as_ref().is_none_or(|(best_len, ..)| len >= *best_len) {
+            best = Some((
+                len,
+                unescape_mount_path(raw_dev),
+                mount_point,
+                fs_type.to_owned(),
+                mount_opts.to_owned(),
+            ));
+        }
+    }
+    best.map(|(_, dev, mp, fst, opts)| (dev, mp, fst, opts))
+}
+
+/// Inspects mountpoint, filesystem, byte capacity, and inode statistics for `path`.
+pub fn inspect_mount_storage(path: &Path) -> Option<MountStorageInfo> {
+    let resolved = fs::canonicalize(path)
+        .ok()
+        .or_else(|| {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+            let canon_parent = fs::canonicalize(parent).ok()?;
+            Some(match path.file_name() {
+                Some(name) => canon_parent.join(name),
+                None => canon_parent,
+            })
+        })
+        .unwrap_or_else(|| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(path))
+                    .unwrap_or_else(|_| path.to_path_buf())
+            }
+        });
+
+    let proc_mounts = fs::read_to_string("/proc/mounts").ok()?;
+    let (device, mount_point, fs_type, mount_options) =
+        parse_best_mount_entry(&proc_mounts, &resolved)?;
+
+    let stat = statvfs_for_path(&resolved).or_else(|| statvfs_for_path(&mount_point))?;
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    let total_bytes = stat.f_blocks.saturating_mul(frsize);
+    let avail_bytes = stat.f_bavail.saturating_mul(frsize);
+    let used_bytes = total_bytes.saturating_sub(avail_bytes);
+    let inodes_total = stat.f_files;
+    let inodes_free = stat.f_ffree;
+    let read_only =
+        (stat.f_flag & libc::ST_RDONLY) != 0 || mount_options.split(',').any(|o| o == "ro");
+
+    Some(MountStorageInfo {
+        device,
+        mount_point,
+        fs_type,
+        mount_options,
+        total_bytes,
+        avail_bytes,
+        used_bytes,
+        inodes_total,
+        inodes_free,
+        read_only,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtendedFileInfo {
+    pub owner: String,
+    pub group: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    pub nlink: u64,
+    pub inode: u64,
+    pub size_on_disk: u64,
+    pub created: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+    pub modified: Option<SystemTime>,
+    pub is_readonly: bool,
+    pub mount: Option<MountStorageInfo>,
+}
+
+fn resolve_uid_name(uid: u32) -> String {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if !result.is_null() && !pwd.pw_name.is_null() {
+                let cstr = unsafe { CStr::from_ptr(pwd.pw_name) };
+                if let Ok(name) = cstr.to_str()
+                    && !name.is_empty()
+                {
+                    return name.to_owned();
+                }
+            }
+            return uid.to_string();
+        }
+        if rc == libc::ERANGE && buf.len() < 65_536 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        return uid.to_string();
+    }
+}
+
+fn resolve_gid_name(gid: u32) -> String {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid,
+                &mut grp,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if !result.is_null() && !grp.gr_name.is_null() {
+                let cstr = unsafe { CStr::from_ptr(grp.gr_name) };
+                if let Ok(name) = cstr.to_str()
+                    && !name.is_empty()
+                {
+                    return name.to_owned();
+                }
+            }
+            return gid.to_string();
+        }
+        if rc == libc::ERANGE && buf.len() < 65_536 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        return gid.to_string();
+    }
+}
+
+/// Inspects detailed POSIX metadata and backing mount storage for `path` without following symlinks.
+pub fn inspect_extended_file_info(path: &Path) -> Option<ExtendedFileInfo> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let uid = meta.uid();
+    let gid = meta.gid();
+    let mount = inspect_mount_storage(path);
+    let is_readonly = meta.permissions().readonly() || mount.as_ref().is_some_and(|m| m.read_only);
+    Some(ExtendedFileInfo {
+        owner: resolve_uid_name(uid),
+        group: resolve_gid_name(gid),
+        uid,
+        gid,
+        mode: meta.permissions().mode(),
+        nlink: meta.nlink(),
+        inode: meta.ino(),
+        size_on_disk: meta.blocks().saturating_mul(512),
+        created: meta.created().ok(),
+        accessed: meta.accessed().ok(),
+        modified: meta.modified().ok(),
+        is_readonly,
+        mount,
+    })
+}
+
+fn starts_with_ignore_case(haystack: &str, prefix_lower: &str) -> bool {
+    if prefix_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && prefix_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let pb = prefix_lower.as_bytes();
+        if pb.len() > hb.len() {
+            return false;
+        }
+        return hb[..pb.len()]
+            .iter()
+            .zip(pb)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b);
+    }
+    haystack.to_lowercase().starts_with(prefix_lower)
+}
+
+/// Fast, bounded directory autocomplete suggestions for the location bar.
+pub fn list_location_suggestions(
+    input: &str,
+    recent: &[PathBuf],
+    places: &[PathBuf],
+    show_hidden: bool,
+    limit: usize,
+) -> Vec<PathBuf> {
+    const MAX_SCAN_ENTRIES: usize = 2000;
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let trimmed = input.trim();
+    let expanded = if let Some(home) = dirs::home_dir() {
+        let home_str = home.to_string_lossy();
+        let home_clean = home_str.trim_end_matches('/');
+        if trimmed == "~" {
+            format!("{home_clean}/")
+        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+            format!("{home_clean}/{rest}")
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        trimmed.to_owned()
+    };
+
+    let mut results: Vec<PathBuf> = Vec::with_capacity(limit);
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(limit * 2);
+
+    if expanded.is_empty() {
+        for cand in places.iter().chain(recent.iter()) {
+            if results.len() >= limit {
+                break;
+            }
+            if cand.is_dir() && seen.insert(cand.clone()) {
+                results.push(cand.clone());
+            }
+        }
+        return results;
+    }
+
+    let (parent_dir, name_prefix): (Option<PathBuf>, &str) = if expanded.ends_with('/') {
+        let dir_str = expanded.trim_end_matches('/');
+        let p = if dir_str.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(dir_str)
+        };
+        (Some(p), "")
+    } else if let Some(slash_idx) = expanded.rfind('/') {
+        let raw_parent = &expanded[..slash_idx];
+        let dir_str = raw_parent.trim_end_matches('/');
+        let p = if dir_str.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(dir_str)
+        };
+        (Some(p), &expanded[slash_idx + 1..])
+    } else {
+        (None, expanded.as_str())
+    };
+
+    let prefix_lower = name_prefix.to_lowercase();
+    let include_hidden = show_hidden || name_prefix.starts_with('.');
+
+    if let Some(ref pdir) = parent_dir
+        && pdir.is_dir()
+        && let Ok(read_dir) = fs::read_dir(pdir)
+    {
+        let mut prefix_matches: Vec<(String, PathBuf)> = Vec::new();
+        let mut substr_matches: Vec<(String, PathBuf)> = Vec::new();
+
+        for entry in read_dir.take(MAX_SCAN_ENTRIES).flatten() {
+            let path = entry.path();
+            let is_dir = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => fs::metadata(&path).is_ok_and(|m| m.is_dir()),
+                _ => false,
+            };
+            if !is_dir {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !include_hidden && name.starts_with('.') {
+                continue;
+            }
+            if prefix_lower.is_empty() || starts_with_ignore_case(&name, &prefix_lower) {
+                prefix_matches.push((name, path));
+            } else if contains_ignore_case(&name, &prefix_lower) {
+                substr_matches.push((name, path));
+            }
+        }
+
+        prefix_matches.sort_by(|a, b| compare_natural_ci(&a.0, &b.0));
+        substr_matches.sort_by(|a, b| compare_natural_ci(&a.0, &b.0));
+
+        for (_, path) in prefix_matches.into_iter().chain(substr_matches) {
+            if results.len() >= limit {
+                break;
+            }
+            if seen.insert(path.clone()) {
+                results.push(path);
+            }
+        }
+    }
+
+    if results.len() < limit {
+        let expanded_lower = expanded.to_lowercase();
+        let mut extra: Vec<(u8, usize, PathBuf)> = Vec::new();
+        let mut extra_seen: HashSet<PathBuf> = HashSet::new();
+
+        for (idx, cand) in places.iter().chain(recent.iter()).enumerate() {
+            if seen.contains(cand) || !extra_seen.insert(cand.clone()) || !cand.is_dir() {
+                continue;
+            }
+            let path_str = cand.to_string_lossy();
+            let base_name = cand
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+
+            let rank = match &parent_dir {
+                None => {
+                    if starts_with_ignore_case(&base_name, &prefix_lower) {
+                        Some(0)
+                    } else if contains_ignore_case(&base_name, &prefix_lower) {
+                        Some(1)
+                    } else if contains_ignore_case(&path_str, &prefix_lower) {
+                        Some(2)
+                    } else {
+                        None
+                    }
+                }
+                Some(pdir) if prefix_lower.is_empty() => {
+                    if cand.starts_with(pdir) && cand != pdir {
+                        Some(0)
+                    } else if contains_ignore_case(&path_str, &expanded_lower) {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                }
+                Some(_) => {
+                    if starts_with_ignore_case(&path_str, &expanded_lower) {
+                        Some(0)
+                    } else if starts_with_ignore_case(&base_name, &prefix_lower) {
+                        Some(1)
+                    } else if contains_ignore_case(&path_str, &expanded_lower) {
+                        Some(2)
+                    } else if contains_ignore_case(&base_name, &prefix_lower) {
+                        Some(3)
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(r) = rank {
+                extra.push((r, idx, cand.clone()));
+            }
+        }
+
+        extra.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+        for (_, _, path) in extra {
+            if results.len() >= limit {
+                break;
+            }
+            if seen.insert(path.clone()) {
+                results.push(path);
+            }
+        }
+    }
+
+    results
 }
 
 /// Creates a symbolic link at `link_path` pointing to `target`.
@@ -1262,161 +1661,14 @@ pub fn matches_glob(name: &str, pattern: &str) -> bool {
     pi == p.len()
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 streaming hasher (zero external dependencies).
+/// Computes the lowercase hex SHA-256 digest of a file (delegating to `crate::checksum`).
 pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize_hex())
+    crate::checksum::sha256_file_io(path)
 }
 
+/// Computes the lowercase hex SHA-256 digest of a byte slice (delegating to `crate::checksum`).
 pub fn sha256_bytes(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize_hex()
-}
-
-struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bits: u64,
-}
-
-impl Sha256 {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bits: 0,
-        }
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for (&ki, &wi) in Self::K.iter().zip(w.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(ki)
-                .wrapping_add(wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                self.compress(&block);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    fn finalize_hex(mut self) -> String {
-        let total_bits = self.total_bits;
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            for b in &mut self.buf[self.buf_len..64] {
-                *b = 0;
-            }
-            let block = self.buf;
-            self.compress(&block);
-            self.buf_len = 0;
-        }
-        for b in &mut self.buf[self.buf_len..56] {
-            *b = 0;
-        }
-        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
-        let block = self.buf;
-        self.compress(&block);
-
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            use std::fmt::Write;
-            let _ = write!(out, "{word:08x}");
-        }
-        out
-    }
+    crate::checksum::sha256_bytes(data)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1426,9 +1678,7 @@ pub struct FmPrefs {
     pub show_preview: bool,
     pub show_sidebar: bool,
     pub view_mode: String,
-    pub grid_mode: bool,
     pub zoom_percent: u16,
-    pub thumb_size: f32,
     pub bookmarks: Vec<PathBuf>,
     pub session_tabs: Vec<PathBuf>,
     pub session_active_tab: usize,
@@ -1512,9 +1762,7 @@ impl Default for FmPrefs {
             show_preview: true,
             show_sidebar: true,
             view_mode: "list".to_owned(),
-            grid_mode: false,
             zoom_percent: 100,
-            thumb_size: 112.0,
             bookmarks: Vec::new(),
             session_tabs: Vec::new(),
             session_active_tab: 0,
@@ -1644,8 +1892,9 @@ impl FmPrefs {
         };
         let mut prefs = Self::default();
         let mut saw_view_mode = false;
+        let mut legacy_grid_mode = false;
         let mut saw_zoom_percent = false;
-        let mut saw_thumb_size = false;
+        let mut legacy_thumb_size: Option<f32> = None;
         for line in raw.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -1663,7 +1912,7 @@ impl FmPrefs {
                         saw_view_mode = true;
                     }
                 }
-                "grid_mode" => prefs.grid_mode = raw_val == "true",
+                "grid_mode" => legacy_grid_mode = raw_val == "true",
                 "zoom_percent" => {
                     if let Ok(zp) = raw_val.parse::<u16>() {
                         prefs.zoom_percent = ((zp.clamp(50, 200) + 5) / 10) * 10;
@@ -1674,8 +1923,7 @@ impl FmPrefs {
                     if let Ok(sz) = raw_val.parse::<f32>()
                         && sz.is_finite()
                     {
-                        prefs.thumb_size = sz.clamp(56.0, 224.0);
-                        saw_thumb_size = true;
+                        legacy_thumb_size = Some(sz.clamp(56.0, 224.0));
                     }
                 }
                 "bookmark" => {
@@ -1866,17 +2114,15 @@ impl FmPrefs {
                 _ => {}
             }
         }
-        if !saw_view_mode && prefs.grid_mode {
+        if !saw_view_mode && legacy_grid_mode {
             prefs.view_mode = "grid".to_owned();
         }
-        if !saw_zoom_percent && saw_thumb_size {
-            let pct = ((prefs.thumb_size / 112.0 * 100.0).round() as u16).clamp(50, 200);
+        if !saw_zoom_percent
+            && let Some(sz) = legacy_thumb_size
+        {
+            let pct = ((sz / 112.0 * 100.0).round() as u16).clamp(50, 200);
             prefs.zoom_percent = ((pct + 5) / 10) * 10;
         }
-        prefs.thumb_size = (112.0 * prefs.zoom_percent as f32 / 100.0)
-            .round()
-            .clamp(56.0, 224.0);
-        prefs.grid_mode = prefs.view_mode == "grid";
         prefs
     }
 
@@ -2512,7 +2758,13 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "needle_target.txt");
 
-        let archive = compress_to_tar_gz(&dir, std::slice::from_ref(&file)).unwrap();
+        let archive = crate::archives::create_archive(
+            &dir,
+            std::slice::from_ref(&file),
+            "script.sh",
+            crate::archives::ArchiveFormat::TarGz,
+        )
+        .unwrap();
         assert!(is_extractable_archive(&archive));
         let extracted = extract_archive(&archive).unwrap();
         assert!(extracted.join("script.sh").exists());
@@ -2524,9 +2776,7 @@ mod tests {
             show_preview: false,
             show_sidebar: true,
             view_mode: "compact".to_owned(),
-            grid_mode: false,
             zoom_percent: 140,
-            thumb_size: 157.0,
             bookmarks: vec![dir.clone(), sub.clone()],
             session_tabs: vec![dir.clone(), sub.clone()],
             session_active_tab: 1,
@@ -2541,6 +2791,9 @@ mod tests {
             ..FmPrefs::default()
         };
         prefs.save_to(&prefs_file).unwrap();
+        let saved_raw = fs::read_to_string(&prefs_file).unwrap();
+        assert!(saved_raw.contains("grid_mode=false\n"));
+        assert!(saved_raw.contains("thumb_size=157\n"));
         let loaded = FmPrefs::load_from(&prefs_file);
         assert_eq!(loaded, prefs);
 
@@ -2552,25 +2805,23 @@ mod tests {
         let fv_loaded = load_folder_views(&fv_file);
         assert_eq!(fv_loaded, fv);
 
-        // Legacy prefs.ini without view_mode still honors grid_mode=true
+        // Legacy prefs.ini without view_mode / zoom_percent still honors grid_mode & thumb_size
         let legacy_file = dir.join("legacy_prefs.ini");
-        fs::write(&legacy_file, "theme=obsidian\ngrid_mode=true\n").unwrap();
+        fs::write(&legacy_file, "theme=obsidian\ngrid_mode=true\nthumb_size=168\n").unwrap();
         let legacy_loaded = FmPrefs::load_from(&legacy_file);
         assert_eq!(legacy_loaded.view_mode, "grid");
-        assert!(legacy_loaded.grid_mode);
+        assert_eq!(legacy_loaded.zoom_percent, 150);
 
         // Invalid or empty view_mode falls back cleanly instead of storing garbage
         let bogus_file = dir.join("bogus_prefs.ini");
         fs::write(&bogus_file, "view_mode=bogus\ngrid_mode=true\n").unwrap();
         let bogus_loaded = FmPrefs::load_from(&bogus_file);
         assert_eq!(bogus_loaded.view_mode, "grid");
-        assert!(bogus_loaded.grid_mode);
 
         let empty_vm_file = dir.join("empty_vm_prefs.ini");
         fs::write(&empty_vm_file, "view_mode=\ngrid_mode=false\n").unwrap();
         let empty_vm_loaded = FmPrefs::load_from(&empty_vm_file);
         assert_eq!(empty_vm_loaded.view_mode, "list");
-        assert!(!empty_vm_loaded.grid_mode);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2677,9 +2928,11 @@ mod tests {
         assert_eq!(stats.files, 2000);
 
         // Compress + extract multiple files & folder
-        let tar_path = compress_to_tar_gz(
+        let tar_path = crate::archives::create_archive(
             &dir,
             &[sub_a.clone(), dir.join("document_report_0002_final_v2.txt")],
+            "archive",
+            crate::archives::ArchiveFormat::TarGz,
         )
         .unwrap();
         assert!(tar_path.exists());
@@ -2821,7 +3074,7 @@ mod tests {
         assert!(safe.size_col_w.is_finite());
         assert!(safe.mod_col_w.is_finite());
         assert!(safe.perms_col_w.is_finite());
-        assert!(safe.thumb_size.is_finite());
+        assert_eq!(safe.zoom_percent, 100);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2863,6 +3116,141 @@ mod tests {
         fs::create_dir(&src).unwrap();
         create_symlink(&src, &alias).unwrap();
         assert!(is_same_or_descendant(&src, &alias.join("child")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mount_storage_inspection_unescapes_and_picks_longest_match() {
+        assert_eq!(
+            unescape_mount_path("/run/media/user/My\\040USB\\011Drive\\134040"),
+            "/run/media/user/My USB\tDrive\\040"
+        );
+
+        let fake_mounts = "\
+rootfs / rootfs rw 0 0\n\
+/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n\
+/dev/sdb1 /run/media/u/My\\040USB exfat ro,uid=1000 0 0\n";
+        let (dev, mp, fst, opts) =
+            parse_best_mount_entry(fake_mounts, Path::new("/run/media/u/My USB/Photos/a.jpg"))
+                .expect("should match USB mount");
+        assert_eq!(dev, "/dev/sdb1");
+        assert_eq!(mp, PathBuf::from("/run/media/u/My USB"));
+        assert_eq!(fst, "exfat");
+        assert_eq!(opts, "ro,uid=1000");
+
+        let (root_dev, root_mp, root_fst, _) =
+            parse_best_mount_entry(fake_mounts, Path::new("/etc/hosts"))
+                .expect("should match real root over rootfs");
+        assert_eq!(root_dev, "/dev/nvme0n1p2");
+        assert_eq!(root_mp, PathBuf::from("/"));
+        assert_eq!(root_fst, "ext4");
+
+        let dir = make_temp_dir("mount-inspect");
+        let info = inspect_mount_storage(&dir).expect("temp dir should resolve a mount");
+        assert!(!info.device.is_empty());
+        assert!(!info.fs_type.is_empty());
+        assert!(info.total_bytes > 0);
+        assert_eq!(info.used_bytes, info.total_bytes.saturating_sub(info.avail_bytes));
+        assert!(info.inodes_free <= info.inodes_total || info.inodes_total == 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extended_file_info_and_set_unix_mode_work_safely() {
+        let dir = make_temp_dir("ext-info");
+        let file = dir.join("sample.dat");
+        fs::write(&file, [b'A'; 4096]).unwrap();
+        set_unix_mode(&file, 0o640).unwrap();
+
+        let info = inspect_extended_file_info(&file).expect("file metadata should resolve");
+        assert!(!info.owner.is_empty());
+        assert!(!info.group.is_empty());
+        assert_eq!(info.mode & 0o7777, 0o640);
+        assert!(info.nlink >= 1);
+        assert!(info.inode > 0);
+        assert!(info.modified.is_some());
+        assert!(info.mount.is_some());
+
+        set_unix_mode(&file, 0o100755).unwrap();
+        let after = inspect_extended_file_info(&file).unwrap();
+        assert_eq!(after.mode & 0o7777, 0o755);
+
+        // Symlink inspection must use symlink_metadata and set_unix_mode must refuse symlinks.
+        let link = dir.join("link.dat");
+        create_symlink(&file, &link).unwrap();
+        let link_info = inspect_extended_file_info(&link).unwrap();
+        assert_ne!(link_info.inode, after.inode);
+        let err = set_unix_mode(&link, 0o600).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn location_suggestions_support_prefix_priority_hidden_tilde_and_places() {
+        let dir = make_temp_dir("loc-suggest");
+        for name in [
+            "alpha_1",
+            "alpha_2",
+            "alpha_10",
+            "alpha_beta",
+            "alpha_docs",
+            "my_alpha_archive",
+            "zeta",
+            ".hidden_alpha",
+        ] {
+            fs::create_dir(dir.join(name)).unwrap();
+        }
+        fs::write(dir.join("alpha_file.txt"), "not a dir").unwrap();
+
+        let place_extra = dir.join("zeta");
+
+        // Trailing slash lists visible subdirectories naturally (>= 5 results)
+        let slash_input = format!("{}/", dir.display());
+        let listed = list_location_suggestions(&slash_input, &[], &[], false, 8);
+        assert!(listed.len() >= 5, "expected >= 5 subdirs, got {}", listed.len());
+        assert!(!listed.iter().any(|p| p.ends_with(".hidden_alpha")));
+        assert!(!listed.iter().any(|p| p.ends_with("alpha_file.txt")));
+
+        // Prefix matches ranked before substring matches, natural order preserved
+        let pref_input = format!("{}/alpha", dir.display());
+        let pref = list_location_suggestions(&pref_input, &[], &[], false, 8);
+        assert!(pref.len() >= 6, "expected >= 6 alpha matches, got {}", pref.len());
+        let names: Vec<String> = pref
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names[0], "alpha_1");
+        assert_eq!(names[1], "alpha_2");
+        assert_eq!(names[2], "alpha_10");
+        assert_eq!(names.last().unwrap(), "my_alpha_archive");
+
+        // Dot prefix reveals hidden dirs even when show_hidden == false
+        let dot_input = format!("{}/.hid", dir.display());
+        let hidden_hits = list_location_suggestions(&dot_input, &[], &[], false, 8);
+        assert_eq!(hidden_hits, vec![dir.join(".hidden_alpha")]);
+
+        // Non-slash partial query matches places and recent without duplicates
+        let partial = list_location_suggestions(
+            "zet",
+            std::slice::from_ref(&place_extra),
+            std::slice::from_ref(&place_extra),
+            false,
+            8,
+        );
+        assert_eq!(partial, vec![place_extra]);
+
+        // Tilde expansion works when home dir is available
+        if let Some(home) = dirs::home_dir()
+            && home.is_dir()
+        {
+            let tilde_hits = list_location_suggestions("~/", &[], &[], true, 8);
+            for hit in &tilde_hits {
+                assert!(hit.starts_with(&home) || hit.is_dir());
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

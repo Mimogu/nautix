@@ -14,7 +14,7 @@ This is a source inventory, not a claim that all bindings work on live Wayland. 
 
 **Keyboard test recipe:** Verify every action from a file pane, then with rename, search, a modal and the shortcut recorder focused. Capture a non-default chord, cancel with Escape, assign, restart, try old and new chords, reset just that action, then reset all. Compare the effective label in menus, tooltips and help with the shortcut that actually fires. Check collisions with both rebinding targets and fixed commands (copy, cut, paste, undo, redo, select all). A single input should never perform two unrelated actions.
 
-**Status update (31 Dec 2026):** `KEY-01`, `KEY-03`, and `KEY-04` plus recorder isolation, MDI `Escape`, dynamic labels, and Command Palette coverage are verified in headless tests (`225 passed, 0 failed`):
+**Status update (31 Dec 2026):** `KEY-01`, `KEY-03`, and `KEY-04` plus recorder isolation, MDI `Escape`, dynamic labels, location bar autocomplete (`ArrowUp`/`ArrowDown`/`Tab`/`Enter`/`Escape` with `set_focus_lock_filter`), and Command Palette coverage are verified in headless tests (`234 passed, 0 failed`):
 - `handle_shortcuts` is gated on `rebinding_action.is_none()` (pressing `Delete` while recording never trashes files) and clears recorder state on Settings close or tab switch.
 - Global `CommandDrawer` toggle reads `shortcut_store.chord(ShortcutAction::CommandDrawer)`, `PinCurrentTab` routes through `toggle_pin_tab`, Quick Look guards `ArrowLeft`/`ArrowRight`, fixed shortcuts enforce `!ctrl`/`!alt`/`!shift`, and all 16 MDI floating windows close on consumed `Escape` (cancelling `DuplicateFinder`/`ImageTools` workers).
 - Toolbar tooltips, overflow menu, tab bar, Dolphin/Thunar context menus, F1 Help (including `NewWindow`, duplicate Quick Look row removed), Settings checkboxes, and Command Palette (all 29 rebindable actions exposed with `in_trash` guards) read dynamic chords from `ShortcutStore`.
@@ -22,7 +22,7 @@ This is a source inventory, not a claim that all bindings work on live Wayland. 
 
 ## Settings checklist
 
-`src/fs_ops.rs` defines 75 preference fields (added `thumbs_audio`, removed dead `show_bookmarks_sidebar`), including session state, not 75 user-facing switches. `src/app.rs` lists eight tabs. In a temporary profile, test each tab by pointer and keyboard; change a value, inspect its live effect, restart, then restore defaults and compare with the original profile. Track persisted state outside `FmPrefs` separately.
+`src/fs_ops.rs` defines 73 preference fields (removed dead `show_bookmarks_sidebar` and redundant `grid_mode`/`thumb_size` struct fields while preserving backward-compatible INI load migration and derived save keys), including session state. `src/app.rs` lists eight Material 3 card-based tabs with `theme::m3_switch` toggle rows. In a temporary profile, test each tab by pointer and keyboard; change a value, inspect its live effect, restart, then restore defaults and compare with the original profile. Track persisted state outside `FmPrefs` separately.
 
 | Tab | First round-trip to check |
 |---|---|
@@ -45,7 +45,7 @@ Every field in `FmPrefs`, grouped by source default. These are not necessarily t
 |---|---|---|
 | obsidian, 1.0, auto, auto | `theme`, `font_scale`, `ui_font`, `mono_font` | Unavailable font after restart; check fallback and legibility. |
 | false, true, true | `show_hidden`, `show_preview`, `show_sidebar` | Compare toggling by menu and shortcut before and after restart. |
-| list, false, 100, 112 | `view_mode`, `grid_mode`, `zoom_percent`, `thumb_size` | Old grid flag and thumbnail size migrate; new keys take precedence. |
+| list, 100 | `view_mode`, `zoom_percent` | Legacy `grid_mode` / `thumb_size` INI keys still migrate on load and emit derived keys on save; new keys take precedence. |
 | empty, empty, 0 | `bookmarks`, `session_tabs`, `session_active_tab` | Migrate pins only when appropriate; active tab within restored list. |
 | false, none, empty | `split_view`, `split_dir`, `recent_folders` | Missing right-hand directory on restart, recent duplicate handling. |
 | name, asc | `sort_col`, `sort_order` | Natural numeric names across tabs and folder overrides. |
@@ -79,9 +79,10 @@ Serialization uses repeated entries `bookmark`, `session_tab`, `recent` and `hid
 | Folder → PLACES heading | `app.rs::pin_dropped_places` | Pins all valid unique dropped folders in order without moving and reports ignored duplicates/non-folders (`DND-01`, verified headless; verify live Wayland DnD). |
 | Place row → place row | `app.rs:5353–5372,6329+` | Reorder, reopen app and verify order. No filesystem move. |
 | Files → place row / pane header / folder row | `app.rs:5373–5383,6430–6434,7030–7036` | Internal drop: Ctrl copies, otherwise moves. Verify exact destination and feedback before release. |
-| Location / breadcrumb bar | `app.rs::render_toolbar` | Click any breadcrumb segment to navigate; click empty space or edit icon to pre-select path text; Enter navigates, Escape or focus loss reverts (verified headless + Xvfb PNG). |
+| Location / breadcrumb bar | `app.rs::render_toolbar`, `fs_ops::list_location_suggestions` | Click any breadcrumb segment to navigate; click empty space or edit icon to pre-select path text; typing surfaces up to 8 (`>= 5`) live directory suggestions with `ArrowUp`/`ArrowDown`+`Enter`, `Tab` completion, click-through guard, and `Escape` revert (verified headless + Xvfb PNG). |
 | Hover `+` / `✓` selection badge | `app.rs` Grid / List / Compact | Hover item (`rect_contains_pointer`), click `+` to multi-select without clearing selection or opening; click `✓` to deselect (verified headless + Xvfb PNG across all 3 views). |
-| Right-click context menus | `app.rs::render_entry_context_menu`, `render_app_ui` | Pure Dolphin/Thunar full-width rows with icons, aligned submenus, dynamic shortcuts, and Sidebar Trash menu (verified via Xvfb PNG; verify corner placement on Wayland). |
+| Right-click context menus | `app.rs::render_entry_context_menu`, `render_app_ui`, `render_sidebar` | Compact Material 3 (`246–280px`) rows with 100% crisp vector icons (Entry, Empty-Space, and Sidebar including `Open`, `Create Symlink…`, and Drive `Disk Info…`), aligned submenus, and dynamic shortcuts (verified headless + Xvfb PNG; verify corner placement on Wayland). |
+| Sidebar Drive Cards & Disk Info | `app.rs::render_sidebar`, `FloatingKind::DriveProperties` | Click drive to open/mount, click `ℹ` or right-click → `Disk Info…` for full Material 3 storage/inode/device/mount inspector (verified headless + Xvfb PNG). |
 | External files → window | `app.rs::handle_os_dropped_files` | Hit-tests hovered split pane, blocks drops in Trash or behind blocking modals; copy unless Shift requests move. Verify live Wayland external drop behavior. |
 | Drag over folder | `app.rs::update_spring_loaded_folder` | Works across List, Grid, and Compact with target pane tracking and self-drop guard; hold for 700 ms, leave and cancel on Wayland. |
 

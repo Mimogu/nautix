@@ -858,112 +858,394 @@ fn extract_video_frame_ffmpeg(
     Some(resized.to_rgba8())
 }
 
-/// Renders a generic folder icon into an `RgbaImage` of the given size.
+/// Signed distance to an axis-aligned rounded rectangle (negative inside, positive outside).
+fn sdf_rounded_rect(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5 - r).max(0.0);
+    let hy = ((y1 - y0) * 0.5 - r).max(0.0);
+    let dx = (x - cx).abs() - hx;
+    let dy = (y - cy).abs() - hy;
+    let out = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+    let inside = dx.max(dy).min(0.0);
+    out + inside - r
+}
+
+/// Anti-aliased coverage in `0.0..=1.0` from a signed distance value.
+fn aa_coverage(sdf: f32) -> f32 {
+    (0.5 - sdf).clamp(0.0, 1.0)
+}
+
+/// Draws an anti-aliased line segment onto `dst` using distance-to-segment coverage.
+fn draw_aa_segment(
+    dst: &mut image::RgbaImage,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    thickness: f32,
+    color: image::Rgba<u8>,
+) {
+    let (w, h) = dst.dimensions();
+    let half = thickness * 0.5;
+    let pad = half + 1.5;
+    let min_x = (x0.min(x1) - pad).floor().max(0.0) as u32;
+    let max_x = (x0.max(x1) + pad).ceil().min((w.saturating_sub(1)) as f32) as u32;
+    let min_y = (y0.min(y1) - pad).floor().max(0.0) as u32;
+    let max_y = (y0.max(y1) + pad).ceil().min((h.saturating_sub(1)) as f32) as u32;
+
+    let vx = x1 - x0;
+    let vy = y1 - y0;
+    let len_sq = vx * vx + vy * vy;
+
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let t = if len_sq > 1e-6 {
+                (((px - x0) * vx + (py - y0) * vy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dx = px - (x0 + t * vx);
+            let dy = py - (y0 + t * vy);
+            let dist = (dx * dx + dy * dy).sqrt() - half;
+            let cov = aa_coverage(dist);
+            if cov > 0.0 {
+                let a = (f32::from(color[3]) * cov).round() as u8;
+                if a > 0 {
+                    blend_pixel(dst, x, y, image::Rgba([color[0], color[1], color[2], a]));
+                }
+            }
+        }
+    }
+}
+
+fn draw_aa_circle(
+    dst: &mut image::RgbaImage,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: image::Rgba<u8>,
+) {
+    let (w, h) = dst.dimensions();
+    let pad = radius + 1.5;
+    let min_x = (cx - pad).floor().max(0.0) as u32;
+    let max_x = (cx + pad).ceil().min((w.saturating_sub(1)) as f32) as u32;
+    let min_y = (cy - pad).floor().max(0.0) as u32;
+    let max_y = (cy + pad).ceil().min((h.saturating_sub(1)) as f32) as u32;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let cov = aa_coverage((dx * dx + dy * dy).sqrt() - radius);
+            if cov > 0.0 {
+                let a = (f32::from(color[3]) * cov).round() as u8;
+                if a > 0 {
+                    blend_pixel(dst, x, y, image::Rgba([color[0], color[1], color[2], a]));
+                }
+            }
+        }
+    }
+}
+
+fn draw_aa_rounded_stroke(
+    dst: &mut image::RgbaImage,
+    bounds: [f32; 4],
+    r: f32,
+    thickness: f32,
+    color: image::Rgba<u8>,
+) {
+    let [x0, y0, x1, y1] = bounds;
+    let (w, h) = dst.dimensions();
+    let half = thickness * 0.5;
+    let pad = half + 1.5;
+    let min_x = (x0 - pad).floor().max(0.0) as u32;
+    let max_x = (x1 + pad).ceil().min((w.saturating_sub(1)) as f32) as u32;
+    let min_y = (y0 - pad).floor().max(0.0) as u32;
+    let max_y = (y1 + pad).ceil().min((h.saturating_sub(1)) as f32) as u32;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let d = sdf_rounded_rect(x as f32 + 0.5, y as f32 + 0.5, x0, y0, x1, y1, r).abs() - half;
+            let cov = aa_coverage(d);
+            if cov > 0.0 {
+                let a = (f32::from(color[3]) * cov).round() as u8;
+                if a > 0 {
+                    blend_pixel(dst, x, y, image::Rgba([color[0], color[1], color[2], a]));
+                }
+            }
+        }
+    }
+}
+
+fn paint_raster_folder_emblem(
+    dst: &mut image::RgbaImage,
+    emblem: crate::icons::FolderEmblem,
+    cx: f32,
+    cy: f32,
+    side: f32,
+    color: image::Rgba<u8>,
+) {
+    use crate::icons::FolderEmblem;
+    let h = side * 0.5;
+    let stroke = (side * 0.095).clamp(2.2, 6.0);
+    let x0 = cx - h;
+    let x1 = cx + h;
+    let y0 = cy - h;
+    let y1 = cy + h;
+
+    match emblem {
+        FolderEmblem::Desktop => {
+            let screen_bot = y1 - side * 0.26;
+            draw_aa_rounded_stroke(dst, [x0, y0, x1, screen_bot], side * 0.12, stroke, color);
+            draw_aa_segment(dst, cx, screen_bot, cx, y1, stroke, color);
+            draw_aa_segment(dst, cx - side * 0.26, y1, cx + side * 0.26, y1, stroke, color);
+        }
+        FolderEmblem::Documents => {
+            let dx0 = x0 + side * 0.12;
+            let dx1 = x1 - side * 0.12;
+            draw_aa_rounded_stroke(dst, [dx0, y0, dx1, y1], side * 0.10, stroke, color);
+            let lx = dx0 + (dx1 - dx0) * 0.22;
+            let rx = dx1 - (dx1 - dx0) * 0.22;
+            for (i, frac) in [0.34, 0.54, 0.74].iter().enumerate() {
+                let y = y0 + side * frac;
+                let end_x = if i == 2 { rx - (rx - lx) * 0.25 } else { rx };
+                draw_aa_segment(dst, lx, y, end_x, y, stroke * 0.82, color);
+            }
+        }
+        FolderEmblem::Downloads => {
+            let tray_y = y1 - side * 0.24;
+            draw_aa_segment(dst, cx, y0, cx, tray_y - side * 0.10, stroke, color);
+            draw_aa_segment(dst, cx - side * 0.26, tray_y - side * 0.34, cx, tray_y - side * 0.08, stroke, color);
+            draw_aa_segment(dst, cx + side * 0.26, tray_y - side * 0.34, cx, tray_y - side * 0.08, stroke, color);
+            draw_aa_segment(dst, x0, tray_y, x0, y1, stroke, color);
+            draw_aa_segment(dst, x0, y1, x1, y1, stroke, color);
+            draw_aa_segment(dst, x1, y1, x1, tray_y, stroke, color);
+        }
+        FolderEmblem::Pictures => {
+            draw_aa_rounded_stroke(dst, [x0, y0, x1, y1], side * 0.12, stroke, color);
+            draw_aa_circle(dst, x0 + side * 0.30, y0 + side * 0.32, side * 0.095, color);
+            draw_aa_segment(dst, x0 + side * 0.14, y1 - side * 0.18, x0 + side * 0.44, y0 + side * 0.50, stroke * 0.85, color);
+            draw_aa_segment(dst, x0 + side * 0.44, y0 + side * 0.50, x0 + side * 0.64, y0 + side * 0.68, stroke * 0.85, color);
+            draw_aa_segment(dst, x0 + side * 0.64, y0 + side * 0.68, x0 + side * 0.80, y0 + side * 0.48, stroke * 0.85, color);
+            draw_aa_segment(dst, x0 + side * 0.80, y0 + side * 0.48, x1 - side * 0.12, y1 - side * 0.18, stroke * 0.85, color);
+        }
+        FolderEmblem::Music => {
+            let nx1 = x0 + side * 0.34;
+            let nx2 = x0 + side * 0.78;
+            let top1 = y0 + side * 0.22;
+            let top2 = y0 + side * 0.10;
+            let bot1 = y1 - side * 0.20;
+            let bot2 = y1 - side * 0.28;
+            draw_aa_segment(dst, nx1, bot1, nx1, top1, stroke, color);
+            draw_aa_segment(dst, nx2, bot2, nx2, top2, stroke, color);
+            draw_aa_segment(dst, nx1, top1, nx2, top2, stroke * 1.25, color);
+            let hr = side * 0.145;
+            draw_aa_circle(dst, nx1 - hr * 0.45, bot1, hr, color);
+            draw_aa_circle(dst, nx2 - hr * 0.45, bot2, hr, color);
+        }
+        FolderEmblem::Videos => {
+            draw_aa_rounded_stroke(dst, [x0, y0, x1, y1], side * 0.14, stroke, color);
+            let ps = side * 0.23;
+            draw_aa_segment(dst, cx - ps * 0.55, cy - ps, cx - ps * 0.55, cy + ps, stroke, color);
+            draw_aa_segment(dst, cx - ps * 0.55, cy - ps, cx + ps * 1.0, cy, stroke, color);
+            draw_aa_segment(dst, cx - ps * 0.55, cy + ps, cx + ps * 1.0, cy, stroke, color);
+        }
+        FolderEmblem::Code => {
+            let ch = side * 0.26;
+            draw_aa_segment(dst, x0 + side * 0.34, cy - ch, x0 + side * 0.08, cy, stroke, color);
+            draw_aa_segment(dst, x0 + side * 0.08, cy, x0 + side * 0.34, cy + ch, stroke, color);
+            draw_aa_segment(dst, x1 - side * 0.34, cy - ch, x1 - side * 0.08, cy, stroke, color);
+            draw_aa_segment(dst, x1 - side * 0.08, cy, x1 - side * 0.34, cy + ch, stroke, color);
+            draw_aa_segment(dst, cx + side * 0.08, cy - ch * 1.1, cx - side * 0.08, cy + ch * 1.1, stroke * 0.88, color);
+        }
+        FolderEmblem::Git => {
+            let lx = x0 + side * 0.28;
+            let rx = x1 - side * 0.24;
+            let nr = side * 0.12;
+            let ty = y0 + nr + 2.0;
+            let by = y1 - nr - 2.0;
+            let fy = y0 + side * 0.34;
+            draw_aa_segment(dst, lx, ty + nr, lx, by - nr, stroke, color);
+            draw_aa_segment(dst, lx, cy + side * 0.08, rx, cy - side * 0.04, stroke, color);
+            draw_aa_segment(dst, rx, cy - side * 0.04, rx, fy + nr, stroke, color);
+            draw_aa_circle(dst, lx, ty, nr, color);
+            draw_aa_circle(dst, lx, by, nr, color);
+            draw_aa_circle(dst, rx, fy, nr, color);
+        }
+    }
+}
+
+/// Renders a modern Material 3 / Breeze-style layered rounded folder icon into an `RgbaImage`.
 ///
-/// The icon uses Freedesktop-style folder semantics: a lighter tab at the top
-/// and a darker body below, with a subtle highlight on the top edge. All
-/// drawing is done with plain alpha-blended pixels so no extra image codec
-/// features are required.
+/// Features a curved sloped folder tab, subtly darker back flap, soft bottom drop shadow,
+/// inner sheet peek, smooth vertical tonal gradient on the front pocket with top highlight sheen,
+/// and an optional subtle debossed watermark emblem for recognized folder names.
 fn render_folder_icon(size: u32) -> image::RgbaImage {
+    render_folder_icon_with_emblem(size, None)
+}
+
+fn render_folder_icon_with_emblem(
+    size: u32,
+    emblem: Option<crate::icons::FolderEmblem>,
+) -> image::RgbaImage {
     let mut img = image::RgbaImage::new(size, size);
     let s = size as f32;
 
-    // Palette (Freedesktop-ish folder blue).
-    let tab = image::Rgba([100, 149, 237, 255]);      // cornflower-ish tab
-    let body = image::Rgba([70, 116, 196, 255]);      // slightly darker body
-    let highlight = image::Rgba([140, 180, 240, 120]); // top-edge sheen
-    let shadow = image::Rgba([30, 50, 90, 90]);       // bottom lip shadow
+    let x0 = s * 0.05;
+    let x1 = s * 0.95;
+    let tab_top = s * 0.095;
+    let shoulder_y = s * 0.205;
+    let front_top = s * 0.275;
+    let bottom_y = s * 0.925;
+    let rad = (s * 0.075).max(3.0);
+    let tab_rad = (s * 0.055).max(2.5);
+    let tab_flat_end = s * 0.41;
+    let tab_slope_end = s * 0.53;
 
-    let tab_h = s * 0.28;
-    let body_top = tab_h - s * 0.06; // tab overlaps body slightly
-    let corner = s * 0.06;
+    // Back-flap palette (subtly darker saturated Breeze/M3 blue)
+    let back_top = [78.0f32, 128.0, 212.0];
+    let back_bot = [62.0f32, 108.0, 188.0];
+    // Front-pocket vertical gradient palette (crisp modern Material 3 blue)
+    let front_hi = [126.0f32, 178.0, 252.0];
+    let front_lo = [84.0f32, 138.0, 224.0];
 
-    let put = |img: &mut image::RgbaImage, x: u32, y: u32, color: image::Rgba<u8>| {
-        if x < size && y < size {
-            let prev = img.get_pixel(x, y);
-            // Alpha-blend `color` over `prev`.
-            let ca = color[3] as f32 / 255.0;
-            let pa = prev[3] as f32 / 255.0;
-            let out_a = ca + pa * (1.0 - ca);
-            if out_a > 0.0 {
-                let inv_ca = 1.0 - ca;
-                let r = (color[0] as f32 * ca + prev[0] as f32 * pa * inv_ca) / out_a;
-                let g = (color[1] as f32 * ca + prev[1] as f32 * pa * inv_ca) / out_a;
-                let b = (color[2] as f32 * ca + prev[2] as f32 * pa * inv_ca) / out_a;
-                let a = (out_a * 255.0).round() as u8;
-                img.put_pixel(
+    for y in 0..size {
+        let fy = y as f32 + 0.5;
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+
+            // 1. Soft bottom drop shadow
+            let sd_shadow = sdf_rounded_rect(
+                fx,
+                fy,
+                x0 + s * 0.03,
+                bottom_y - s * 0.08,
+                x1 - s * 0.03,
+                bottom_y + s * 0.042,
+                rad,
+            );
+            if sd_shadow < 4.5 {
+                let falloff = (1.0 - (sd_shadow.max(0.0) / 4.5)).powi(2);
+                let sa = (58.0 * falloff).round() as u8;
+                if sa > 0 {
+                    blend_pixel(&mut img, x, y, image::Rgba([8, 14, 28, sa]));
+                }
+            }
+
+            // 2. Back flap + curved sloped folder tab
+            let tab_slope_t = ((fx - tab_flat_end) / (tab_slope_end - tab_flat_end)).clamp(0.0, 1.0);
+            // Smoothstep curve for graceful Material 3 / Breeze tab shoulder
+            let smooth_t = tab_slope_t * tab_slope_t * (3.0 - 2.0 * tab_slope_t);
+            let local_top = tab_top + (shoulder_y - tab_top) * smooth_t;
+
+            let sd_back_body = sdf_rounded_rect(fx, fy, x0, shoulder_y, x1, bottom_y, rad);
+            let sd_tab_box = sdf_rounded_rect(fx, fy, x0, tab_top, tab_slope_end, bottom_y, tab_rad);
+            let sd_tab_curved = sd_tab_box.max(local_top - fy);
+            let sd_back = sd_back_body.min(sd_tab_curved);
+            let cov_back = aa_coverage(sd_back);
+            if cov_back > 0.0 {
+                let t = ((fy - tab_top) / (bottom_y - tab_top)).clamp(0.0, 1.0);
+                let r = (back_top[0] + (back_bot[0] - back_top[0]) * t).round() as u8;
+                let g = (back_top[1] + (back_bot[1] - back_top[1]) * t).round() as u8;
+                let b = (back_top[2] + (back_bot[2] - back_top[2]) * t).round() as u8;
+                let a = (255.0 * cov_back).round() as u8;
+                blend_pixel(&mut img, x, y, image::Rgba([r, g, b, a]));
+            }
+
+            // 3. Subtle inner sheet peek between back flap and front pocket
+            let sd_sheet = sdf_rounded_rect(
+                fx,
+                fy,
+                x0 + s * 0.06,
+                shoulder_y + s * 0.035,
+                x1 - s * 0.06,
+                front_top + s * 0.08,
+                (rad * 0.45).max(2.0),
+            );
+            let cov_sheet = aa_coverage(sd_sheet);
+            if cov_sheet > 0.0 {
+                let a = (68.0 * cov_sheet).round() as u8;
+                if a > 0 {
+                    blend_pixel(&mut img, x, y, image::Rgba([244, 248, 255, a]));
+                }
+            }
+
+            // 4. Crisp rounded front body with vertical gradient, top highlight sheen & bottom rim
+            let sd_front = sdf_rounded_rect(fx, fy, x0, front_top, x1, bottom_y, rad);
+            let cov_front = aa_coverage(sd_front);
+            if cov_front > 0.0 {
+                let t = ((fy - front_top) / (bottom_y - front_top)).clamp(0.0, 1.0);
+                let mut r = front_hi[0] + (front_lo[0] - front_hi[0]) * t;
+                let mut g = front_hi[1] + (front_lo[1] - front_hi[1]) * t;
+                let mut b = front_hi[2] + (front_lo[2] - front_hi[2]) * t;
+
+                // Subtle top specular highlight sheen along the front lip
+                let top_dist = fy - front_top;
+                if top_dist >= 0.0 && top_dist < s * 0.03 && fx > x0 + rad * 0.5 && fx < x1 - rad * 0.5 {
+                    let sheen = (1.0 - top_dist / (s * 0.03)) * 0.28;
+                    r = (r + (255.0 - r) * sheen).min(255.0);
+                    g = (g + (255.0 - g) * sheen).min(255.0);
+                    b = (b + (255.0 - b) * sheen).min(255.0);
+                }
+
+                // Subtle bottom lip shadow anchor
+                let bot_dist = bottom_y - fy;
+                if bot_dist >= 0.0 && bot_dist < s * 0.035 {
+                    let shade = (1.0 - bot_dist / (s * 0.035)) * 0.22;
+                    r *= 1.0 - shade;
+                    g *= 1.0 - shade;
+                    b *= 1.0 - shade;
+                }
+
+                let a = (255.0 * cov_front).round() as u8;
+                blend_pixel(
+                    &mut img,
                     x,
                     y,
                     image::Rgba([r.round() as u8, g.round() as u8, b.round() as u8, a]),
                 );
             }
         }
-    };
+    }
 
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32;
-            let fy = y as f32;
-
-            let in_tab = fy < tab_h;
-            let in_body = fy >= body_top && fy < s - corner;
-            let in_lip = fy >= s - corner;
-
-            let base_color = if in_tab {
-                tab
-            } else if in_body || in_lip {
-                body
-            } else {
-                image::Rgba([0, 0, 0, 0])
-            };
-
-            if base_color[3] > 0 {
-                put(&mut img, x, y, base_color);
-            }
-
-            // Rounded top-left / top-right corners of the tab.
-            if in_tab {
-                let dx = fx - corner;
-                let dy = fy - corner;
-                let tl = dx * dx + dy * dy > corner * corner && fx < corner && fy < corner;
-                let trx = s - corner;
-                let tr = (fx - trx) * (fx - trx) + dy * dy > corner * corner
-                    && fx > trx && fy < corner;
-                if tl || tr {
-                    img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
-                }
-            }
-
-            // Highlight sheen along the top edge of the tab.
-            if fy < s * 0.055 && fx > corner && fx < s - corner {
-                put(&mut img, x, y, highlight);
-            }
-
-            // Shadow lip at the bottom edge.
-            if in_lip {
-                put(&mut img, x, y, shadow);
-            }
-        }
+    // 5. Optional subtle debossed watermark emblem centered on the front body
+    if let Some(kind) = emblem
+        && size >= 48
+    {
+        let side = (bottom_y - front_top) * 0.44;
+        let cx = s * 0.5;
+        let cy = (front_top + bottom_y) * 0.51;
+        paint_raster_folder_emblem(
+            &mut img,
+            kind,
+            cx,
+            cy + (s * 0.008).max(1.0),
+            side,
+            image::Rgba([210, 232, 255, 65]),
+        );
+        paint_raster_folder_emblem(&mut img, kind, cx, cy, side, image::Rgba([38, 72, 138, 165]));
     }
 
     img
 }
 
 /// Renders a Dolphin-style folder preview collage containing up to 4 thumbnailable media files
-/// inside the folder silhouette. Falls back to `render_folder_icon(size)` if disabled or empty.
+/// inside the folder silhouette. Falls back to a modern Material 3 folder icon (with optional
+/// recognized folder watermark) if disabled or empty.
 pub fn render_folder_collage_icon(
     dir: &Path,
     size: u32,
     cache_dir: Option<&Path>,
     fail_dir: Option<&Path>,
 ) -> image::RgbaImage {
-    let mut base = render_folder_icon(size);
+    let emblem = crate::icons::folder_emblem_for_path(dir);
     if !folder_previews_enabled() || size < 32 {
-        return base;
+        return render_folder_icon_with_emblem(size, emblem);
     }
 
     let Ok(read_dir) = fs::read_dir(dir) else {
-        return base;
+        return render_folder_icon_with_emblem(size, emblem);
     };
 
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
@@ -987,7 +1269,7 @@ pub fn render_folder_collage_icon(
     }
 
     if candidates.is_empty() {
-        return base;
+        return render_folder_icon_with_emblem(size, emblem);
     }
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -1009,8 +1291,10 @@ pub fn render_folder_collage_icon(
     }
 
     if tiles.is_empty() {
-        return base;
+        return render_folder_icon_with_emblem(size, emblem);
     }
+
+    let mut base = render_folder_icon(size);
 
     let s = size as f32;
     let body_x0 = (s * 0.09).round() as u32;
@@ -1154,15 +1438,7 @@ fn blend_pixel(dst: &mut image::RgbaImage, x: u32, y: u32, color: image::Rgba<u8
 
 /// Formats a video duration in seconds as `M:SS` (e.g. `0:05`, `2:14`) or `H:MM:SS` (`1:05:09`).
 pub fn format_video_duration(secs: f64) -> String {
-    let total = secs.max(0.0).round() as u64;
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let s = total % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
+    crate::preview::format_duration_hms(secs, false)
 }
 
 /// Probes formatted video duration via `ffprobe` for video thumbnail duration pills.
@@ -2753,19 +3029,30 @@ startxref\n261\n%%EOF\n";
         assert!(bl[2] > 200 && bl[0] < 50 && bl[1] < 70, "bottom-left should be blue: {bl:?}");
         assert!(br[0] > 200 && br[1] > 180 && br[2] < 50, "bottom-right should be yellow: {br:?}");
 
-        // Empty folder still produces the clean folder blue icon.
+        // Empty folder still produces the modern layered folder blue icon.
         let empty = scratch.path.join("empty_folder");
         fs::create_dir_all(&empty).unwrap();
         let empty_img =
             render_folder_collage_icon(&empty, 256, Some(&cache_dir), Some(&fail_dir));
+        let plain_ref = render_folder_icon(256);
         let center = empty_img.get_pixel(128, 150).0;
-        assert_eq!(center, [70, 116, 196, 255], "empty folder should stay folder blue");
+        assert_eq!(center, plain_ref.get_pixel(128, 150).0);
+        assert!(center[2] > center[1] && center[1] > center[0] && center[3] == 255, "center={center:?}");
+        // Top-right above back flap shoulder should stay transparent (curved folder tab silhouette).
+        assert_eq!(empty_img.get_pixel(220, 32).0[3], 0);
+
+        // Recognized folder name (Music) renders a subtle watermark distinct from plain folder.
+        let music_dir = scratch.path.join("Music");
+        fs::create_dir_all(&music_dir).unwrap();
+        let music_img =
+            render_folder_collage_icon(&music_dir, 256, Some(&cache_dir), Some(&fail_dir));
+        assert_ne!(music_img.as_raw(), empty_img.as_raw());
 
         // Disabling folder previews produces plain folder icon even for non-empty album.
         set_folder_previews_enabled(false);
         let disabled_img =
             render_folder_collage_icon(&album, 256, Some(&cache_dir), Some(&fail_dir));
-        assert_eq!(disabled_img.get_pixel(73, 113).0, [70, 116, 196, 255]);
+        assert_eq!(disabled_img.get_pixel(73, 113).0, plain_ref.get_pixel(73, 113).0);
         set_folder_previews_enabled(true);
     }
 

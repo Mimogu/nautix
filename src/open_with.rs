@@ -756,31 +756,7 @@ fn path_to_file_uri(path: &Path) -> String {
     encoded
 }
 
-fn shell_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-fn shell_quote_inner(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
+use crate::custom_actions::{shell_quote, shell_quote_inner};
 
 fn format_custom_placeholder(
     code: char,

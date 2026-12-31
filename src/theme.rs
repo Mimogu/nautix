@@ -581,22 +581,22 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     visuals.slider_trailing_fill = true;
     visuals.handle_shape = egui::style::HandleShape::Circle;
 
-    // Crisp comfortable rounding
-    visuals.window_corner_radius = egui::CornerRadius::same(12);
-    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    // Crisp Material 3 rounding (14px dialogs, 12px menus/cards)
+    visuals.window_corner_radius = egui::CornerRadius::same(14);
+    visuals.menu_corner_radius = egui::CornerRadius::same(12);
     visuals.window_stroke = egui::Stroke::new(0.85, p.outline_variant);
 
-    // Soft Dolphin / Material 3 elevation shadows
-    let shadow_alpha = if p.is_light { 24 } else { 104 };
+    // Soft Material 3 elevation shadows
+    let shadow_alpha = if p.is_light { 24 } else { 108 };
     visuals.window_shadow = egui::Shadow {
-        offset: [0, 8],
-        blur: 24,
+        offset: [0, 10],
+        blur: 28,
         spread: 0,
         color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
     };
     visuals.popup_shadow = egui::Shadow {
         offset: [0, 6],
-        blur: 18,
+        blur: 20,
         spread: 0,
         color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
     };
@@ -702,6 +702,158 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
             egui::FontId::proportional(11.5 * scale),
         );
     });
+}
+
+/// Reusable Material 3 tonal card container (`12px` radius, `surface_low` fill,
+/// `1px` `outline_variant` border, `14px × 12px` inner margin).
+pub fn m3_card_frame(pal: &Palette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(pal.surface_low)
+        .stroke(egui::Stroke::new(1.0, pal.outline_variant))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+}
+
+/// Sleek Material 3 pill toggle switch with smooth animated circular thumb.
+pub fn m3_switch(ui: &mut egui::Ui, on: &mut bool, pal: &Palette) -> egui::Response {
+    let desired_size = egui::vec2(40.0, 22.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, "")
+    });
+
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
+        let radius = rect.height() * 0.5;
+        let hovered = response.hovered();
+        let enabled = ui.is_enabled();
+
+        let track_fill = if *on {
+            if enabled {
+                pal.accent
+            } else {
+                egui::Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 110)
+            }
+        } else {
+            pal.surface_highest
+        };
+        let track_stroke = if *on {
+            egui::Stroke::new(if hovered { 1.2 } else { 0.8 }, pal.accent)
+        } else {
+            egui::Stroke::new(1.25, if hovered { pal.accent } else { pal.outline })
+        };
+        ui.painter().rect_filled(rect, radius, track_fill);
+        ui.painter()
+            .rect_stroke(rect, radius, track_stroke, egui::StrokeKind::Inside);
+
+        let thumb_r = egui::lerp(6.2..=8.2, how_on) + if response.is_pointer_button_down_on() { 0.7 } else { 0.0 };
+        let cx = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        let center = egui::pos2(cx, rect.center().y);
+
+        // Subtle shadow beneath thumb
+        ui.painter().circle_filled(
+            center + egui::vec2(0.0, 0.9),
+            thumb_r,
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, if pal.is_light { 36 } else { 72 }),
+        );
+        let thumb_col = if *on {
+            pal.on_accent
+        } else if hovered {
+            pal.text_primary
+        } else {
+            pal.outline
+        };
+        ui.painter().circle_filled(center, thumb_r, thumb_col);
+    }
+
+    response
+}
+
+/// Crisp Material 3 tonal pill chip with compact padding and full pill radius.
+/// Allocated as a single atomic unbreakable pill so `ui.horizontal_wrapped` wraps whole chips
+/// cleanly to the next line without ever splitting characters vertically.
+pub fn m3_chip(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), egui::FontId::proportional(11.5), fg);
+    let desired = egui::vec2(galley.size().x + 16.0, (galley.size().y + 5.0).max(20.0));
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let radius = rect.height() * 0.5;
+        let border = egui::Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 42);
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius, bg);
+        painter.rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(0.75, border),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, fg);
+    }
+}
+
+/// Smooth rounded Material 3 storage capacity track with dynamic accent/warning/danger fill.
+pub fn paint_storage_bar(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    used_ratio: f32,
+    pal: &Palette,
+) {
+    let ratio = if used_ratio.is_finite() {
+        used_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let radius = rect.height() * 0.5;
+    painter.rect_filled(rect, radius, pal.surface_highest);
+    painter.rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(
+            0.65,
+            egui::Color32::from_rgba_unmultiplied(
+                pal.outline_variant.r(),
+                pal.outline_variant.g(),
+                pal.outline_variant.b(),
+                180,
+            ),
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    if ratio > 0.0 && rect.width() > 1.0 {
+        let fill_col = if ratio >= 0.90 {
+            pal.danger
+        } else if ratio >= 0.75 {
+            pal.warning
+        } else {
+            pal.accent
+        };
+        let fill_w = (rect.width() * ratio).max(rect.height().min(rect.width())).min(rect.width());
+        let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
+        painter.rect_filled(fill_rect, radius, fill_col);
+        if rect.height() >= 5.0 && fill_w > radius * 2.0 {
+            painter.line_segment(
+                [
+                    egui::pos2(fill_rect.left() + radius, fill_rect.top() + 1.0),
+                    egui::pos2(fill_rect.right() - radius, fill_rect.top() + 1.0),
+                ],
+                egui::Stroke::new(
+                    0.8,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, if pal.is_light { 75 } else { 52 }),
+                ),
+            );
+        }
+    }
 }
 
 /// Paint a Material 3 tonal surface card at the requested elevation tier (0..=4).
@@ -1034,8 +1186,8 @@ mod tests {
             let style = ctx.style_of(egui_theme);
             let body_size = style.text_styles[&egui::TextStyle::Body].size;
             assert!(body_size >= 14.0, "body font size should be >= 14.0");
-            assert_eq!(style.visuals.window_corner_radius, egui::CornerRadius::same(12));
-            assert_eq!(style.visuals.menu_corner_radius, egui::CornerRadius::same(10));
+            assert_eq!(style.visuals.window_corner_radius, egui::CornerRadius::same(14));
+            assert_eq!(style.visuals.menu_corner_radius, egui::CornerRadius::same(12));
             assert_eq!(style.visuals.widgets.inactive.corner_radius, egui::CornerRadius::same(8));
 
             cur = cur.next();
@@ -1175,5 +1327,53 @@ mod tests {
         let sb = semibold_font(15.0);
         assert_eq!(sb.size, 15.0);
         assert_eq!(sb.family, egui::FontFamily::Name("semibold".into()));
+    }
+
+    #[test]
+    fn material3_helpers_card_switch_chip_and_storage_bar() {
+        let ctx = egui::Context::default();
+        for tid in [
+            ThemeId::Obsidian,
+            ThemeId::Midnight,
+            ThemeId::Forest,
+            ThemeId::Daylight,
+        ] {
+            let pal = palette(tid);
+            let card = m3_card_frame(&pal);
+            assert_eq!(card.fill, pal.surface_low);
+            assert_eq!(card.corner_radius, egui::CornerRadius::same(12));
+            assert_eq!(card.inner_margin, egui::Margin::symmetric(14, 12));
+
+            let mut toggled = false;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                card.show(ui, |ui| {
+                    let r1 = m3_switch(ui, &mut toggled, &pal);
+                    assert_eq!(r1.rect.size(), egui::vec2(40.0, 22.0));
+                    toggled = true;
+                    let r2 = m3_switch(ui, &mut toggled, &pal);
+                    assert_eq!(r2.rect.size(), egui::vec2(40.0, 22.0));
+                    m3_chip(ui, "ext4", pal.primary_container, pal.on_primary_container);
+                    // Narrow horizontal_wrapped must wrap whole chips to the next row (never 1 char/line).
+                    ui.allocate_ui(egui::vec2(140.0, 80.0), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for lbl in ["00:02", "MP3", "64 kbps", "44.1 kHz", "Mono"] {
+                                let before = ui.cursor().min;
+                                m3_chip(ui, lbl, pal.secondary_container, pal.text_primary);
+                                let used = ui.min_rect();
+                                assert!(
+                                    used.bottom() - before.y < 60.0,
+                                    "chip {lbl} should not wrap vertically letter-by-letter"
+                                );
+                            }
+                        });
+                    });
+                    for ratio in [-0.2, 0.0, 0.42, 0.80, 0.94, 1.5, f32::NAN] {
+                        let bar = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(160.0, 7.0));
+                        paint_storage_bar(ui.painter(), bar, ratio, &pal);
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        }
     }
 }

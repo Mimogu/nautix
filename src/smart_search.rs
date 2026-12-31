@@ -273,41 +273,10 @@ fn matches_name_pattern(pattern: &str, name: &str) -> bool {
             .split(';')
             .map(str::trim)
             .filter(|p| !p.is_empty())
-            .any(|p| glob_matches_ci(p, name))
+            .any(|p| crate::fs_ops::matches_glob(name, p))
     } else {
         name.to_lowercase().contains(&pattern.to_lowercase())
     }
-}
-
-fn glob_matches_ci(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(s_idx) = star_idx {
-            pi = s_idx + 1;
-            match_idx += 1;
-            ti = match_idx;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 fn sanitize_id(id: &str, idx: usize) -> String {

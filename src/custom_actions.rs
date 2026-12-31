@@ -243,41 +243,10 @@ pub fn matches_selection(action: &CustomAction, entries: &[(PathBuf, bool)]) -> 
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
 
-        patterns.iter().any(|pat| glob_matches_ci(pat, &name))
+        patterns
+            .iter()
+            .any(|pat| crate::fs_ops::matches_glob(&name, pat))
     })
-}
-
-/// Case-insensitive glob matcher supporting `*` and `?` wildcards.
-fn glob_matches_ci(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(s_idx) = star_idx {
-            pi = s_idx + 1;
-            match_idx += 1;
-            ti = match_idx;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-
-    pi == p.len()
 }
 
 /// POSIX single-quote shell escaping safe for spaces, quotes, and all shell metacharacters.
@@ -296,7 +265,7 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 /// Single-quote escape body (without surrounding `'...'`), safe inside an already-open single-quoted string.
-fn shell_quote_inner(s: &str) -> String {
+pub(crate) fn shell_quote_inner(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         if ch == '\'' {

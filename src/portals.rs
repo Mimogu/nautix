@@ -86,36 +86,11 @@ fn classify_portal_error(err: &ashpd::Error, stage: &str) -> PortalOpenOutcome {
     }
 }
 
-fn format_open_outcome<F>(name: &str, ask: bool, outcome: PortalOpenOutcome, fallback: F) -> String
-where
-    F: FnOnce() -> Result<(), String>,
-{
+fn format_open_outcome(name: &str, outcome: PortalOpenOutcome) -> String {
     match outcome {
-        PortalOpenOutcome::Opened => {
-            if ask {
-                format!("Opened {name} via Open With portal")
-            } else {
-                format!("Opened {name}")
-            }
-        }
-        PortalOpenOutcome::Cancelled => {
-            if ask {
-                "Open With cancelled".to_owned()
-            } else {
-                "Open cancelled".to_owned()
-            }
-        }
-        PortalOpenOutcome::Failed(portal_err) => {
-            if ask {
-                portal_err
-            } else {
-                // Fall back to xdg-open if the OpenURI portal is unavailable or declines.
-                match fallback() {
-                    Ok(()) => format!("Opened {name}"),
-                    Err(e) => format!("{portal_err}; fallback failed: {e}"),
-                }
-            }
-        }
+        PortalOpenOutcome::Opened => format!("Opened {name} via Open With portal"),
+        PortalOpenOutcome::Cancelled => "Open With cancelled".to_owned(),
+        PortalOpenOutcome::Failed(portal_err) => portal_err,
     }
 }
 
@@ -149,7 +124,7 @@ where
     }
 
     let outcome = portal_open();
-    format_open_outcome(name, true, outcome, direct_open)
+    format_open_outcome(name, outcome)
 }
 
 fn open_file_via_portal(path: &Path, ask: bool) -> String {
@@ -232,75 +207,21 @@ mod tests {
     }
 
     #[test]
-    fn format_outcome_handles_opened_and_cancelled() {
-        let mut fallback_called = false;
+    fn format_outcome_handles_opened_cancelled_and_failed() {
         assert_eq!(
-            format_open_outcome("report.pdf", true, PortalOpenOutcome::Opened, || {
-                fallback_called = true;
-                Ok(())
-            }),
+            format_open_outcome("report.pdf", PortalOpenOutcome::Opened),
             "Opened report.pdf via Open With portal"
         );
         assert_eq!(
-            format_open_outcome("report.pdf", false, PortalOpenOutcome::Opened, || {
-                fallback_called = true;
-                Ok(())
-            }),
-            "Opened report.pdf"
-        );
-        assert_eq!(
-            format_open_outcome("report.pdf", true, PortalOpenOutcome::Cancelled, || {
-                fallback_called = true;
-                Ok(())
-            }),
+            format_open_outcome("report.pdf", PortalOpenOutcome::Cancelled),
             "Open With cancelled"
         );
         assert_eq!(
-            format_open_outcome("report.pdf", false, PortalOpenOutcome::Cancelled, || {
-                fallback_called = true;
-                Ok(())
-            }),
-            "Open cancelled"
-        );
-        assert!(!fallback_called);
-    }
-
-    #[test]
-    fn format_outcome_preserves_fallback_only_when_not_asking() {
-        let mut fallback_called = false;
-        let ask_err = format_open_outcome(
-            "notes.txt",
-            true,
-            PortalOpenOutcome::Failed("Portal OpenURI failed: unavailable".to_owned()),
-            || {
-                fallback_called = true;
-                Ok(())
-            },
-        );
-        assert_eq!(ask_err, "Portal OpenURI failed: unavailable");
-        assert!(!fallback_called);
-
-        let fallback_ok = format_open_outcome(
-            "notes.txt",
-            false,
-            PortalOpenOutcome::Failed("Portal OpenURI failed: unavailable".to_owned()),
-            || {
-                fallback_called = true;
-                Ok(())
-            },
-        );
-        assert!(fallback_called);
-        assert_eq!(fallback_ok, "Opened notes.txt");
-
-        let fallback_err = format_open_outcome(
-            "notes.txt",
-            false,
-            PortalOpenOutcome::Failed("Portal OpenURI failed: unavailable".to_owned()),
-            || Err("xdg-open not found".to_owned()),
-        );
-        assert_eq!(
-            fallback_err,
-            "Portal OpenURI failed: unavailable; fallback failed: xdg-open not found"
+            format_open_outcome(
+                "notes.txt",
+                PortalOpenOutcome::Failed("Portal OpenURI failed: unavailable".to_owned()),
+            ),
+            "Portal OpenURI failed: unavailable"
         );
     }
 

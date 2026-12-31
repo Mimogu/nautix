@@ -33,11 +33,89 @@ impl VideoMeta {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageMeta {
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub color_type: String,
+}
+
+fn friendly_image_format(fmt: Option<image::ImageFormat>) -> String {
+    match fmt {
+        Some(image::ImageFormat::Png) => "PNG".to_owned(),
+        Some(image::ImageFormat::Jpeg) => "JPEG".to_owned(),
+        Some(image::ImageFormat::Gif) => "GIF".to_owned(),
+        Some(image::ImageFormat::WebP) => "WebP".to_owned(),
+        Some(image::ImageFormat::Bmp) => "BMP".to_owned(),
+        Some(image::ImageFormat::Ico) => "ICO".to_owned(),
+        Some(other) => format!("{other:?}"),
+        None => "Unknown".to_owned(),
+    }
+}
+
+fn friendly_color_type(ct: image::ColorType) -> String {
+    match ct {
+        image::ColorType::L8 => "Grayscale 8-bit".to_owned(),
+        image::ColorType::La8 => "Grayscale+Alpha 8-bit".to_owned(),
+        image::ColorType::Rgb8 => "RGB 8-bit".to_owned(),
+        image::ColorType::Rgba8 => "RGBA 8-bit".to_owned(),
+        image::ColorType::L16 => "Grayscale 16-bit".to_owned(),
+        image::ColorType::La16 => "Grayscale+Alpha 16-bit".to_owned(),
+        image::ColorType::Rgb16 => "RGB 16-bit".to_owned(),
+        image::ColorType::Rgba16 => "RGBA 16-bit".to_owned(),
+        image::ColorType::Rgb32F => "RGB 32-bit Float".to_owned(),
+        image::ColorType::Rgba32F => "RGBA 32-bit Float".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Instant header-only image metadata probe (dimensions, format, color type) with zero pixel decode.
+pub fn probe_image_meta(path: &Path) -> Option<ImageMeta> {
+    use image::ImageDecoder;
+
+    let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let fmt = reader.format();
+    let format = friendly_image_format(fmt);
+    reader.limits(crate::thumbs::image_decode_limits());
+
+    if let Ok(decoder) = reader.into_decoder() {
+        let (width, height) = decoder.dimensions();
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let color_type = friendly_color_type(decoder.color_type());
+        return Some(ImageMeta {
+            width,
+            height,
+            format,
+            color_type,
+        });
+    }
+
+    // Fallback to header-only `into_dimensions()` if decoder construction failed.
+    let mut fallback = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    fallback.limits(crate::thumbs::image_decode_limits());
+    let (width, height) = fallback.into_dimensions().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(ImageMeta {
+        width,
+        height,
+        format,
+        color_type: "Unknown".to_owned(),
+    })
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioMeta {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    pub year: Option<String>,
+    pub genre: Option<String>,
+    pub track: Option<String>,
     pub duration_secs: Option<f64>,
     pub bitrate: Option<u64>,
     pub codec: Option<String>,
@@ -50,6 +128,9 @@ impl AudioMeta {
         self.title.is_none()
             && self.artist.is_none()
             && self.album.is_none()
+            && self.year.is_none()
+            && self.genre.is_none()
+            && self.track.is_none()
             && self.duration_secs.is_none()
             && self.bitrate.is_none()
             && self.codec.is_none()
@@ -116,16 +197,22 @@ fn format_bitrate_bps(bps: u64) -> Option<String> {
     }
 }
 
-pub fn format_duration(secs: f64) -> String {
+pub(crate) fn format_duration_hms(secs: f64, pad_minutes: bool) -> String {
     let total = secs.max(0.0).round() as u64;
     let h = total / 3600;
     let m = (total % 3600) / 60;
     let s = total % 60;
     if h > 0 {
         format!("{h}:{m:02}:{s:02}")
-    } else {
+    } else if pad_minutes {
         format!("{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
     }
+}
+
+pub fn format_duration(secs: f64) -> String {
+    format_duration_hms(secs, true)
 }
 
 /// Probes video/media metadata (duration, resolution, codecs, fps) via `ffprobe`
@@ -279,15 +366,16 @@ fn parse_video_meta_ffprobe(text: &str) -> Option<VideoMeta> {
     }
 }
 
-/// Probes audio metadata (title, artist, album, duration, bitrate, codec, sample rate, channels)
-/// via `ffprobe` with explicit `[STREAM]`/`[FORMAT]` wrappers, `file:` input safety, and timeout.
+/// Probes audio metadata (title, artist, album, year, genre, track, duration, bitrate, codec,
+/// sample rate, channels) via `ffprobe` with explicit `[STREAM]`/`[FORMAT]` wrappers, `file:`
+/// input safety, and timeout.
 pub fn probe_audio_meta(path: &Path) -> Option<AudioMeta> {
     let mut cmd = Command::new("ffprobe");
     cmd.args([
         "-v",
         "error",
         "-show_entries",
-        "format=duration,bit_rate:format_tags=title,artist,album:stream=codec_type,codec_name,sample_rate,channels:stream_tags=title,artist,album",
+        "format=duration,bit_rate:format_tags=title,artist,album,date,year,genre,track:stream=codec_type,codec_name,sample_rate,channels:stream_tags=title,artist,album,date,year,genre,track",
         "-of",
         "default=noprint_wrappers=0",
     ])
@@ -319,6 +407,9 @@ fn parse_audio_meta_ffprobe(text: &str) -> Option<AudioMeta> {
     let mut stream_title = Option::<String>::None;
     let mut stream_artist = Option::<String>::None;
     let mut stream_album = Option::<String>::None;
+    let mut stream_year = Option::<String>::None;
+    let mut stream_genre = Option::<String>::None;
+    let mut stream_track = Option::<String>::None;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -332,6 +423,9 @@ fn parse_audio_meta_ffprobe(text: &str) -> Option<AudioMeta> {
                 stream_title = None;
                 stream_artist = None;
                 stream_album = None;
+                stream_year = None;
+                stream_genre = None;
+                stream_track = None;
                 continue;
             }
             "[/STREAM]" => {
@@ -349,6 +443,15 @@ fn parse_audio_meta_ffprobe(text: &str) -> Option<AudioMeta> {
                     }
                     if meta.album.is_none() {
                         meta.album = stream_album.take();
+                    }
+                    if meta.year.is_none() {
+                        meta.year = stream_year.take();
+                    }
+                    if meta.genre.is_none() {
+                        meta.genre = stream_genre.take();
+                    }
+                    if meta.track.is_none() {
+                        meta.track = stream_track.take();
                     }
                 }
                 section = Section::None;
@@ -381,6 +484,14 @@ fn parse_audio_meta_ffprobe(text: &str) -> Option<AudioMeta> {
                         "title" => stream_title = Some(val.to_owned()),
                         "artist" => stream_artist = Some(val.to_owned()),
                         "album" => stream_album = Some(val.to_owned()),
+                        "year" => stream_year = Some(val.to_owned()),
+                        "date" => {
+                            if stream_year.is_none() {
+                                stream_year = Some(val.to_owned());
+                            }
+                        }
+                        "genre" => stream_genre = Some(val.to_owned()),
+                        "track" => stream_track = Some(val.to_owned()),
                         _ => {}
                     }
                 } else {
@@ -411,6 +522,14 @@ fn parse_audio_meta_ffprobe(text: &str) -> Option<AudioMeta> {
                         "title" => meta.title = Some(val.to_owned()),
                         "artist" => meta.artist = Some(val.to_owned()),
                         "album" => meta.album = Some(val.to_owned()),
+                        "year" => meta.year = Some(val.to_owned()),
+                        "date" => {
+                            if meta.year.is_none() {
+                                meta.year = Some(val.to_owned());
+                            }
+                        }
+                        "genre" => meta.genre = Some(val.to_owned()),
+                        "track" => meta.track = Some(val.to_owned()),
                         _ => {}
                     }
                 } else {
@@ -643,7 +762,9 @@ fn load_preview_with_limit(
         };
     }
 
-    if is_image_extension(path) || (!is_known_non_image_extension(path) && has_image_magic(path)) {
+    if crate::thumbs::is_thumbnailable_image(path)
+        || (!is_known_non_image_extension(path) && has_image_magic(path))
+    {
         if meta.len() > MAX_IMAGE_FILE_BYTES {
             return PreviewData::Binary {
                 reason: "Image is larger than 25 MiB preview limit.".to_owned(),
@@ -732,15 +853,6 @@ fn load_preview_with_limit(
     }
 
     load_text_preview(path, meta.len(), max_text_bytes)
-}
-
-fn is_image_extension(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"]
-        .iter()
-        .any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 /// Returns `true` for well-known non-image extensions so previewing text, code, audio, video,
@@ -1870,6 +1982,7 @@ codec_type=audio
 sample_rate=48000
 channels=2
 TAG:TITLE=Stream Fallback Title
+TAG:GENRE=Electronic
 [/STREAM]
 [FORMAT]
 duration=214.5
@@ -1877,6 +1990,8 @@ bit_rate=960000
 TAG:TITLE=Real Format Title
 TAG:ARTIST=The Artist
 TAG:ALBUM=The Album
+TAG:date=2024
+TAG:track=3/12
 [/FORMAT]
 ";
         let am = parse_audio_meta_ffprobe(audio_out).expect("parsed audio meta");
@@ -1886,6 +2001,9 @@ TAG:ALBUM=The Album
         assert_eq!(am.title.as_deref(), Some("Real Format Title"));
         assert_eq!(am.artist.as_deref(), Some("The Artist"));
         assert_eq!(am.album.as_deref(), Some("The Album"));
+        assert_eq!(am.year.as_deref(), Some("2024"));
+        assert_eq!(am.genre.as_deref(), Some("Electronic"));
+        assert_eq!(am.track.as_deref(), Some("3/12"));
         assert_eq!(am.formatted_bitrate().as_deref(), Some("960 kbps"));
         assert_eq!(am.formatted_sample_rate().as_deref(), Some("48 kHz"));
         let chips = am.summary_chips();
@@ -1894,6 +2012,41 @@ TAG:ALBUM=The Album
         assert!(chips.contains(&"960 kbps".to_owned()));
         assert!(chips.contains(&"48 kHz".to_owned()));
         assert!(chips.contains(&"Stereo".to_owned()));
+    }
+
+    #[test]
+    fn probe_image_meta_reads_headers_without_full_decode() {
+        let tmp = TempDir::new("img-meta");
+
+        let png_path = tmp.path().join("photo.png");
+        let rgba = image::RgbaImage::from_pixel(320, 180, image::Rgba([20, 80, 220, 255]));
+        rgba.save_with_format(&png_path, image::ImageFormat::Png).unwrap();
+        let pm = probe_image_meta(&png_path).expect("probe PNG header");
+        assert_eq!(pm.width, 320);
+        assert_eq!(pm.height, 180);
+        assert_eq!(pm.format, "PNG");
+        assert_eq!(pm.color_type, "RGBA 8-bit");
+
+        let jpg_path = tmp.path().join("cover.jpg");
+        let rgb = image::RgbImage::from_pixel(128, 96, image::Rgb([180, 60, 40]));
+        rgb.save_with_format(&jpg_path, image::ImageFormat::Jpeg).unwrap();
+        let jm = probe_image_meta(&jpg_path).expect("probe JPEG header");
+        assert_eq!(jm.width, 128);
+        assert_eq!(jm.height, 96);
+        assert_eq!(jm.format, "JPEG");
+        assert_eq!(jm.color_type, "RGB 8-bit");
+
+        // Extensionless PNG still guessed from magic bytes
+        let extless = tmp.path().join("raw_png");
+        fs::copy(&png_path, &extless).unwrap();
+        let em = probe_image_meta(&extless).expect("probe extensionless PNG");
+        assert_eq!(em.format, "PNG");
+        assert_eq!((em.width, em.height), (320, 180));
+
+        // Non-image returns None cleanly
+        let txt = tmp.path().join("notes.txt");
+        fs::write(&txt, "just plain text").unwrap();
+        assert!(probe_image_meta(&txt).is_none());
     }
 
     #[test]
@@ -1936,6 +2089,12 @@ TAG:ALBUM=The Album
                 "artist=MYTH & ROID",
                 "-metadata",
                 "album=Single",
+                "-metadata",
+                "date=2016",
+                "-metadata",
+                "genre=Anime",
+                "-metadata",
+                "track=1/4",
                 "-disposition:v:0",
                 "attached_pic",
             ])
@@ -1958,6 +2117,9 @@ TAG:ALBUM=The Album
                 assert_eq!(meta.title.as_deref(), Some("Styx Helix"));
                 assert_eq!(meta.artist.as_deref(), Some("MYTH & ROID"));
                 assert_eq!(meta.album.as_deref(), Some("Single"));
+                assert_eq!(meta.year.as_deref(), Some("2016"));
+                assert_eq!(meta.genre.as_deref(), Some("Anime"));
+                assert_eq!(meta.track.as_deref(), Some("1/4"));
                 assert_eq!(meta.codec.as_deref(), Some("mp3"));
                 assert_eq!(meta.sample_rate, Some(44_100));
                 assert_eq!(meta.channels, Some(2));

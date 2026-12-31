@@ -275,7 +275,7 @@ fn parse_gvfs_dir_name(dir_name: &str) -> (String, String) {
 
     for kv in params_str.split(',') {
         if let Some((k, v)) = kv.split_once('=') {
-            let decoded = percent_decode(v);
+            let decoded = crate::trash_ops::percent_decode(v);
             match k {
                 "host" => host = decoded,
                 "server" => server = decoded,
@@ -330,26 +330,6 @@ fn parse_gvfs_dir_name(dir_name: &str) -> (String, String) {
     };
 
     (label, uri)
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn run_gio_mount(uri: &str) -> Result<(), String> {

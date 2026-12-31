@@ -311,13 +311,17 @@ fn scan_total_bytes(sources: &[PathBuf]) -> u64 {
 struct TransferHooks {
     rename_no_replace: fn(&Path, &Path) -> io::Result<()>,
     remove_source: fn(&Path) -> io::Result<()>,
+    on_progress: fn(&str, &AtomicBool),
 }
+
+fn noop_progress(_name: &str, _cancel: &AtomicBool) {}
 
 impl TransferHooks {
     fn real() -> Self {
         Self {
             rename_no_replace: fs_ops::rename_no_replace,
             remove_source: fs_ops::delete_permanently,
+            on_progress: noop_progress,
         }
     }
 }
@@ -374,6 +378,7 @@ fn run_transfer_with_hooks(
             bytes_total,
         }));
         repaint_ctx.request_repaint();
+        (hooks.on_progress)(name, &cancel);
     };
 
     for (idx, src) in sources.iter().enumerate() {
@@ -1230,8 +1235,13 @@ mod tests {
         fs::write(folder_src.join("03_unstarted.txt"), b"never-copied").unwrap();
         fs::write(&tail_src, b"tail-bytes").unwrap();
 
+        fn cancel_on_target(name: &str, cancel: &AtomicBool) {
+            if name == "02_cancel_here.bin" {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+
         let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_trigger = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         let (resolve_tx, resolve_rx) = mpsc::channel();
 
@@ -1244,7 +1254,10 @@ mod tests {
                 tx,
                 resolve_rx,
                 egui::Context::default(),
-                TransferHooks::real(),
+                TransferHooks {
+                    on_progress: cancel_on_target,
+                    ..TransferHooks::real()
+                },
             );
         });
 
@@ -1259,11 +1272,7 @@ mod tests {
                         })
                         .unwrap();
                 }
-                WorkerEvent::Progress(p) => {
-                    if p.current_name == "02_cancel_here.bin" {
-                        cancel_trigger.store(true, Ordering::Relaxed);
-                    }
-                }
+                WorkerEvent::Progress(_) => {}
                 WorkerEvent::Finished { event, report } => {
                     finished = Some((event, report));
                     break;
@@ -1368,6 +1377,7 @@ mod tests {
             TransferHooks {
                 rename_no_replace: exdev_rename,
                 remove_source: fail_remove,
+                ..TransferHooks::real()
             },
         );
 
@@ -1431,6 +1441,7 @@ mod tests {
             TransferHooks {
                 rename_no_replace: exdev_rename,
                 remove_source: panic_remove,
+                ..TransferHooks::real()
             },
         );
         let Some(WorkerEvent::Finished {

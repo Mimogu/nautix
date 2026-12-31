@@ -76,6 +76,43 @@ pub enum UiIcon {
     Videos,
     FolderNew,
     Properties,
+    OpenFile,
+    Link,
+    Info,
+    Shield,
+    SelectAll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FolderEmblem {
+    Desktop,
+    Documents,
+    Downloads,
+    Pictures,
+    Music,
+    Videos,
+    Code,
+    Git,
+}
+
+/// Recognizes standard XDG / developer folder names for subtle folder watermark emblems.
+pub(crate) fn folder_emblem_for_path(path: &Path) -> Option<FolderEmblem> {
+    let name = path.file_name()?.to_str()?.trim();
+    if name.eq_ignore_ascii_case(".git") {
+        return Some(FolderEmblem::Git);
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "desktop" => Some(FolderEmblem::Desktop),
+        "documents" | "docs" => Some(FolderEmblem::Documents),
+        "downloads" => Some(FolderEmblem::Downloads),
+        "pictures" | "photos" | "images" => Some(FolderEmblem::Pictures),
+        "music" | "audio" => Some(FolderEmblem::Music),
+        "videos" | "movies" => Some(FolderEmblem::Videos),
+        "projects" | "code" | "src" | "dev" | "repos" | "github" | "github-projects" => {
+            Some(FolderEmblem::Code)
+        }
+        _ => None,
+    }
 }
 
 /// Maps an XDG Places icon hint (`home`, `desktop`, `documents`, `downloads`, `pictures`,
@@ -222,7 +259,7 @@ pub fn paint_entry_icon(
     let draw_color = if is_dir { pal.folder_color } else { color };
 
     match cat {
-        FileCategory::Folder => paint_modern_folder(painter, rect, draw_color),
+        FileCategory::Folder => paint_folder_icon(painter, rect, path, draw_color),
         FileCategory::Image => paint_image_icon(painter, rect, draw_color),
         FileCategory::Video => paint_video_icon(painter, rect, draw_color),
         FileCategory::Audio => paint_audio_icon(painter, rect, draw_color),
@@ -251,19 +288,26 @@ pub fn paint_grid_vector_icon(
     pal: &Palette,
 ) {
     let (cat, color, default_tag) = classify_file(path, is_dir, mode, pal.is_light);
-    let side = area.width().min(area.height()) * 0.74;
+    let side = area.width().min(area.height()) * 0.76;
     let icon_rect = egui::Rect::from_center_size(area.center(), egui::vec2(side, side));
 
     if is_dir {
-        paint_modern_folder(painter, icon_rect, pal.folder_color);
+        paint_folder_icon(painter, icon_rect, path, pal.folder_color);
     } else {
-        // Material 3 / Dolphin soft tonal rounded card with WCAG AA badge contrast
+        // Material 3 elevated tonal rounded card with WCAG AA badge contrast
         let tint_alpha = if pal.is_light { 18 } else { 30 };
-        let border_alpha = if pal.is_light { 74 } else { 86 };
+        let border_alpha = if pal.is_light { 74 } else { 88 };
         let tint = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), tint_alpha);
         let card = egui::Rect::from_center_size(
             area.center(),
             egui::vec2(side * 1.06, side * 0.98),
+        );
+        // Subtle Material 3 elevation shadow under the document card
+        let shadow_alpha = if pal.is_light { 22 } else { 64 };
+        painter.rect_filled(
+            card.translate(egui::vec2(0.0, 2.0)),
+            12.0,
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
         );
         painter.rect_filled(card, 12.0, tint);
         painter.rect_stroke(
@@ -275,9 +319,19 @@ pub fn paint_grid_vector_icon(
             ),
             egui::StrokeKind::Inside,
         );
+        // Subtle top inner sheen on dark themes
+        if !pal.is_light {
+            painter.line_segment(
+                [
+                    egui::pos2(card.left() + 10.0, card.top() + 1.0),
+                    egui::pos2(card.right() - 10.0, card.top() + 1.0),
+                ],
+                egui::Stroke::new(0.9, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+            );
+        }
 
         let inner = egui::Rect::from_center_size(
-            egui::pos2(card.center().x, card.center().y - side * 0.11),
+            egui::pos2(card.center().x, card.center().y - side * 0.12),
             egui::vec2(side * 0.48, side * 0.48),
         );
         match cat {
@@ -298,11 +352,28 @@ pub fn paint_grid_vector_icon(
             .filter(|e| !e.is_empty() && e.len() <= 5)
             .unwrap_or_else(|| default_tag.to_owned());
 
+        let font_size = (side * 0.165).clamp(9.5, 12.5);
+        let pill_w = (ext_label.len() as f32 * font_size * 0.68 + 12.0).min(card.width() - 12.0);
+        let pill_h = (font_size + 5.0).clamp(14.5, 19.0);
+        let pill = egui::Rect::from_center_size(
+            egui::pos2(card.center().x, card.bottom() - pill_h * 0.5 - side * 0.08),
+            egui::vec2(pill_w, pill_h),
+        );
+        painter.rect_filled(
+            pill,
+            pill_h * 0.5,
+            egui::Color32::from_rgba_unmultiplied(
+                color.r(),
+                color.g(),
+                color.b(),
+                if pal.is_light { 24 } else { 36 },
+            ),
+        );
         painter.text(
-            egui::pos2(card.center().x, card.bottom() - side * 0.15),
+            pill.center(),
             egui::Align2::CENTER_CENTER,
             ext_label,
-            egui::FontId::monospace((side * 0.17).clamp(9.5, 13.0)),
+            egui::FontId::monospace(font_size),
             color,
         );
     }
@@ -312,34 +383,261 @@ pub fn paint_grid_vector_icon(
     }
 }
 
+/// Paint a modern Material 3 / Breeze-style layered folder icon with optional folder-name watermark.
+pub fn paint_folder_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    path: &Path,
+    color: egui::Color32,
+) {
+    paint_layered_folder(painter, rect, color, folder_emblem_for_path(path));
+}
+
 pub fn paint_modern_folder(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink(1.0);
-    let back_color = darken(color, 0.76);
+    paint_layered_folder(painter, rect, color, None);
+}
+
+fn paint_layered_folder(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: egui::Color32,
+    emblem: Option<FolderEmblem>,
+) {
+    let r = rect.shrink((rect.height() * 0.04).clamp(0.8, 2.5));
+    let w = r.width();
+    let h = r.height();
+    let rad = (h * 0.145).clamp(2.5, 8.5);
+    let tab_rad = (rad * 0.80).clamp(2.0, 6.5);
+
+    let back_color = darken(color, 0.72);
+    let lower_front = darken(color, 0.90);
+    let rim_dark = darken(color, 0.62);
+    let highlight = lighten(color, 1.24);
+
+    let tab_top = r.min.y + h * 0.07;
+    let shoulder_y = r.min.y + h * 0.19;
+    let front_top = r.min.y + h * 0.29;
+    let bottom_y = r.max.y - h * 0.05;
+
+    // 1. Soft bottom drop shadow for Material 3 elevation
+    let shadow_rect = egui::Rect::from_min_max(
+        egui::pos2(r.min.x + w * 0.04, bottom_y - h * 0.10),
+        egui::pos2(r.max.x - w * 0.04, bottom_y + h * 0.045),
+    );
+    painter.rect_filled(
+        shadow_rect,
+        rad,
+        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 46),
+    );
+
+    // 2. Curved back tab + smooth diagonal shoulder bevel + back flap
+    let tab_right_flat = r.min.x + w * 0.40;
+    let tab_slope_end = r.min.x + w * 0.52;
     let tab_rect = egui::Rect::from_min_max(
-        egui::pos2(r.min.x, r.min.y + r.height() * 0.08),
-        egui::pos2(r.min.x + r.width() * 0.46, r.min.y + r.height() * 0.36),
+        egui::pos2(r.min.x, tab_top),
+        egui::pos2(tab_right_flat, shoulder_y + h * 0.14),
     );
+    painter.rect_filled(tab_rect, tab_rad, back_color);
+
+    // Smooth diagonal ramp connecting tab top to back-flap shoulder
+    let slope_pts = vec![
+        egui::pos2(tab_right_flat - tab_rad * 0.55, tab_top),
+        egui::pos2(tab_right_flat, tab_top + 0.4),
+        egui::pos2(tab_slope_end, shoulder_y),
+        egui::pos2(tab_slope_end, shoulder_y + h * 0.12),
+        egui::pos2(tab_right_flat - tab_rad * 0.55, shoulder_y + h * 0.12),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        slope_pts,
+        back_color,
+        egui::Stroke::NONE,
+    ));
+
     let back_body = egui::Rect::from_min_max(
-        egui::pos2(r.min.x, r.min.y + r.height() * 0.18),
-        egui::pos2(r.max.x, r.max.y - r.height() * 0.04),
+        egui::pos2(r.min.x, shoulder_y),
+        egui::pos2(r.max.x, bottom_y),
     );
-    let front_body = egui::Rect::from_min_max(
-        egui::pos2(r.min.x, r.min.y + r.height() * 0.31),
-        egui::pos2(r.max.x, r.max.y - r.height() * 0.04),
-    );
-    let rad = (r.height() * 0.16).clamp(2.5, 7.0);
-    painter.rect_filled(tab_rect, rad * 0.85, back_color);
     painter.rect_filled(back_body, rad, back_color);
+
+    // 3. Subtle inner sheet peek between back flap and front pocket (larger icons)
+    if h >= 20.0 {
+        let sheet = egui::Rect::from_min_max(
+            egui::pos2(r.min.x + w * 0.08, shoulder_y + h * 0.055),
+            egui::pos2(r.max.x - w * 0.08, front_top + h * 0.08),
+        );
+        painter.rect_filled(
+            sheet,
+            (rad * 0.45).max(1.5),
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 62),
+        );
+    }
+
+    // 4. Crisp rounded front body with subtle two-tone vertical depth
+    let front_body = egui::Rect::from_min_max(
+        egui::pos2(r.min.x, front_top),
+        egui::pos2(r.max.x, bottom_y),
+    );
+    // Subtle dark pocket crease just above front flap
+    painter.line_segment(
+        [
+            egui::pos2(front_body.min.x + rad * 0.4, front_top - 0.5),
+            egui::pos2(front_body.max.x - rad * 0.4, front_top - 0.5),
+        ],
+        egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgba_unmultiplied(rim_dark.r(), rim_dark.g(), rim_dark.b(), 95),
+        ),
+    );
     painter.rect_filled(front_body, rad, color);
-    // Subtle top rim highlight on the front flap
-    let hl = lighten(color, 1.18);
+
+    // Gentle lower-half tonal shading for modern layered depth
+    let lower_shade = egui::Rect::from_min_max(
+        egui::pos2(front_body.min.x, front_body.min.y + front_body.height() * 0.54),
+        front_body.max,
+    );
+    painter.rect_filled(
+        lower_shade,
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: rad.round().clamp(1.0, 255.0) as u8,
+            se: rad.round().clamp(1.0, 255.0) as u8,
+        },
+        egui::Color32::from_rgba_unmultiplied(lower_front.r(), lower_front.g(), lower_front.b(), 155),
+    );
+
+    // Crisp top specular highlight sheen along the front lip
+    let hl_col = egui::Color32::from_rgba_unmultiplied(highlight.r(), highlight.g(), highlight.b(), 185);
     painter.line_segment(
         [
             egui::pos2(front_body.min.x + rad * 0.65, front_body.min.y + 0.9),
             egui::pos2(front_body.max.x - rad * 0.65, front_body.min.y + 0.9),
         ],
-        egui::Stroke::new(1.0, hl),
+        egui::Stroke::new(1.1, hl_col),
     );
+
+    // Subtle bottom lip anchor line
+    painter.line_segment(
+        [
+            egui::pos2(front_body.min.x + rad * 0.75, front_body.max.y - 0.8),
+            egui::pos2(front_body.max.x - rad * 0.75, front_body.max.y - 0.8),
+        ],
+        egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgba_unmultiplied(rim_dark.r(), rim_dark.g(), rim_dark.b(), 110),
+        ),
+    );
+
+    // 5. Subtle debossed watermark emblem for recognized folders (Grid & larger icons)
+    if let Some(kind) = emblem
+        && h >= 20.0
+    {
+        let side = (front_body.height() * 0.58).min(front_body.width() * 0.42);
+        let center = egui::pos2(
+            front_body.center().x,
+            front_body.center().y + front_body.height() * 0.03,
+        );
+        let emblem_rect = egui::Rect::from_center_size(center, egui::vec2(side, side));
+        let deboss_base = darken(color, 0.46);
+        let emblem_col = egui::Color32::from_rgba_unmultiplied(
+            deboss_base.r(),
+            deboss_base.g(),
+            deboss_base.b(),
+            175,
+        );
+        if h >= 36.0 {
+            let hl_emb = egui::Color32::from_rgba_unmultiplied(
+                highlight.r(),
+                highlight.g(),
+                highlight.b(),
+                72,
+            );
+            paint_folder_emblem(
+                painter,
+                emblem_rect.translate(egui::vec2(0.0, 0.9)),
+                kind,
+                hl_emb,
+            );
+        }
+        paint_folder_emblem(painter, emblem_rect, kind, emblem_col);
+    }
+}
+
+fn paint_folder_emblem(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    emblem: FolderEmblem,
+    color: egui::Color32,
+) {
+    let icon = match emblem {
+        FolderEmblem::Desktop => UiIcon::Desktop,
+        FolderEmblem::Documents => UiIcon::Documents,
+        FolderEmblem::Downloads => UiIcon::Downloads,
+        FolderEmblem::Pictures => UiIcon::Pictures,
+        FolderEmblem::Music => UiIcon::Music,
+        FolderEmblem::Videos => UiIcon::Videos,
+        FolderEmblem::Git => UiIcon::GitBranch,
+        FolderEmblem::Code => {
+            paint_code_glyph(painter, rect.shrink(1.0), color);
+            return;
+        }
+    };
+    paint_ui_icon(painter, rect, icon, color);
+}
+
+fn paint_document_sheet(
+    painter: &egui::Painter,
+    r: egui::Rect,
+    color: egui::Color32,
+    fill_alpha: u8,
+) {
+    let fold = (r.width() * 0.28).clamp(3.0, 10.0);
+    let rad = (r.height() * 0.12).clamp(1.8, 4.5);
+    let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha);
+    let fold_fill = egui::Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        fill_alpha.saturating_add(44),
+    );
+    let stroke_w = (r.height() * 0.08).clamp(1.35, 1.85);
+    let stroke = egui::Stroke::new(stroke_w, color);
+
+    // Subtle soft drop shadow
+    painter.rect_filled(
+        r.translate(egui::vec2(0.0, 1.0)),
+        rad,
+        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 26),
+    );
+
+    // Main sheet polygon with folded top-right corner
+    let sheet_pts = vec![
+        r.left_top(),
+        egui::pos2(r.max.x - fold, r.min.y),
+        egui::pos2(r.max.x, r.min.y + fold),
+        r.right_bottom(),
+        r.left_bottom(),
+    ];
+    painter.add(egui::Shape::convex_polygon(sheet_pts.clone(), fill, egui::Stroke::NONE));
+    let mut outline = sheet_pts;
+    outline.push(r.left_top());
+    painter.add(egui::Shape::line(outline, stroke));
+
+    // Folded corner dog-ear flap
+    let dog_ear = vec![
+        egui::pos2(r.max.x - fold, r.min.y),
+        egui::pos2(r.max.x - fold, r.min.y + fold),
+        egui::pos2(r.max.x, r.min.y + fold),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        dog_ear.clone(),
+        fold_fill,
+        egui::Stroke::NONE,
+    ));
+    painter.add(egui::Shape::line(
+        dog_ear,
+        egui::Stroke::new((stroke_w * 0.85).max(1.1), color),
+    ));
 }
 
 fn paint_doc_icon(
@@ -348,137 +646,195 @@ fn paint_doc_icon(
     color: egui::Color32,
     with_lines: bool,
 ) {
-    let r = rect.shrink2(egui::vec2(rect.width() * 0.14, rect.height() * 0.08));
-    let rad = (r.height() * 0.15).clamp(2.0, 4.5);
-    let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34);
-    painter.rect_filled(r, rad, fill);
-    painter.rect_stroke(r, rad, egui::Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    let r = rect.shrink2(egui::vec2(rect.width() * 0.14, rect.height() * 0.07));
+    paint_document_sheet(painter, r, color, 34);
     if with_lines {
-        let pad_x = r.width() * 0.22;
-        for (i, frac) in [0.36, 0.56, 0.74].iter().enumerate() {
+        let pad_x = r.width() * 0.21;
+        let line_w = (r.height() * 0.075).clamp(1.25, 1.7);
+        for (i, frac) in [0.46, 0.63, 0.79].iter().enumerate() {
             let y = r.min.y + r.height() * frac;
             let right = if i == 2 {
-                r.max.x - pad_x * 1.6
+                r.max.x - pad_x * 1.55
             } else {
                 r.max.x - pad_x
             };
             painter.line_segment(
                 [egui::pos2(r.min.x + pad_x, y), egui::pos2(right, y)],
-                egui::Stroke::new(1.3, color),
+                egui::Stroke::new(line_w, color),
             );
         }
     }
 }
 
 fn paint_image_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink(1.5);
-    let rad = (r.height() * 0.18).clamp(2.5, 5.0);
-    let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26);
+    let r = rect.shrink(1.4);
+    let rad = (r.height() * 0.18).clamp(2.5, 5.5);
+    let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
+    let hill_back = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95);
+    let hill_front = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 185);
     painter.rect_filled(r, rad, fill);
     painter.rect_stroke(r, rad, egui::Stroke::new(1.5, color), egui::StrokeKind::Inside);
+
+    // Sun disc
     painter.circle_filled(
-        egui::pos2(r.min.x + r.width() * 0.32, r.min.y + r.height() * 0.34),
-        (r.width() * 0.10).max(1.4),
+        egui::pos2(r.min.x + r.width() * 0.30, r.min.y + r.height() * 0.33),
+        (r.width() * 0.105).max(1.5),
         color,
     );
-    let pts = vec![
-        egui::pos2(r.min.x + r.width() * 0.14, r.max.y - r.height() * 0.16),
-        egui::pos2(r.min.x + r.width() * 0.44, r.min.y + r.height() * 0.48),
-        egui::pos2(r.min.x + r.width() * 0.63, r.min.y + r.height() * 0.66),
-        egui::pos2(r.min.x + r.width() * 0.78, r.min.y + r.height() * 0.46),
-        egui::pos2(r.max.x - r.width() * 0.12, r.max.y - r.height() * 0.16),
+
+    // Layered modern mountain peaks
+    let base_y = r.max.y - r.height() * 0.12;
+    let back_peak = vec![
+        egui::pos2(r.min.x + r.width() * 0.42, base_y),
+        egui::pos2(r.min.x + r.width() * 0.72, r.min.y + r.height() * 0.44),
+        egui::pos2(r.max.x - r.width() * 0.10, base_y),
     ];
-    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, color)));
+    painter.add(egui::Shape::convex_polygon(back_peak, hill_back, egui::Stroke::NONE));
+
+    let front_peak = vec![
+        egui::pos2(r.min.x + r.width() * 0.10, base_y),
+        egui::pos2(r.min.x + r.width() * 0.42, r.min.y + r.height() * 0.48),
+        egui::pos2(r.min.x + r.width() * 0.74, base_y),
+    ];
+    painter.add(egui::Shape::convex_polygon(front_peak, hill_front, egui::Stroke::NONE));
 }
 
 fn paint_video_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink(1.5);
-    let rad = (r.height() * 0.18).clamp(2.5, 5.0);
+    let r = rect.shrink(1.4);
+    let rad = (r.height() * 0.18).clamp(2.5, 5.5);
     let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32);
     painter.rect_filled(r, rad, fill);
     painter.rect_stroke(r, rad, egui::Stroke::new(1.5, color), egui::StrokeKind::Inside);
+
+    // Subtle film-strip sprocket marks on larger icons
+    if r.height() >= 18.0 {
+        let dot_col = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 140);
+        for frac in [0.25, 0.50, 0.75] {
+            let y = r.min.y + r.height() * frac;
+            painter.circle_filled(egui::pos2(r.min.x + r.width() * 0.13, y), 1.05, dot_col);
+            painter.circle_filled(egui::pos2(r.max.x - r.width() * 0.13, y), 1.05, dot_col);
+        }
+    }
+
     let c = r.center();
     let s = r.height() * 0.24;
     let pts = vec![
-        egui::pos2(c.x - s * 0.62, c.y - s),
-        egui::pos2(c.x - s * 0.62, c.y + s),
-        egui::pos2(c.x + s * 1.08, c.y),
+        egui::pos2(c.x - s * 0.58, c.y - s),
+        egui::pos2(c.x - s * 0.58, c.y + s),
+        egui::pos2(c.x + s * 1.06, c.y),
     ];
     painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }
 
 fn paint_audio_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink(2.0);
-    let stroke = egui::Stroke::new(1.6, color);
+    let outer = rect.shrink(1.4);
+    let rad = (outer.height() * 0.22).clamp(3.0, 6.0);
+    painter.rect_filled(
+        outer,
+        rad,
+        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
+    );
+    painter.rect_stroke(
+        outer,
+        rad,
+        egui::Stroke::new(1.3, egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150)),
+        egui::StrokeKind::Inside,
+    );
+
+    let r = outer.shrink(outer.width() * 0.14);
+    let stroke = egui::Stroke::new((r.height() * 0.11).clamp(1.4, 2.0), color);
     let x1 = r.min.x + r.width() * 0.34;
-    let x2 = r.min.x + r.width() * 0.74;
-    let top_y1 = r.min.y + r.height() * 0.22;
-    let top_y2 = r.min.y + r.height() * 0.14;
-    let bot_y1 = r.max.y - r.height() * 0.22;
-    let bot_y2 = r.max.y - r.height() * 0.28;
+    let x2 = r.min.x + r.width() * 0.78;
+    let top_y1 = r.min.y + r.height() * 0.20;
+    let top_y2 = r.min.y + r.height() * 0.08;
+    let bot_y1 = r.max.y - r.height() * 0.18;
+    let bot_y2 = r.max.y - r.height() * 0.26;
     painter.line_segment([egui::pos2(x1, bot_y1), egui::pos2(x1, top_y1)], stroke);
     painter.line_segment([egui::pos2(x2, bot_y2), egui::pos2(x2, top_y2)], stroke);
     painter.line_segment(
         [egui::pos2(x1, top_y1), egui::pos2(x2, top_y2)],
-        egui::Stroke::new(2.2, color),
+        egui::Stroke::new((r.height() * 0.16).clamp(1.9, 2.8), color),
     );
-    let rad = (r.width() * 0.14).max(1.9);
-    painter.circle_filled(egui::pos2(x1 - rad * 0.45, bot_y1), rad, color);
-    painter.circle_filled(egui::pos2(x2 - rad * 0.45, bot_y2), rad, color);
+    let head_r = (r.width() * 0.16).max(1.8);
+    painter.circle_filled(egui::pos2(x1 - head_r * 0.45, bot_y1), head_r, color);
+    painter.circle_filled(egui::pos2(x2 - head_r * 0.45, bot_y2), head_r, color);
 }
 
-fn paint_code_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink(2.0);
-    let stroke = egui::Stroke::new(1.75, color);
+fn paint_code_glyph(painter: &egui::Painter, r: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new((r.height() * 0.12).clamp(1.45, 2.1), color);
     let cy = r.center().y;
-    let h = r.height() * 0.27;
+    let h = r.height() * 0.26;
     painter.add(egui::Shape::line(
         vec![
-            egui::pos2(r.min.x + r.width() * 0.36, cy - h),
-            egui::pos2(r.min.x + r.width() * 0.10, cy),
-            egui::pos2(r.min.x + r.width() * 0.36, cy + h),
+            egui::pos2(r.min.x + r.width() * 0.34, cy - h),
+            egui::pos2(r.min.x + r.width() * 0.08, cy),
+            egui::pos2(r.min.x + r.width() * 0.34, cy + h),
         ],
         stroke,
     ));
     painter.add(egui::Shape::line(
         vec![
-            egui::pos2(r.max.x - r.width() * 0.36, cy - h),
-            egui::pos2(r.max.x - r.width() * 0.10, cy),
-            egui::pos2(r.max.x - r.width() * 0.36, cy + h),
+            egui::pos2(r.max.x - r.width() * 0.34, cy - h),
+            egui::pos2(r.max.x - r.width() * 0.08, cy),
+            egui::pos2(r.max.x - r.width() * 0.34, cy + h),
         ],
         stroke,
     ));
     painter.line_segment(
         [
-            egui::pos2(r.center().x + r.width() * 0.08, cy - h * 1.15),
-            egui::pos2(r.center().x - r.width() * 0.08, cy + h * 1.15),
+            egui::pos2(r.center().x + r.width() * 0.08, cy - h * 1.12),
+            egui::pos2(r.center().x - r.width() * 0.08, cy + h * 1.12),
         ],
-        egui::Stroke::new(1.5, color),
+        egui::Stroke::new((r.height() * 0.10).clamp(1.3, 1.85), color),
     );
+}
+
+fn paint_code_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let r = rect.shrink2(egui::vec2(rect.width() * 0.12, rect.height() * 0.07));
+    paint_document_sheet(painter, r, color, 28);
+    let inner = egui::Rect::from_center_size(
+        egui::pos2(r.center().x, r.min.y + r.height() * 0.60),
+        egui::vec2(r.width() * 0.72, r.height() * 0.50),
+    );
+    paint_code_glyph(painter, inner, color);
 }
 
 fn paint_pdf_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink2(egui::vec2(rect.width() * 0.12, rect.height() * 0.08));
-    let rad = (r.height() * 0.15).clamp(2.0, 4.5);
-    let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 40);
-    painter.rect_filled(r, rad, fill);
-    painter.rect_stroke(r, rad, egui::Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    let r = rect.shrink2(egui::vec2(rect.width() * 0.13, rect.height() * 0.07));
+    paint_document_sheet(painter, r, color, 36);
     let band = egui::Rect::from_min_max(
-        egui::pos2(r.min.x, r.center().y - r.height() * 0.14),
-        egui::pos2(r.max.x, r.center().y + r.height() * 0.18),
+        egui::pos2(r.min.x + r.width() * 0.08, r.min.y + r.height() * 0.48),
+        egui::pos2(r.max.x - r.width() * 0.08, r.min.y + r.height() * 0.74),
     );
-    painter.rect_filled(band, 1.5, color);
+    painter.rect_filled(band, (band.height() * 0.35).max(1.8), color);
 }
 
 fn paint_archive_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink(1.5);
-    let rad = (r.height() * 0.18).clamp(2.5, 5.0);
+    let r = rect.shrink(1.4);
+    let rad = (r.height() * 0.18).clamp(2.5, 5.5);
     let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34);
+    let lid_fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 68);
     painter.rect_filled(r, rad, fill);
+    // Top package lid strip
+    let lid = egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, r.min.y + r.height() * 0.28));
+    painter.rect_filled(
+        lid,
+        egui::CornerRadius {
+            nw: rad.round().clamp(1.0, 255.0) as u8,
+            ne: rad.round().clamp(1.0, 255.0) as u8,
+            sw: 0,
+            se: 0,
+        },
+        lid_fill,
+    );
     painter.rect_stroke(r, rad, egui::Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    painter.line_segment(
+        [egui::pos2(r.min.x, lid.max.y), egui::pos2(r.max.x, lid.max.y)],
+        egui::Stroke::new(1.2, color),
+    );
     let cx = r.center().x;
-    for step in 0..4 {
-        let y = r.min.y + r.height() * (0.20 + step as f32 * 0.18);
+    for step in 0..3 {
+        let y = lid.max.y + (r.max.y - lid.max.y) * (0.26 + step as f32 * 0.24);
         let offset = if step % 2 == 0 { -1.3 } else { 1.3 };
         painter.line_segment(
             [egui::pos2(cx + offset - 1.3, y), egui::pos2(cx + offset + 1.3, y)],
@@ -488,22 +844,41 @@ fn paint_archive_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Co
 }
 
 fn paint_exec_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink(1.5);
-    let rad = (r.height() * 0.18).clamp(2.5, 5.0);
-    painter.rect_stroke(r, rad, egui::Stroke::new(1.6, color), egui::StrokeKind::Inside);
-    let stroke = egui::Stroke::new(1.65, color);
+    let r = rect.shrink(1.4);
+    let rad = (r.height() * 0.18).clamp(2.5, 5.5);
+    let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26);
+    painter.rect_filled(r, rad, fill);
+    // Subtle app/terminal header bar
+    let bar_h = r.height() * 0.24;
+    let bar = egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, r.min.y + bar_h));
+    painter.rect_filled(
+        bar,
+        egui::CornerRadius {
+            nw: rad.round().clamp(1.0, 255.0) as u8,
+            ne: rad.round().clamp(1.0, 255.0) as u8,
+            sw: 0,
+            se: 0,
+        },
+        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 56),
+    );
+    painter.rect_stroke(r, rad, egui::Stroke::new(1.55, color), egui::StrokeKind::Inside);
+
+    let body_top = bar.max.y;
+    let body_h = r.max.y - body_top;
+    let cy = body_top + body_h * 0.52;
+    let stroke = egui::Stroke::new((r.height() * 0.10).clamp(1.45, 1.9), color);
     painter.add(egui::Shape::line(
         vec![
-            egui::pos2(r.min.x + r.width() * 0.22, r.min.y + r.height() * 0.32),
-            egui::pos2(r.min.x + r.width() * 0.46, r.center().y),
-            egui::pos2(r.min.x + r.width() * 0.22, r.max.y - r.height() * 0.32),
+            egui::pos2(r.min.x + r.width() * 0.22, cy - body_h * 0.24),
+            egui::pos2(r.min.x + r.width() * 0.44, cy),
+            egui::pos2(r.min.x + r.width() * 0.22, cy + body_h * 0.24),
         ],
         stroke,
     ));
     painter.line_segment(
         [
-            egui::pos2(r.min.x + r.width() * 0.54, r.max.y - r.height() * 0.30),
-            egui::pos2(r.max.x - r.width() * 0.20, r.max.y - r.height() * 0.30),
+            egui::pos2(r.min.x + r.width() * 0.52, cy + body_h * 0.22),
+            egui::pos2(r.max.x - r.width() * 0.20, cy + body_h * 0.22),
         ],
         stroke,
     );
@@ -667,13 +1042,73 @@ pub fn paint_ui_icon(
             );
             painter.rect_stroke(bin, 2.0, stroke, egui::StrokeKind::Inside);
         }
-        UiIcon::Drive | UiIcon::Usb => {
-            let box_r = egui::Rect::from_min_max(
-                egui::pos2(r.min.x, r.min.y + r.height() * 0.18),
-                egui::pos2(r.max.x, r.max.y - r.height() * 0.18),
+        UiIcon::Drive => {
+            // Modern Material 3 SSD / hard drive chassis with angled top deck + front bezel + LED
+            let deck = egui::Rect::from_min_max(
+                egui::pos2(r.min.x + r.width() * 0.06, r.min.y + r.height() * 0.12),
+                egui::pos2(r.max.x - r.width() * 0.06, r.max.y - r.height() * 0.10),
             );
-            painter.rect_stroke(box_r, rad_box, stroke, egui::StrokeKind::Inside);
-            painter.circle_filled(egui::pos2(box_r.max.x - 3.6, box_r.center().y), 1.5, color);
+            let bezel_y = deck.min.y + deck.height() * 0.56;
+            let bezel = egui::Rect::from_min_max(
+                egui::pos2(deck.min.x, bezel_y),
+                deck.max,
+            );
+            painter.rect_filled(
+                deck,
+                rad_box,
+                egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24),
+            );
+            painter.rect_filled(
+                bezel,
+                egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: rad_box.round().clamp(1.0, 255.0) as u8,
+                    se: rad_box.round().clamp(1.0, 255.0) as u8,
+                },
+                egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 44),
+            );
+            painter.rect_stroke(deck, rad_box, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [egui::pos2(deck.min.x, bezel_y), egui::pos2(deck.max.x, bezel_y)],
+                thin_stroke,
+            );
+            // Drive bay slot line on left + status LED on right
+            let led_y = bezel.center().y;
+            painter.line_segment(
+                [
+                    egui::pos2(deck.min.x + deck.width() * 0.18, led_y),
+                    egui::pos2(deck.min.x + deck.width() * 0.48, led_y),
+                ],
+                thin_stroke,
+            );
+            painter.circle_filled(
+                egui::pos2(deck.max.x - deck.width() * 0.20, led_y),
+                (deck.height() * 0.11).clamp(1.3, 2.2),
+                color,
+            );
+        }
+        UiIcon::Usb => {
+            // Modern Material 3 USB flash drive: top connector plug + rounded body
+            let plug = egui::Rect::from_min_max(
+                egui::pos2(c.x - r.width() * 0.22, r.min.y),
+                egui::pos2(c.x + r.width() * 0.22, r.min.y + r.height() * 0.32),
+            );
+            let body = egui::Rect::from_min_max(
+                egui::pos2(c.x - r.width() * 0.32, plug.max.y),
+                egui::pos2(c.x + r.width() * 0.32, r.max.y),
+            );
+            painter.rect_stroke(plug, 1.5, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(
+                body,
+                rad_box,
+                egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30),
+            );
+            painter.rect_stroke(body, rad_box, stroke, egui::StrokeKind::Inside);
+            // Two subtle connector pin dots
+            let py = plug.center().y;
+            painter.circle_filled(egui::pos2(c.x - plug.width() * 0.20, py), 0.9, color);
+            painter.circle_filled(egui::pos2(c.x + plug.width() * 0.20, py), 0.9, color);
         }
         UiIcon::Bookmark => {
             let b = egui::Rect::from_min_max(
@@ -1421,7 +1856,7 @@ pub fn paint_ui_icon(
             painter.line_segment([egui::pos2(pc.x - arm, pc.y), egui::pos2(pc.x + arm, pc.y)], thin_stroke);
             painter.line_segment([egui::pos2(pc.x, pc.y - arm), egui::pos2(pc.x, pc.y + arm)], thin_stroke);
         }
-        UiIcon::Properties => {
+        UiIcon::Properties | UiIcon::Info => {
             // Info circle with dot and stem
             let rad = r.width().min(r.height()) * 0.46;
             painter.circle_stroke(c, rad, stroke);
@@ -1434,6 +1869,120 @@ pub fn paint_ui_icon(
                 [egui::pos2(c.x, c.y - rad * 0.10), egui::pos2(c.x, c.y + rad * 0.48)],
                 stroke,
             );
+        }
+        UiIcon::OpenFile => {
+            // Clean Material "open / enter" icon: right-side frame + crisp arrow entering right
+            let frame_x = r.min.x + r.width() * 0.42;
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(frame_x, r.min.y + r.height() * 0.08),
+                    egui::pos2(r.max.x - r.width() * 0.04, r.min.y + r.height() * 0.08),
+                    egui::pos2(r.max.x - r.width() * 0.04, r.max.y - r.height() * 0.08),
+                    egui::pos2(frame_x, r.max.y - r.height() * 0.08),
+                ],
+                stroke,
+            ));
+            let tip_x = r.min.x + r.width() * 0.72;
+            painter.line_segment([egui::pos2(r.min.x, c.y), egui::pos2(tip_x, c.y)], stroke);
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(tip_x - r.width() * 0.24, c.y - r.height() * 0.24),
+                    egui::pos2(tip_x, c.y),
+                    egui::pos2(tip_x - r.width() * 0.24, c.y + r.height() * 0.24),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::Link => {
+            // Crisp diagonal chain link icon for Create Symlink / Paste as Symlink
+            let seg = r.width().min(r.height()) * 0.22;
+            let top_right = egui::pos2(c.x + seg * 0.85, c.y - seg * 0.85);
+            let bot_left = egui::pos2(c.x - seg * 0.85, c.y + seg * 0.85);
+            // Upper-right link arc
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x - seg * 0.10, c.y - seg * 1.15),
+                    egui::pos2(top_right.x, r.min.y + r.height() * 0.08),
+                    egui::pos2(r.max.x - r.width() * 0.08, top_right.y),
+                    egui::pos2(c.x + seg * 1.15, c.y + seg * 0.10),
+                ],
+                stroke,
+            ));
+            // Lower-left link arc
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x + seg * 0.10, c.y + seg * 1.15),
+                    egui::pos2(bot_left.x, r.max.y - r.height() * 0.08),
+                    egui::pos2(r.min.x + r.width() * 0.08, bot_left.y),
+                    egui::pos2(c.x - seg * 1.15, c.y - seg * 0.10),
+                ],
+                stroke,
+            ));
+            // Center interlocking bridge bar
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - seg * 0.62, c.y + seg * 0.62),
+                    egui::pos2(c.x + seg * 0.62, c.y - seg * 0.62),
+                ],
+                stroke,
+            );
+        }
+        UiIcon::Shield => {
+            // Material security/permissions shield with centered keyhole dot & stem
+            let pts = vec![
+                egui::pos2(c.x, r.min.y),
+                egui::pos2(r.max.x - r.width() * 0.08, r.min.y + r.height() * 0.16),
+                egui::pos2(r.max.x - r.width() * 0.12, c.y + r.height() * 0.10),
+                egui::pos2(c.x, r.max.y),
+                egui::pos2(r.min.x + r.width() * 0.12, c.y + r.height() * 0.10),
+                egui::pos2(r.min.x + r.width() * 0.08, r.min.y + r.height() * 0.16),
+                egui::pos2(c.x, r.min.y),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+            let key_c = egui::pos2(c.x, c.y - r.height() * 0.04);
+            painter.circle_filled(key_c, (r.width() * 0.11).max(1.5), color);
+            painter.line_segment(
+                [key_c, egui::pos2(c.x, c.y + r.height() * 0.22)],
+                stroke,
+            );
+        }
+        UiIcon::SelectAll => {
+            // Material select_all: 4 crisp corner brackets + filled inner square
+            let arm = r.width().min(r.height()) * 0.24;
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x, r.min.y + arm),
+                    r.left_top(),
+                    egui::pos2(r.min.x + arm, r.min.y),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.max.x - arm, r.min.y),
+                    r.right_top(),
+                    egui::pos2(r.max.x, r.min.y + arm),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x, r.max.y - arm),
+                    r.left_bottom(),
+                    egui::pos2(r.min.x + arm, r.max.y),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.max.x - arm, r.max.y),
+                    r.right_bottom(),
+                    egui::pos2(r.max.x, r.max.y - arm),
+                ],
+                stroke,
+            ));
+            let inner = egui::Rect::from_center_size(c, egui::vec2(r.width() * 0.42, r.height() * 0.42));
+            painter.rect_filled(inner, 1.5, color);
         }
     }
 }
@@ -1627,12 +2176,58 @@ mod tests {
             UiIcon::Videos,
             UiIcon::FolderNew,
             UiIcon::Properties,
+            UiIcon::OpenFile,
+            UiIcon::Link,
+            UiIcon::Info,
+            UiIcon::Shield,
+            UiIcon::SelectAll,
         ];
-        assert_eq!(icons.len(), 56);
+        assert_eq!(icons.len(), 61);
         for i in 0..icons.len() {
             for j in (i + 1)..icons.len() {
                 assert_ne!(icons[i], icons[j]);
             }
         }
+    }
+
+    #[test]
+    fn folder_emblem_recognition_and_painting_smoke() {
+        assert_eq!(folder_emblem_for_path(Path::new("/home/u/Desktop")), Some(FolderEmblem::Desktop));
+        assert_eq!(folder_emblem_for_path(Path::new("/home/u/Documents")), Some(FolderEmblem::Documents));
+        assert_eq!(folder_emblem_for_path(Path::new("/home/u/Downloads")), Some(FolderEmblem::Downloads));
+        assert_eq!(folder_emblem_for_path(Path::new("/home/u/Pictures")), Some(FolderEmblem::Pictures));
+        assert_eq!(folder_emblem_for_path(Path::new("/home/u/Music")), Some(FolderEmblem::Music));
+        assert_eq!(folder_emblem_for_path(Path::new("/home/u/Videos")), Some(FolderEmblem::Videos));
+        assert_eq!(folder_emblem_for_path(Path::new("/home/u/Projects")), Some(FolderEmblem::Code));
+        assert_eq!(folder_emblem_for_path(Path::new("/repo/.git")), Some(FolderEmblem::Git));
+        assert_eq!(folder_emblem_for_path(Path::new("/home/u/RandomFolder")), None);
+
+        // Smoke-render all new icons and folder/file painters without panicking.
+        let ctx = egui::Context::default();
+        let pal = theme::palette(ThemeId::Obsidian);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(64.0, 64.0));
+            for name in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Projects", ".git", "Plain"] {
+                paint_folder_icon(ui.painter(), rect, Path::new(name), pal.folder_color);
+                paint_grid_vector_icon(ui.painter(), rect, Path::new(name), true, false, 0o755, &pal);
+            }
+            for sample in ["a.rs", "b.png", "c.mp4", "d.mp3", "e.pdf", "f.zip", "g.md", "bin_app"] {
+                let mode = if sample == "bin_app" { 0o755 } else { 0o644 };
+                paint_entry_icon(ui.painter(), rect, Path::new(sample), false, true, mode, &pal);
+                paint_grid_vector_icon(ui.painter(), rect, Path::new(sample), false, false, mode, &pal);
+            }
+            for ic in [
+                UiIcon::OpenFile,
+                UiIcon::Link,
+                UiIcon::Info,
+                UiIcon::Shield,
+                UiIcon::SelectAll,
+                UiIcon::Drive,
+                UiIcon::Usb,
+            ] {
+                paint_ui_icon(ui.painter(), rect, ic, pal.accent);
+            }
+        });
+        out.textures_delta.clear();
     }
 }

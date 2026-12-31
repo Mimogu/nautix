@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -49,7 +48,7 @@ pub fn list_templates_in(dir: &Path) -> Vec<FileTemplate> {
         });
     }
 
-    templates.sort_by(|a, b| natural_cmp_ci(&a.name, &b.name).then_with(|| a.name.cmp(&b.name)));
+    templates.sort_by(|a, b| crate::fs_ops::compare_natural_ci(&a.name, &b.name));
     templates
 }
 
@@ -107,60 +106,6 @@ pub fn save_as_template(src_file: &Path, templates_root: &Path) -> Result<PathBu
     fs::copy(src_file, &dest)
         .map_err(|e| format!("Failed to save template '{}': {e}", file_name))?;
     Ok(dest)
-}
-
-fn natural_cmp_ci(a: &str, b: &str) -> Ordering {
-    let mut ia = a.chars().peekable();
-    let mut ib = b.chars().peekable();
-
-    loop {
-        match (ia.peek(), ib.peek()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(&ca), Some(&cb)) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    let mut na = String::new();
-                    while let Some(&c) = ia.peek() {
-                        if c.is_ascii_digit() {
-                            na.push(c);
-                            ia.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    let mut nb = String::new();
-                    while let Some(&c) = ib.peek() {
-                        if c.is_ascii_digit() {
-                            nb.push(c);
-                            ib.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    let ta = na.trim_start_matches('0');
-                    let tb = nb.trim_start_matches('0');
-                    let ord = ta
-                        .len()
-                        .cmp(&tb.len())
-                        .then_with(|| ta.cmp(tb))
-                        .then_with(|| na.len().cmp(&nb.len()));
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                } else {
-                    let la = ca.to_ascii_lowercase();
-                    let lb = cb.to_ascii_lowercase();
-                    ia.next();
-                    ib.next();
-                    let ord = la.cmp(&lb);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

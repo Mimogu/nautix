@@ -21,16 +21,21 @@ async fn connect_udisks() -> Option<UDisksHandle> {
     Some(UDisksHandle { conn, client })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DriveEntry {
     pub object_path: Option<String>,
     pub drive_object_path: Option<String>,
     pub label: String,
     pub device: String,
     pub fs_type: String,
+    pub mount_options: String,
+    pub model: Option<String>,
+    pub uuid: Option<String>,
     pub size: u64,
     pub mount_point: Option<PathBuf>,
     pub disk_space: Option<fs_ops::DiskSpace>,
+    pub inodes_total: Option<u64>,
+    pub inodes_free: Option<u64>,
     pub removable: bool,
     pub can_power_off: bool,
     pub read_only: bool,
@@ -351,24 +356,133 @@ fn scan_drives(udisks: Option<&UDisksHandle>) -> Vec<DriveEntry> {
         .map(|(label, path)| {
             let is_root = path.as_os_str() == "/";
             let disk_space = fs_ops::disk_space_for_path(&path);
-            DriveEntry {
+            let mut entry = DriveEntry {
                 object_path: None,
                 drive_object_path: None,
                 label,
                 device: String::new(),
                 fs_type: String::new(),
+                mount_options: String::new(),
+                model: None,
+                uuid: None,
                 size: disk_space.map(|d| d.total_bytes).unwrap_or(0),
                 mount_point: Some(path),
                 disk_space,
+                inodes_total: None,
+                inodes_free: None,
                 removable: false,
                 can_power_off: false,
                 read_only: false,
                 is_root,
-            }
+            };
+            enrich_drive_from_mount(&mut entry);
+            entry
         })
         .collect();
     sort_drives(&mut drives);
     drives
+}
+
+fn format_vendor_model(vendor: &str, model: &str) -> Option<String> {
+    let v = vendor.trim();
+    let m = model.trim();
+    match (v.is_empty(), m.is_empty()) {
+        (true, true) => None,
+        (true, false) => Some(m.to_owned()),
+        (false, true) => Some(v.to_owned()),
+        (false, false) => {
+            if v.eq_ignore_ascii_case("ata")
+                || m.to_ascii_lowercase().starts_with(&v.to_ascii_lowercase())
+            {
+                Some(m.to_owned())
+            } else {
+                Some(format!("{v} {m}"))
+            }
+        }
+    }
+}
+
+fn base_block_device_name(device: &str) -> Option<String> {
+    let canonical = std::fs::canonicalize(device).unwrap_or_else(|_| PathBuf::from(device));
+    let name = canonical.file_name()?.to_str()?;
+    if name.is_empty() {
+        return None;
+    }
+    if Path::new("/sys/block").join(name).exists() {
+        return Some(name.to_owned());
+    }
+    if let Some((prefix, digits)) = name.rsplit_once('p')
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && prefix.as_bytes().last().is_some_and(u8::is_ascii_digit)
+    {
+        return Some(prefix.to_owned());
+    }
+    let stripped = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    if !stripped.is_empty() && stripped.len() < name.len() {
+        return Some(stripped.to_owned());
+    }
+    Some(name.to_owned())
+}
+
+fn read_sysfs_drive_model(device: &str) -> Option<String> {
+    let base = base_block_device_name(device)?;
+    let sys_dev = Path::new("/sys/block").join(base).join("device");
+    let vendor = std::fs::read_to_string(sys_dev.join("vendor")).unwrap_or_default();
+    let model = std::fs::read_to_string(sys_dev.join("model")).unwrap_or_default();
+    format_vendor_model(&vendor, &model)
+}
+
+fn lookup_uuid_for_device(device: &str) -> Option<String> {
+    let target = std::fs::canonicalize(device).ok()?;
+    let entries = std::fs::read_dir("/dev/disk/by-uuid").ok()?;
+    for entry in entries.flatten() {
+        let link = entry.path();
+        if std::fs::canonicalize(&link).ok().as_ref() == Some(&target) {
+            let uuid = entry.file_name().to_string_lossy().into_owned();
+            if !uuid.is_empty() {
+                return Some(uuid);
+            }
+        }
+    }
+    None
+}
+
+fn enrich_drive_from_mount(drive: &mut DriveEntry) {
+    if let Some(mp) = drive.mount_point.as_deref()
+        && let Some(info) = fs_ops::inspect_mount_storage(mp)
+    {
+        if drive.device.is_empty() {
+            drive.device = info.device;
+        }
+        if drive.fs_type.is_empty() {
+            drive.fs_type = info.fs_type;
+        }
+        drive.mount_options = info.mount_options;
+        drive.read_only = drive.read_only || info.read_only;
+        if drive.disk_space.is_none() && info.total_bytes > 0 {
+            drive.disk_space = Some(fs_ops::DiskSpace {
+                total_bytes: info.total_bytes,
+                available_bytes: info.avail_bytes,
+            });
+        }
+        if drive.size == 0 {
+            drive.size = info.total_bytes;
+        }
+        if info.inodes_total > 0 {
+            drive.inodes_total = Some(info.inodes_total);
+            drive.inodes_free = Some(info.inodes_free);
+        }
+    }
+
+    if !drive.device.is_empty() {
+        if drive.model.is_none() {
+            drive.model = read_sysfs_drive_model(&drive.device);
+        }
+        if drive.uuid.is_none() {
+            drive.uuid = lookup_uuid_for_device(&drive.device);
+        }
+    }
 }
 
 fn should_skip_device(device: &str, size: u64) -> bool {
@@ -424,7 +538,7 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
 
     let mut drives = Vec::new();
     let mut has_root = false;
-    let mut drive_info_cache: HashMap<String, (bool, bool)> = HashMap::new();
+    let mut drive_info_cache: HashMap<String, (bool, bool, Option<String>)> = HashMap::new();
 
     for (obj_path, interfaces) in objects {
         if !interfaces.contains_key("org.freedesktop.UDisks2.Filesystem")
@@ -480,12 +594,18 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
         let id_label = block.id_label().await.unwrap_or_default();
         let hint_name = block.hint_name().await.unwrap_or_default();
         let read_only = block.read_only().await.unwrap_or(false);
+        let uuid = block
+            .id_uuid()
+            .await
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
 
-        let (drive_object_path, removable, can_power_off) = match block.drive().await {
+        let (drive_object_path, removable, can_power_off, model) = match block.drive().await {
             Ok(drive_path) if drive_path.as_str() != "/" => {
                 let key = drive_path.as_str().to_owned();
-                let (is_rem, can_po) = if let Some(&cached) = drive_info_cache.get(&key) {
-                    cached
+                let (is_rem, can_po, drv_model) = if let Some(cached) = drive_info_cache.get(&key) {
+                    cached.clone()
                 } else {
                     let info = match udisks2::drive::DriveProxy::builder(conn)
                         .path(drive_path)
@@ -495,16 +615,18 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
                         Ok(drive) => {
                             let rem = drive.removable().await.unwrap_or(false);
                             let po = drive.can_power_off().await.unwrap_or(false);
-                            (rem, po)
+                            let vendor = drive.vendor().await.unwrap_or_default();
+                            let model = drive.model().await.unwrap_or_default();
+                            (rem, po, format_vendor_model(&vendor, &model))
                         }
-                        Err(_) => (false, false),
+                        Err(_) => (false, false, None),
                     };
-                    drive_info_cache.insert(key.clone(), info);
+                    drive_info_cache.insert(key.clone(), info.clone());
                     info
                 };
-                (Some(key), is_rem, can_po)
+                (Some(key), is_rem, can_po, drv_model)
             }
-            _ => (None, false, false),
+            _ => (None, false, false, None),
         };
 
         let label = if is_root {
@@ -527,42 +649,53 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
             .as_deref()
             .and_then(fs_ops::disk_space_for_path);
 
-        drives.push(DriveEntry {
+        let mut entry = DriveEntry {
             object_path: Some(obj_path.as_str().to_owned()),
             drive_object_path,
             label,
             device,
             fs_type,
+            mount_options: String::new(),
+            model,
+            uuid,
             size,
             mount_point,
             disk_space,
+            inodes_total: None,
+            inodes_free: None,
             removable,
             can_power_off,
             read_only,
             is_root,
-        });
+        };
+        enrich_drive_from_mount(&mut entry);
+        drives.push(entry);
     }
 
     if !has_root {
         let root_path = PathBuf::from("/");
         let disk_space = fs_ops::disk_space_for_path(&root_path);
-        drives.insert(
-            0,
-            DriveEntry {
-                object_path: None,
-                drive_object_path: None,
-                label: "Root (/)".to_owned(),
-                device: String::new(),
-                fs_type: String::new(),
-                size: disk_space.map(|d| d.total_bytes).unwrap_or(0),
-                mount_point: Some(root_path),
-                disk_space,
-                removable: false,
-                can_power_off: false,
-                read_only: false,
-                is_root: true,
-            },
-        );
+        let mut root_entry = DriveEntry {
+            object_path: None,
+            drive_object_path: None,
+            label: "Root (/)".to_owned(),
+            device: String::new(),
+            fs_type: String::new(),
+            mount_options: String::new(),
+            model: None,
+            uuid: None,
+            size: disk_space.map(|d| d.total_bytes).unwrap_or(0),
+            mount_point: Some(root_path),
+            disk_space,
+            inodes_total: None,
+            inodes_free: None,
+            removable: false,
+            can_power_off: false,
+            read_only: false,
+            is_root: true,
+        };
+        enrich_drive_from_mount(&mut root_entry);
+        drives.insert(0, root_entry);
     }
 
     sort_drives(&mut drives);
@@ -1222,13 +1355,60 @@ mod tests {
             label: label.to_owned(),
             device: format!("/dev/{label}"),
             fs_type: "ext4".to_owned(),
+            mount_options: "rw,relatime".to_owned(),
+            model: None,
+            uuid: None,
             size: 1_000_000,
             mount_point: mounted.then(|| PathBuf::from(format!("/run/media/u/{label}"))),
             disk_space: None,
+            inodes_total: None,
+            inodes_free: None,
             removable,
             can_power_off: removable,
             read_only: false,
             is_root,
+        }
+    }
+
+    #[test]
+    fn enriches_drive_entry_from_mount_and_formats_vendor_model() {
+        assert_eq!(
+            format_vendor_model("ATA     ", "Samsung SSD 870  "),
+            Some("Samsung SSD 870".to_owned())
+        );
+        assert_eq!(
+            format_vendor_model("SanDisk", "Ultra Fit"),
+            Some("SanDisk Ultra Fit".to_owned())
+        );
+        assert_eq!(
+            format_vendor_model("Samsung", "Samsung 990 PRO"),
+            Some("Samsung 990 PRO".to_owned())
+        );
+        assert_eq!(format_vendor_model("  ", ""), None);
+
+        assert_eq!(base_block_device_name("/dev/sda2").as_deref(), Some("sda"));
+        assert_eq!(
+            base_block_device_name("/dev/nvme0n1p2").as_deref(),
+            Some("nvme0n1")
+        );
+        assert_eq!(
+            base_block_device_name("/dev/mmcblk0p1").as_deref(),
+            Some("mmcblk0")
+        );
+
+        let mut root = DriveEntry {
+            label: "Root (/)".to_owned(),
+            mount_point: Some(PathBuf::from("/")),
+            is_root: true,
+            ..DriveEntry::default()
+        };
+        enrich_drive_from_mount(&mut root);
+        assert!(!root.device.is_empty());
+        assert!(!root.fs_type.is_empty());
+        assert!(!root.mount_options.is_empty());
+        assert!(root.disk_space.is_some());
+        if let (Some(total), Some(free)) = (root.inodes_total, root.inodes_free) {
+            assert!(total > 0 && free <= total);
         }
     }
 

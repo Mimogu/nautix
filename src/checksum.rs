@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -70,6 +70,28 @@ pub fn compute_all_hashes(path: &Path) -> Result<MultiHash, String> {
         sha256: sha256.finalize_hex(),
         sha512: sha512.finalize_hex(),
     })
+}
+
+/// Computes the lowercase hex SHA-256 digest of an in-memory byte slice.
+pub fn sha256_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+/// Computes the lowercase hex SHA-256 digest of a file using streaming I/O.
+pub fn sha256_file_io(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut sha256 = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha256.update(&buf[..n]);
+    }
+    Ok(sha256.finalize_hex())
 }
 
 fn compute_sha256_only(path: &Path) -> Result<String, String> {

@@ -2,6 +2,22 @@
 
 Test only in a fresh disposable directory and isolated user profile. Names below are relative to that directory. Keep the existing data set for inspection after a failure. These are release criteria, not promises about the current binary.
 
+## Material 3 overhaul, rich Properties/Disk Info, location autocomplete & dead-code cleanup · 31 December 2026
+
+Environment: Linux, `env -i` isolated temporary `HOME`, `TMPDIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, with `DISPLAY`, `WAYLAND_DISPLAY`, and `DBUS_SESSION_BUS_ADDRESS` unset for headless checks (`CARGO_HOME`/`RUSTUP_HOME` pointed at local offline cache), plus real rendered PNG visual verification under Xvfb (`1280×800` and `840×560`).
+
+Commands and results:
+- `cargo clippy --offline --locked --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+- `RUSTFLAGS="-D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code" cargo check --offline --locked --all-targets`: **0 warnings, 0 errors** (zero `#[allow(dead_code)]` across `src/`).
+- `cargo test --offline --locked -- --test-threads=2`: **234 passed, 0 failed, 0 ignored** (up from 225; +9 new Material 3, icon, theme, metadata, storage, location-autocomplete, Properties/DriveProperties, and compact context-menu regression tests; stabilized `safe07` cancellation with synchronous `TransferHooks::on_progress`).
+- `cargo build --offline --locked --release`: **PASS** (`target/release/rust-fm`, 0 warnings, zero new `Cargo.toml`/`Cargo.lock` dependencies).
+- Real Xvfb PNG visual audit across **8 Material 3 rendered views** (`01_m3_context_menu_compact`, `02_m3_properties_audio`, `02b_m3_properties_details_perms`, `03_m3_drive_card_and_disk_info`, `04_m3_location_autocomplete`, `05_m3_modern_folders_and_preview`, `06_m3_settings_cards`, `07_m3_daylight_modern`): **8/8 visually verified pixel-clean** after fixing atomic `m3_chip` wrapping, `Disk Info`/`Properties` vertical fit, and Preview Inspector `Type:` consistency caught in Pass 1.
+
+Verified cleanup & feature additions:
+- **Dead-code, duplicate & backup hygiene**: Removed leftover `.zenith-swarm/` directory and `/.zenith-swarm/` `.gitignore` entry; verified zero stray/backup files; consolidated duplicated `Sha256`, `shell_quote`, `percent_decode`, `glob_matches_ci`, `natural_cmp_ci`, `is_image_extension`, and `format_video_duration`; removed dead `compress_to_tar_gz`, unused `portals.rs` `ask == false` branches, and redundant `FmPrefs::{grid_mode, thumb_size}` struct fields (preserving INI backward compatibility).
+- **Compact 100%-icon context menus (`app.rs`, `icons.rs`)**: Entry/Empty-Space menus bounded to `246–280px` with 100% vector icons across every row (`Open` -> `UiIcon::OpenFile`, `Create Symlink…` / `Paste as Symlink` -> `UiIcon::Link`, `Select All`/`Pattern`/`Invert` -> `UiIcon::SelectAll`, Drive `Disk Info…` -> `UiIcon::Info`, plus full icon Sidebar menus).
+- **Material 3 Properties, Disk Info, Sidebar Drives, Preview Inspector & Settings (`app.rs`, `theme.rs`, `fs_ops.rs`, `drives.rs`, `preview.rs`, `thumbs.rs`)**: Modern layered M3 folders & file icons, `m3_card_frame`/`m3_switch`/`m3_chip`/`paint_storage_bar` helpers, tabbed Properties Inspector (General/Details/Permissions/Checksums + friendly Default App + Size on disk + 3-column Timestamps + live Owner/Group/Others `set_unix_mode` + `+x` `set_executable`), enriched `DriveEntry` + dedicated `DriveProperties` Disk Info Inspector (device, mount, fs, model, UUID, mount options, storage & inode bars), and live location bar autocomplete dropdown (`list_location_suggestions`, `>= 5` matches, `ArrowUp`/`ArrowDown`+`Enter`, `Tab` completion).
+
 ## UI overhaul, audio covers & P0/P1 stress-audit hardening · 31 December 2026
 
 Environment: Linux, isolated temporary `HOME`, `TMPDIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, with `DISPLAY`, `WAYLAND_DISPLAY`, and `DBUS_SESSION_BUS_ADDRESS` unset for headless checks (`CARGO_HOME` pointed at local offline crate cache), plus real rendered PNG visual verification under Xvfb (`1280×800` and `840×560`).
