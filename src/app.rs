@@ -7140,7 +7140,9 @@ impl RustFmApp {
                         parts.join(" | ")
                     };
 
-                    let icon = if drive.removable {
+                    let icon = if drive.is_portable_device {
+                        UiIcon::Smartphone
+                    } else if drive.removable {
                         UiIcon::Usb
                     } else {
                         UiIcon::Drive
@@ -7557,12 +7559,51 @@ impl RustFmApp {
                                     {
                                         nav_target = Some(mp.clone());
                                     }
-                                } else if !is_mounted {
-                                    let mut parts = vec!["Unmounted".to_owned()];
+                                } else if is_mounted {
+                                    let cap_raw = if drive.is_portable_device {
+                                        "Mounted · Click to browse"
+                                    } else {
+                                        "Mounted"
+                                    };
+                                    let cap_w = ui.available_width().max(40.0);
+                                    let (cap_rect, cap_resp) = ui.allocate_exact_size(
+                                        egui::vec2(cap_w, 13.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let (fitted_cap, _) =
+                                        fit_single_line_text(cap_raw, cap_w, |s| {
+                                            ui.painter()
+                                                .layout_no_wrap(
+                                                    s.to_owned(),
+                                                    caption_font.clone(),
+                                                    caption_col,
+                                                )
+                                                .size()
+                                                .x
+                                        });
+                                    ui.painter().text(
+                                        egui::pos2(cap_rect.left(), cap_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        fitted_cap,
+                                        caption_font,
+                                        caption_col,
+                                    );
+                                    if cap_resp.clicked()
+                                        && !is_busy
+                                        && let Some(mp) = &drive.mount_point
+                                    {
+                                        nav_target = Some(mp.clone());
+                                    }
+                                } else {
+                                    let mut parts = if drive.is_portable_device {
+                                        vec!["Connected · Click to mount".to_owned()]
+                                    } else {
+                                        vec!["Unmounted".to_owned()]
+                                    };
                                     if drive.size > 0 {
                                         parts.push(self.fmt_size(drive.size));
                                     }
-                                    if !drive.fs_type.is_empty() {
+                                    if !drive.is_portable_device && !drive.fs_type.is_empty() {
                                         parts.push(drive.fs_type.clone());
                                     }
                                     if drive.read_only {
@@ -13136,7 +13177,9 @@ impl RustFmApp {
                                 icons::paint_ui_icon(
                                     ui.painter(),
                                     icon_box.shrink(11.0),
-                                    if drive.removable {
+                                    if drive.is_portable_device {
+                                        UiIcon::Smartphone
+                                    } else if drive.removable {
                                         UiIcon::Usb
                                     } else {
                                         UiIcon::Drive
@@ -13169,7 +13212,9 @@ impl RustFmApp {
                                         }
                                         theme::m3_chip(
                                             ui,
-                                            if drive.removable {
+                                            if drive.is_portable_device {
+                                                "Portable Device"
+                                            } else if drive.removable {
                                                 "Removable"
                                             } else {
                                                 "Internal"
@@ -13309,6 +13354,13 @@ impl RustFmApp {
                                                 self.fmt_size(drive.size),
                                                 format_count_with_commas(drive.size)
                                             )
+                                        } else if drive.is_portable_device
+                                            && drive.mount_point.is_some()
+                                        {
+                                            "Mounted via GVFS — open device to inspect internal storage".to_owned()
+                                        } else if drive.is_portable_device {
+                                            "Connected via USB — mount to browse phone storage"
+                                                .to_owned()
                                         } else {
                                             "Capacity unavailable while unmounted".to_owned()
                                         };
@@ -13383,6 +13435,17 @@ impl RustFmApp {
                                                 drive.fs_type.as_str()
                                             });
                                             ui.end_row();
+
+                                            if let Some(uri) = &drive.gvfs_uri {
+                                                ui.weak("Device URI:");
+                                                ui.horizontal(|ui| {
+                                                    ui.monospace(uri);
+                                                    if ui.small_button("Copy").clicked() {
+                                                        ctx.copy_text(uri.clone());
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            }
 
                                             if let Some(model) = &drive.model {
                                                 ui.weak("Hardware Model:");
@@ -20726,9 +20789,11 @@ mod tests {
                 inodes_total: Some(32_000_000),
                 inodes_free: Some(29_000_000),
                 removable: false,
+                is_portable_device: false,
                 can_power_off: false,
                 read_only: false,
                 is_root: true,
+                gvfs_uri: None,
             },
             DriveEntry {
                 object_path: Some("/org/freedesktop/UDisks2/block_devices/sda1".to_owned()),

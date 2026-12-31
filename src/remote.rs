@@ -248,6 +248,11 @@ fn list_gvfs_mounts_in(gvfs_dir: &Path) -> Vec<RemoteMount> {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
+        // Portable USB devices (phones/cameras via MTP/PTP/AFC) are managed in the DRIVES section.
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("mtp:") || lower.starts_with("gphoto2:") || lower.starts_with("afc:") {
+            continue;
+        }
         let (label, uri) = parse_gvfs_dir_name(&name);
         mounts.push(RemoteMount {
             label,
@@ -439,6 +444,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("smb-share:server=nas.local,share=photos")).unwrap();
         std::fs::create_dir_all(dir.join("dav:host=cloud.org,ssl=true,prefix=%2Fremote%2Fdav"))
             .unwrap();
+        // Portable USB phone mounts are surfaced in DRIVES, not duplicated under NETWORK.
+        std::fs::create_dir_all(dir.join("mtp:host=SAMSUNG_SAMSUNG_Android_RFCW90AAAAP")).unwrap();
 
         let mounts = list_gvfs_mounts_in(&dir);
         assert_eq!(mounts.len(), 3);

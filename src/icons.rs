@@ -35,6 +35,7 @@ pub enum UiIcon {
     Trash,
     Drive,
     Usb,
+    Smartphone,
     Bookmark,
     Clock,
     Help,
@@ -1041,6 +1042,47 @@ pub fn paint_ui_icon(
                 egui::pos2(r.max.x - r.width() * 0.16, r.max.y),
             );
             painter.rect_stroke(bin, 2.0, stroke, egui::StrokeKind::Inside);
+        }
+        UiIcon::Smartphone => {
+            // Modern Material 3 rounded smartphone silhouette with screen + speaker + gesture pill
+            let body = egui::Rect::from_min_max(
+                egui::pos2(r.min.x + r.width() * 0.22, r.min.y + r.height() * 0.06),
+                egui::pos2(r.max.x - r.width() * 0.22, r.max.y - r.height() * 0.06),
+            );
+            let screen = egui::Rect::from_min_max(
+                egui::pos2(body.min.x + body.width() * 0.14, body.min.y + body.height() * 0.18),
+                egui::pos2(body.max.x - body.width() * 0.14, body.max.y - body.height() * 0.18),
+            );
+            let body_rad = (body.width() * 0.24).clamp(2.0, 4.0);
+            painter.rect_filled(
+                body,
+                body_rad,
+                egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
+            );
+            painter.rect_filled(
+                screen,
+                1.5,
+                egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 52),
+            );
+            painter.rect_stroke(body, body_rad, stroke, egui::StrokeKind::Inside);
+            // Top speaker line
+            let sp_y = body.min.y + body.height() * 0.10;
+            painter.line_segment(
+                [
+                    egui::pos2(body.center().x - body.width() * 0.16, sp_y),
+                    egui::pos2(body.center().x + body.width() * 0.16, sp_y),
+                ],
+                thin_stroke,
+            );
+            // Bottom home gesture pill
+            let home_y = body.max.y - body.height() * 0.09;
+            painter.line_segment(
+                [
+                    egui::pos2(body.center().x - body.width() * 0.20, home_y),
+                    egui::pos2(body.center().x + body.width() * 0.20, home_y),
+                ],
+                thin_stroke,
+            );
         }
         UiIcon::Drive => {
             // Modern Material 3 SSD / hard drive chassis with angled top deck + front bezel + LED
@@ -2135,6 +2177,7 @@ mod tests {
             UiIcon::Trash,
             UiIcon::Drive,
             UiIcon::Usb,
+            UiIcon::Smartphone,
             UiIcon::Bookmark,
             UiIcon::Clock,
             UiIcon::Help,
@@ -2182,7 +2225,7 @@ mod tests {
             UiIcon::Shield,
             UiIcon::SelectAll,
         ];
-        assert_eq!(icons.len(), 61);
+        assert_eq!(icons.len(), 62);
         for i in 0..icons.len() {
             for j in (i + 1)..icons.len() {
                 assert_ne!(icons[i], icons[j]);
@@ -2224,6 +2267,7 @@ mod tests {
                 UiIcon::SelectAll,
                 UiIcon::Drive,
                 UiIcon::Usb,
+                UiIcon::Smartphone,
             ] {
                 paint_ui_icon(ui.painter(), rect, ic, pal.accent);
             }

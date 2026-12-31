@@ -25,6 +25,7 @@ async fn connect_udisks() -> Option<UDisksHandle> {
 pub struct DriveEntry {
     pub object_path: Option<String>,
     pub drive_object_path: Option<String>,
+    pub gvfs_uri: Option<String>,
     pub label: String,
     pub device: String,
     pub fs_type: String,
@@ -37,6 +38,7 @@ pub struct DriveEntry {
     pub inodes_total: Option<u64>,
     pub inodes_free: Option<u64>,
     pub removable: bool,
+    pub is_portable_device: bool,
     pub can_power_off: bool,
     pub read_only: bool,
     pub is_root: bool,
@@ -117,7 +119,22 @@ impl DriveWorker {
                                     let _ = ev_tx.send(DriveEvent::Updated(list));
                                 }
                                 DriveCommand::Mount { object_path } => {
-                                    if let Some(u) = udisks.as_ref() {
+                                    if is_gvfs_portable_uri(&object_path) {
+                                        match mount_gvfs_portable(&object_path) {
+                                            Ok((mp, label)) => {
+                                                last_fp = storage_fingerprint();
+                                                let list = scan_drives(udisks.as_ref());
+                                                let _ = ev_tx.send(DriveEvent::Updated(list));
+                                                let _ = ev_tx.send(DriveEvent::Mounted {
+                                                    mount_point: mp,
+                                                    label,
+                                                });
+                                            }
+                                            Err(err) => {
+                                                let _ = ev_tx.send(DriveEvent::Error(err));
+                                            }
+                                        }
+                                    } else if let Some(u) = udisks.as_ref() {
                                         match pollster::block_on(mount_object(u, &object_path)) {
                                             Ok((mp, label)) => {
                                                 last_fp = storage_fingerprint();
@@ -139,7 +156,19 @@ impl DriveWorker {
                                     }
                                 }
                                 DriveCommand::Unmount { object_path } => {
-                                    if let Some(u) = udisks.as_ref() {
+                                    if is_gvfs_portable_uri(&object_path) {
+                                        match unmount_gvfs_portable(&object_path) {
+                                            Ok(label) => {
+                                                last_fp = storage_fingerprint();
+                                                let list = scan_drives(udisks.as_ref());
+                                                let _ = ev_tx.send(DriveEvent::Updated(list));
+                                                let _ = ev_tx.send(DriveEvent::Unmounted { label });
+                                            }
+                                            Err(err) => {
+                                                let _ = ev_tx.send(DriveEvent::Error(err));
+                                            }
+                                        }
+                                    } else if let Some(u) = udisks.as_ref() {
                                         match pollster::block_on(unmount_object(
                                             u,
                                             &object_path,
@@ -177,7 +206,19 @@ impl DriveWorker {
                                     }
                                 }
                                 DriveCommand::ForceUnmount { object_path } => {
-                                    if let Some(u) = udisks.as_ref() {
+                                    if is_gvfs_portable_uri(&object_path) {
+                                        match unmount_gvfs_portable(&object_path) {
+                                            Ok(label) => {
+                                                last_fp = storage_fingerprint();
+                                                let list = scan_drives(udisks.as_ref());
+                                                let _ = ev_tx.send(DriveEvent::Updated(list));
+                                                let _ = ev_tx.send(DriveEvent::Unmounted { label });
+                                            }
+                                            Err(err) => {
+                                                let _ = ev_tx.send(DriveEvent::Error(err));
+                                            }
+                                        }
+                                    } else if let Some(u) = udisks.as_ref() {
                                         match pollster::block_on(unmount_object(
                                             u,
                                             &object_path,
@@ -343,44 +384,563 @@ impl DriveWorker {
 }
 
 fn scan_drives(udisks: Option<&UDisksHandle>) -> Vec<DriveEntry> {
-    if let Some(u) = udisks
+    let mut drives = if let Some(u) = udisks
         && let Ok(list) = pollster::block_on(enumerate_udisks(u))
         && !list.is_empty()
     {
-        return list;
+        list
+    } else {
+        // Fallback to /proc/mounts when UDisks2 is unavailable.
+        fs_ops::detect_mounts()
+            .into_iter()
+            .map(|(label, path)| {
+                let is_root = path.as_os_str() == "/";
+                let disk_space = fs_ops::disk_space_for_path(&path);
+                let mut entry = DriveEntry {
+                    object_path: None,
+                    drive_object_path: None,
+                    gvfs_uri: None,
+                    label,
+                    device: String::new(),
+                    fs_type: String::new(),
+                    mount_options: String::new(),
+                    model: None,
+                    uuid: None,
+                    size: disk_space.map(|d| d.total_bytes).unwrap_or(0),
+                    mount_point: Some(path),
+                    disk_space,
+                    inodes_total: None,
+                    inodes_free: None,
+                    removable: false,
+                    is_portable_device: false,
+                    can_power_off: false,
+                    read_only: false,
+                    is_root,
+                };
+                enrich_drive_from_mount(&mut entry);
+                entry
+            })
+            .collect()
+    };
+
+    // Append connected portable USB devices (Android MTP phones, PTP cameras, iOS AFC) via GVFS.
+    for portable in scan_gvfs_portable_devices() {
+        let already_present = drives.iter().any(|d| {
+            (portable.gvfs_uri.is_some() && d.gvfs_uri == portable.gvfs_uri)
+                || (portable.mount_point.is_some() && d.mount_point == portable.mount_point)
+        });
+        if !already_present {
+            drives.push(portable);
+        }
     }
 
-    // Fallback to /proc/mounts when UDisks2 is unavailable.
-    let mut drives: Vec<DriveEntry> = fs_ops::detect_mounts()
-        .into_iter()
-        .map(|(label, path)| {
-            let is_root = path.as_os_str() == "/";
-            let disk_space = fs_ops::disk_space_for_path(&path);
-            let mut entry = DriveEntry {
-                object_path: None,
+    sort_drives(&mut drives);
+    drives
+}
+
+pub fn is_gvfs_portable_uri(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.starts_with("mtp://")
+        || lower.starts_with("gphoto2://")
+        || lower.starts_with("afc://")
+}
+
+fn portable_protocol_for_uri(uri: &str) -> Option<(&'static str, &'static str)> {
+    let lower = uri.trim().to_ascii_lowercase();
+    if lower.starts_with("mtp://") {
+        Some(("MTP", "USB Media Device (MTP)"))
+    } else if lower.starts_with("gphoto2://") {
+        Some(("PTP", "USB Camera / Media Device (PTP)"))
+    } else if lower.starts_with("afc://") {
+        Some(("AFC", "Apple Mobile Device (AFC)"))
+    } else {
+        None
+    }
+}
+
+fn gvfs_runtime_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("gvfs"));
+    }
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let fallback = PathBuf::from(format!("/run/user/{uid}/gvfs"));
+    if fallback.is_dir() {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn command: {e}"))?;
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = err_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err("Operation timed out".to_owned());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("Failed waiting on command: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn uri_scheme_and_authority(uri: &str) -> Option<(String, String)> {
+    let (scheme, rest) = uri.trim().split_once("://")?;
+    let auth = rest.split('/').next().unwrap_or("").trim();
+    if scheme.is_empty() || auth.is_empty() {
+        return None;
+    }
+    Some((scheme.to_ascii_lowercase(), auth.to_owned()))
+}
+
+/// Resolves a GVFS portable URI (e.g. `mtp://SAMSUNG_SAMSUNG_Android_RFCW90AAAAP/`)
+/// to its mounted FUSE path inside `$XDG_RUNTIME_DIR/gvfs` (e.g. `mtp:host=...`).
+fn resolve_gvfs_mount_path(uri: &str, gvfs_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = gvfs_dir?;
+    let (scheme, authority) = uri_scheme_and_authority(uri)?;
+    let auth_decoded = crate::trash_ops::percent_decode(&authority).to_ascii_lowercase();
+    let auth_lower = authority.to_ascii_lowercase();
+    let prefix = format!("{scheme}:");
+
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut same_scheme_candidates = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let params = &name[prefix.len()..];
+        let mut host_val: Option<String> = None;
+        for kv in params.split(',') {
+            if let Some((k, v)) = kv.split_once('=')
+                && k.eq_ignore_ascii_case("host")
+            {
+                host_val = Some(v.to_owned());
+                break;
+            }
+        }
+        if let Some(raw_host) = host_val {
+            let raw_lower = raw_host.to_ascii_lowercase();
+            let dec_lower = crate::trash_ops::percent_decode(&raw_host).to_ascii_lowercase();
+            if raw_lower == auth_lower
+                || dec_lower == auth_decoded
+                || raw_lower == auth_decoded
+                || dec_lower == auth_lower
+            {
+                return Some(path);
+            }
+        }
+        same_scheme_candidates.push(path);
+    }
+
+    // If exactly one GVFS mount exists for this scheme (common when MTP mounts by `[usb:bus,dev]`),
+    // use it directly.
+    if same_scheme_candidates.len() == 1 {
+        return same_scheme_candidates.into_iter().next();
+    }
+    None
+}
+
+/// Parses `gio mount -li` output to discover connected MTP / PTP / AFC portable devices
+/// (both unmounted and mounted).
+pub fn parse_gio_portable_volumes(output: &str, gvfs_dir: Option<&Path>) -> Vec<DriveEntry> {
+    #[derive(Default)]
+    struct RawVol {
+        name: String,
+        kind_type: String,
+        unix_device: String,
+        uri: String,
+        mount_uri: String,
+        has_nested_mount: bool,
+    }
+
+    fn flush_vol(v: RawVol, gvfs_dir: Option<&Path>, out: &mut Vec<DriveEntry>) {
+        let effective_uri = if !v.mount_uri.is_empty() && is_gvfs_portable_uri(&v.mount_uri) {
+            v.mount_uri
+        } else if !v.uri.is_empty() && is_gvfs_portable_uri(&v.uri) {
+            v.uri
+        } else {
+            return;
+        };
+        let Some((proto, model_hint)) = portable_protocol_for_uri(&effective_uri) else {
+            return;
+        };
+        let label = if v.name.trim().is_empty() {
+            format!("{proto} Device")
+        } else {
+            v.name.trim().to_owned()
+        };
+        let mount_point = resolve_gvfs_mount_path(&effective_uri, gvfs_dir);
+        let disk_space = mount_point
+            .as_deref()
+            .and_then(fs_ops::disk_space_for_path)
+            .filter(|ds| ds.total_bytes > 0);
+        let size = disk_space.map(|d| d.total_bytes).unwrap_or(0);
+        let device = if !v.unix_device.is_empty() {
+            v.unix_device
+        } else {
+            effective_uri.clone()
+        };
+        let mount_options = if mount_point.is_some() || v.has_nested_mount {
+            format!("gvfs,{proto}")
+        } else {
+            String::new()
+        };
+
+        // Avoid duplicates when both a Volume(...) and a standalone Mount(...) appear for the same URI.
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|e| e.gvfs_uri.as_deref() == Some(effective_uri.as_str()))
+        {
+            if existing.mount_point.is_none() && mount_point.is_some() {
+                existing.mount_point = mount_point;
+                existing.disk_space = disk_space;
+                existing.size = size;
+            }
+            if existing.device.starts_with("mtp://") && !device.starts_with("mtp://") {
+                existing.device = device;
+            }
+            return;
+        }
+
+        out.push(DriveEntry {
+            object_path: Some(effective_uri.clone()),
+            drive_object_path: None,
+            gvfs_uri: Some(effective_uri),
+            label,
+            device,
+            fs_type: proto.to_owned(),
+            mount_options,
+            model: Some(model_hint.to_owned()),
+            uuid: None,
+            size,
+            mount_point,
+            disk_space,
+            inodes_total: None,
+            inodes_free: None,
+            removable: true,
+            is_portable_device: true,
+            can_power_off: false,
+            read_only: false,
+            is_root: false,
+        });
+    }
+
+    let mut out = Vec::new();
+    let mut current: Option<RawVol> = None;
+
+    for raw_line in output.lines() {
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Top-level Drive(N): / Volume(N): / Mount(N):
+        if indent == 0 {
+            if let Some(v) = current.take() {
+                flush_vol(v, gvfs_dir, &mut out);
+            }
+            if let Some((_, rest)) = trimmed.split_once("):")
+                && (trimmed.starts_with("Volume(") || trimmed.starts_with("Mount("))
+            {
+                current = Some(RawVol {
+                    name: rest.trim().to_owned(),
+                    ..Default::default()
+                });
+            }
+            continue;
+        }
+
+        let Some(ref mut vol) = current else {
+            continue;
+        };
+
+        if trimmed.starts_with("Mount(") && trimmed.contains("):") {
+            vol.has_nested_mount = true;
+        } else if let Some(rest) = trimmed.strip_prefix("Type:") {
+            if vol.kind_type.is_empty() {
+                vol.kind_type = rest.trim().to_owned();
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("unix-device:") {
+            let cleaned = rest.trim().trim_matches('\'').trim_matches('"');
+            if !cleaned.is_empty() {
+                vol.unix_device = cleaned.to_owned();
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("activation_root=") {
+            let cleaned = rest.trim();
+            if !cleaned.is_empty() {
+                vol.uri = cleaned.to_owned();
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("default_location=") {
+            let cleaned = rest.trim();
+            if !cleaned.is_empty() {
+                vol.mount_uri = cleaned.to_owned();
+            }
+        }
+    }
+
+    if let Some(v) = current.take() {
+        flush_vol(v, gvfs_dir, &mut out);
+    }
+
+    // Fallback: also surface any already-mounted portable GVFS directory not reported by gio output.
+    if let Some(dir) = gvfs_dir
+        && let Ok(rd) = std::fs::read_dir(dir)
+    {
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let proto_scheme = if lower.starts_with("mtp:") {
+                Some(("mtp", "MTP", "USB Media Device (MTP)"))
+            } else if lower.starts_with("gphoto2:") {
+                Some(("gphoto2", "PTP", "USB Camera / Media Device (PTP)"))
+            } else if lower.starts_with("afc:") {
+                Some(("afc", "AFC", "Apple Mobile Device (AFC)"))
+            } else {
+                None
+            };
+            let Some((scheme, proto, model_hint)) = proto_scheme else {
+                continue;
+            };
+            let path = entry.path();
+            if out.iter().any(|d| d.mount_point.as_deref() == Some(path.as_path())) {
+                continue;
+            }
+            let mut host = String::new();
+            if let Some((_, params)) = name.split_once(':') {
+                for kv in params.split(',') {
+                    if let Some((k, v)) = kv.split_once('=')
+                        && k.eq_ignore_ascii_case("host")
+                    {
+                        host = crate::trash_ops::percent_decode(v);
+                        break;
+                    }
+                }
+            }
+            let uri = if host.is_empty() {
+                format!("{scheme}://{name}/")
+            } else {
+                format!("{scheme}://{host}/")
+            };
+            let label = if host.is_empty() {
+                format!("{proto} Device")
+            } else {
+                host.replace('_', " ")
+            };
+            let disk_space = fs_ops::disk_space_for_path(&path).filter(|ds| ds.total_bytes > 0);
+            let size = disk_space.map(|d| d.total_bytes).unwrap_or(0);
+            out.push(DriveEntry {
+                object_path: Some(uri.clone()),
                 drive_object_path: None,
+                gvfs_uri: Some(uri),
                 label,
-                device: String::new(),
-                fs_type: String::new(),
-                mount_options: String::new(),
-                model: None,
+                device: path.display().to_string(),
+                fs_type: proto.to_owned(),
+                mount_options: format!("gvfs,{proto}"),
+                model: Some(model_hint.to_owned()),
                 uuid: None,
-                size: disk_space.map(|d| d.total_bytes).unwrap_or(0),
+                size,
                 mount_point: Some(path),
                 disk_space,
                 inodes_total: None,
                 inodes_free: None,
-                removable: false,
+                removable: true,
+                is_portable_device: true,
                 can_power_off: false,
                 read_only: false,
-                is_root,
-            };
-            enrich_drive_from_mount(&mut entry);
-            entry
-        })
-        .collect();
-    sort_drives(&mut drives);
-    drives
+                is_root: false,
+            });
+        }
+    }
+
+    out
+}
+
+fn scan_gvfs_portable_devices() -> Vec<DriveEntry> {
+    let gvfs_dir = gvfs_runtime_dir();
+    let mut cmd = Command::new("gio");
+    cmd.env("LC_ALL", "C").args(["mount", "-li"]);
+    let stdout = match run_command_with_timeout(cmd, Duration::from_secs(3)) {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
+    };
+    parse_gio_portable_volumes(&stdout, gvfs_dir.as_deref())
+}
+
+pub fn translate_portable_mount_error(label: &str, raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("busy") || lower.contains("claim") || lower.contains("in use") {
+        return format!(
+            "{label} is busy — close other apps accessing the phone (e.g. another file manager or adb) and try again."
+        );
+    }
+    if lower.contains("unable to open mtp")
+        || lower.contains("no storage")
+        || lower.contains("not authorized")
+        || lower.contains("permission")
+        || lower.contains("locked")
+        || lower.contains("libmtp")
+        || lower.contains("cannot open")
+    {
+        return format!(
+            "Could not open {label} — unlock your phone and choose 'File Transfer (MTP)' on the USB prompt."
+        );
+    }
+    let detail = raw.trim();
+    if detail.is_empty() {
+        format!(
+            "Could not mount {label} — unlock your phone and select 'File Transfer (MTP)' on the USB prompt."
+        )
+    } else {
+        format!("Could not mount {label}: {detail} (ensure phone is unlocked in File Transfer / MTP mode)")
+    }
+}
+
+fn label_for_portable_uri(uri: &str) -> String {
+    for d in scan_gvfs_portable_devices() {
+        if d.gvfs_uri.as_deref() == Some(uri) {
+            return d.label;
+        }
+    }
+    uri_scheme_and_authority(uri)
+        .map(|(_, a)| crate::trash_ops::percent_decode(&a).replace('_', " "))
+        .unwrap_or_else(|| uri.to_owned())
+}
+
+fn mount_gvfs_portable(uri: &str) -> Result<(PathBuf, String), String> {
+    let label = label_for_portable_uri(uri);
+    let gvfs_dir = gvfs_runtime_dir();
+
+    if let Some(mp) = resolve_gvfs_mount_path(uri, gvfs_dir.as_deref()) {
+        return Ok((mp, label));
+    }
+
+    let mut cmd = Command::new("gio");
+    cmd.env("LC_ALL", "C").args(["mount", "--", uri]);
+    let output = run_command_with_timeout(cmd, Duration::from_secs(12))
+        .map_err(|e| translate_portable_mount_error(&label, &e))?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let combined = format!("{stderr} {stdout}");
+    if !output.status.success() && !combined.to_ascii_lowercase().contains("already mounted") {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(translate_portable_mount_error(&label, detail));
+    }
+
+    // Poll briefly while gvfsd-fuse exposes the newly mounted directory under $XDG_RUNTIME_DIR/gvfs.
+    for _ in 0..20 {
+        if let Some(mp) = resolve_gvfs_mount_path(uri, gvfs_dir.as_deref()) {
+            return Ok((mp, label));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    Err(format!(
+        "Mounted {label}, but GVFS FUSE mount folder did not appear in /run/user/gvfs — ensure gvfs-mtp and gvfsd-fuse are running."
+    ))
+}
+
+fn unmount_gvfs_portable(uri: &str) -> Result<String, String> {
+    let label = label_for_portable_uri(uri);
+    let mut cmd = Command::new("gio");
+    cmd.env("LC_ALL", "C").args(["mount", "-u", "--", uri]);
+    let output = run_command_with_timeout(cmd, Duration::from_secs(10))
+        .map_err(|e| format!("Failed to unmount {label}: {e}"))?;
+    if output.status.success() {
+        Ok(label)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        if detail.to_ascii_lowercase().contains("not mounted") {
+            Ok(label)
+        } else {
+            Err(translate_drive_error(detail, "unmount"))
+        }
+    }
 }
 
 fn format_vendor_model(vendor: &str, model: &str) -> Option<String> {
@@ -652,6 +1212,7 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
         let mut entry = DriveEntry {
             object_path: Some(obj_path.as_str().to_owned()),
             drive_object_path,
+            gvfs_uri: None,
             label,
             device,
             fs_type,
@@ -664,6 +1225,7 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
             inodes_total: None,
             inodes_free: None,
             removable,
+            is_portable_device: false,
             can_power_off,
             read_only,
             is_root,
@@ -678,6 +1240,7 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
         let mut root_entry = DriveEntry {
             object_path: None,
             drive_object_path: None,
+            gvfs_uri: None,
             label: "Root (/)".to_owned(),
             device: String::new(),
             fs_type: String::new(),
@@ -690,6 +1253,7 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
             inodes_total: None,
             inodes_free: None,
             removable: false,
+            is_portable_device: false,
             can_power_off: false,
             read_only: false,
             is_root: true,
@@ -1300,23 +1864,55 @@ async fn power_off_object(
     }
 }
 
+fn usb_and_gvfs_snapshot_bytes() -> Vec<u8> {
+    let mut names = Vec::new();
+    if let Ok(buses) = std::fs::read_dir("/dev/bus/usb") {
+        for bus in buses.flatten() {
+            let bus_name = bus.file_name().to_string_lossy().into_owned();
+            if let Ok(devs) = std::fs::read_dir(bus.path()) {
+                for dev in devs.flatten() {
+                    names.push(format!(
+                        "usb:{bus_name}/{}",
+                        dev.file_name().to_string_lossy()
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(gvfs_dir) = gvfs_runtime_dir()
+        && let Ok(rd) = std::fs::read_dir(gvfs_dir)
+    {
+        for entry in rd.flatten() {
+            names.push(format!("gvfs:{}", entry.file_name().to_string_lossy()));
+        }
+    }
+    names.sort();
+    names.join("\n").into_bytes()
+}
+
 fn storage_fingerprint() -> u64 {
     let mounts = std::fs::read("/proc/mounts").unwrap_or_default();
     let partitions = std::fs::read("/proc/partitions").unwrap_or_default();
-    storage_fingerprint_from_bytes(&mounts, &partitions)
+    let usb_gvfs = usb_and_gvfs_snapshot_bytes();
+    storage_fingerprint_from_slices(&[&mounts, &partitions, &usb_gvfs])
 }
 
+#[cfg(test)]
 fn storage_fingerprint_from_bytes(mounts: &[u8], partitions: &[u8]) -> u64 {
+    storage_fingerprint_from_slices(&[mounts, partitions])
+}
+
+fn storage_fingerprint_from_slices(slices: &[&[u8]]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
 
     let mut hash = OFFSET_BASIS;
-    for slice in [mounts, partitions] {
+    for slice in slices {
         for &b in &(slice.len() as u64).to_le_bytes() {
             hash ^= u64::from(b);
             hash = hash.wrapping_mul(PRIME);
         }
-        for &b in slice {
+        for &b in *slice {
             hash ^= u64::from(b);
             hash = hash.wrapping_mul(PRIME);
         }
@@ -1352,6 +1948,7 @@ mod tests {
             object_path: Some(format!("/org/freedesktop/UDisks2/block_devices/{label}")),
             drive_object_path: removable
                 .then(|| format!("/org/freedesktop/UDisks2/drives/{label}")),
+            gvfs_uri: None,
             label: label.to_owned(),
             device: format!("/dev/{label}"),
             fs_type: "ext4".to_owned(),
@@ -1364,6 +1961,7 @@ mod tests {
             inodes_total: None,
             inodes_free: None,
             removable,
+            is_portable_device: false,
             can_power_off: removable,
             read_only: false,
             is_root,
@@ -1636,5 +2234,77 @@ mod tests {
 
         drop(_open_file);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_gio_mtp_ptp_afc_phones_and_resolves_gvfs_mount() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let sample = "\
+Drive(0): Samsung SSD 870 EVO 500GB
+  Type: GProxyDrive (GProxyVolumeMonitorUDisks2)
+  ids:
+   unix-device: '/dev/sda'
+Volume(0): SAMSUNG Android
+  Type: GProxyVolume (GProxyVolumeMonitorMTP)
+  ids:
+   unix-device: '/dev/bus/usb/001/011'
+  activation_root=mtp://SAMSUNG_SAMSUNG_Android_RFCW90AAAAP/
+  can_mount=1
+  can_eject=0
+Volume(1): Canon EOS R6
+  Type: GProxyVolume (GProxyVolumeMonitorGPhoto2)
+  ids:
+   unix-device: '/dev/bus/usb/001/012'
+  activation_root=gphoto2://Canon_Inc._Canon_Digital_Camera/
+  can_mount=1
+Volume(2): iPhone 15
+  Type: GProxyVolume (GProxyVolumeMonitorAfc)
+  activation_root=afc://00008110-00123456/
+  can_mount=1
+";
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mock_gvfs = std::env::temp_dir().join(format!(
+            "rust-fm-gvfs-phone-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&mock_gvfs).unwrap();
+
+        // 1. Unmounted phone: still discovered with MTP badge, USB device path, and mount URI.
+        let unmounted = parse_gio_portable_volumes(sample, Some(&mock_gvfs));
+        assert_eq!(unmounted.len(), 3);
+        let phone = &unmounted[0];
+        assert_eq!(phone.label, "SAMSUNG Android");
+        assert_eq!(phone.fs_type, "MTP");
+        assert_eq!(phone.device, "/dev/bus/usb/001/011");
+        assert_eq!(
+            phone.gvfs_uri.as_deref(),
+            Some("mtp://SAMSUNG_SAMSUNG_Android_RFCW90AAAAP/")
+        );
+        assert_eq!(phone.object_path, phone.gvfs_uri);
+        assert!(phone.is_portable_device);
+        assert!(phone.removable);
+        assert!(phone.mount_point.is_none());
+        assert_eq!(unmounted[1].fs_type, "PTP");
+        assert_eq!(unmounted[2].fs_type, "AFC");
+
+        // 2. Mounted phone: resolves exact FUSE mount path under mock GVFS dir.
+        let mtp_dir = mock_gvfs.join("mtp:host=SAMSUNG_SAMSUNG_Android_RFCW90AAAAP");
+        std::fs::create_dir_all(&mtp_dir).unwrap();
+        let mounted = parse_gio_portable_volumes(sample, Some(&mock_gvfs));
+        assert_eq!(mounted[0].mount_point.as_deref(), Some(mtp_dir.as_path()));
+
+        // 3. Friendly locked-phone MTP error message.
+        let msg = translate_portable_mount_error(
+            "SAMSUNG Android",
+            "gio: mtp://SAMSUNG_SAMSUNG_Android_RFCW90AAAAP/: Unable to open MTP device '001,011'",
+        );
+        assert!(msg.contains("unlock your phone"));
+        assert!(msg.contains("File Transfer (MTP)"));
+
+        let _ = std::fs::remove_dir_all(&mock_gvfs);
     }
 }
