@@ -1,6 +1,6 @@
-# Controls audit · 27 Dec 2026
+# Controls audit · 31 Dec 2026
 
-This is a source inventory, not a claim that all bindings work. `src/shortcuts.rs:39–69,208–239` defines 29 configurable actions. Also inspect `src/app.rs::handle_shortcuts` before adding a chord: several common commands are handled separately. The two lists are not interchangeable.
+This is a source inventory, not a claim that all bindings work on live Wayland. `src/shortcuts.rs` defines 29 configurable actions. Also inspect `src/app.rs::handle_shortcuts` before adding a chord: several common commands are handled separately. The two lists are not interchangeable.
 
 | Area | Defaults in the configurable registry |
 |---|---|
@@ -14,24 +14,28 @@ This is a source inventory, not a claim that all bindings work. `src/shortcuts.r
 
 **Keyboard test recipe:** Verify every action from a file pane, then with rename, search, a modal and the shortcut recorder focused. Capture a non-default chord, cancel with Escape, assign, restart, try old and new chords, reset just that action, then reset all. Compare the effective label in menus, tooltips and help with the shortcut that actually fires. Check collisions with both rebinding targets and fixed commands (copy, cut, paste, undo, redo, select all). A single input should never perform two unrelated actions.
 
-**Status update (27 Dec 2026):** `KEY-01`, `KEY-03`, and `KEY-04` are verified in headless tests (`184 passed, 0 failed`): toolbar tooltip, F1 help, and Command Palette read configured chords dynamically (default `Ctrl+Shift+L`, no hardcoded `Ctrl+Shift+M`); `Ctrl+Shift+H` is reserved for Properties + Checksums in `FIXED_APP_CHORDS` and no longer collides with plain `Shift+H` type-ahead; Settings → Shortcuts detects conflicts, offers Swap Bindings / Cancel, and supports single-action Reset. The registry still sits alongside fixed handlers in `app.rs::handle_shortcuts` (`Ctrl+Shift+N` new folder, `Ctrl+S` pattern selection, `Ctrl+I` invert, `Ctrl+G` compare, `F9` sidebar, `F11` preview, `Ctrl+Y`/`Ctrl+Shift+Z` redo); test aliases separately on live Wayland.
+**Status update (31 Dec 2026):** `KEY-01`, `KEY-03`, and `KEY-04` plus recorder isolation, MDI `Escape`, dynamic labels, and Command Palette coverage are verified in headless tests (`225 passed, 0 failed`):
+- `handle_shortcuts` is gated on `rebinding_action.is_none()` (pressing `Delete` while recording never trashes files) and clears recorder state on Settings close or tab switch.
+- Global `CommandDrawer` toggle reads `shortcut_store.chord(ShortcutAction::CommandDrawer)`, `PinCurrentTab` routes through `toggle_pin_tab`, Quick Look guards `ArrowLeft`/`ArrowRight`, fixed shortcuts enforce `!ctrl`/`!alt`/`!shift`, and all 16 MDI floating windows close on consumed `Escape` (cancelling `DuplicateFinder`/`ImageTools` workers).
+- Toolbar tooltips, overflow menu, tab bar, Dolphin/Thunar context menus, F1 Help (including `NewWindow`, duplicate Quick Look row removed), Settings checkboxes, and Command Palette (all 29 rebindable actions exposed with `in_trash` guards) read dynamic chords from `ShortcutStore`.
+- `ShortcutStore::load_from` validates conflicts while preserving saved swaps. Live Wayland pointer/keyboard checks remain open.
 
 ## Settings checklist
 
-`src/fs_ops.rs:1170–1334` defines 75 preference fields, including session state, not 75 user-facing switches. Read/write paths start at `1345` and `1560`. `src/app.rs:10629–10636` lists eight tabs. In a temporary profile, test each tab by pointer and keyboard; change a value, inspect its live effect, restart, then restore defaults and compare with the original profile. Track persisted state outside `FmPrefs` separately.
+`src/fs_ops.rs` defines 75 preference fields (added `thumbs_audio`, removed dead `show_bookmarks_sidebar`), including session state, not 75 user-facing switches. `src/app.rs` lists eight tabs. In a temporary profile, test each tab by pointer and keyboard; change a value, inspect its live effect, restart, then restore defaults and compare with the original profile. Track persisted state outside `FmPrefs` separately.
 
 | Tab | First round-trip to check |
 |---|---|
-| Appearance | Increase font scale; all controls must remain reachable, including Reset, at 1280×720. |
-| Behavior | Toggle single-click and confirm focus. Check selection modifiers, Enter and Escape independently, with disposable files. |
+| Appearance | Theme swatch pills, fonts, font scale (`0.85×–1.35×`), row density, grid label lines (2/3); all controls reachable with non-overlapping right scrollbar at `840×560` and `1280×720`. |
+| Behavior | Toggle single-click, hover `+`/`✓` selection badges, and confirm focus. Check selection modifiers, Enter and Escape independently, with disposable files. |
 | Views & Sorting | Change grouping, hidden columns and sort, switch folders with folder memory on and off. |
-| Thumbnails & Preview | Disable videos, leave images enabled. Check cached and fresh files, limits and preview behavior separately. |
-| Sidebar | Obsolete `Show Bookmarks` toggle retired (`UI-06`; migrated pins stay under unified `PLACES`). Resize, shrink window, expand again and restart. The narrow layout must not destroy the chosen width. |
+| Thumbnails & Preview | Toggle Images, Videos, **Audio album covers** (`thumbs_audio`), PDFs, SVGs, folder previews, and `max_text_preview_kb` (live-refreshes preview). |
+| Sidebar | Obsolete `Show Bookmarks` toggle retired (`UI-06`; migrated pins stay under unified `PLACES`). Exposes `Show Places`, `Show Trash`, `Show Tags`, `Show Smart Searches`, `Show Recent Folders`, `Show Drives`, and `Show Network / Remote`. |
 | Toolbar | Hide Terminal, restart, restore it without relying on the hidden button. |
-| Shortcuts | Rebind Toggle Hidden, reload and reset via the UI. Check the separate shortcuts store. |
-| Advanced | Choose a nonexistent terminal in a throwaway profile. Expect an actionable error and a path back to Auto. |
+| Shortcuts | Rebind Toggle Hidden, verify recorder blocks `Delete`, reload and reset via the UI. Check the separate shortcuts store. |
+| Advanced | Custom terminal, Manage Custom Actions, Clear Thumbnail Cache, Clear Recent Folders (duplicate Reset button removed; persistent footer `Reset to Defaults` resets fonts, `split_view`, thumbs, and preview). |
 
-**Coverage update (27 Dec 2026):** `settings_dialog_all_six_tabs_live_behavior_and_full_prefs_roundtrip` now clicks all eight tabs (including `Toolbar` and `Shortcuts`) at both `1200×780` (`1.0×` font) and `800×520` (`1.25×` font) and asserts `Show Bookmarks` is absent (`UI-01`, `UI-06`). Live Wayland pointer/keyboard checks remain open.
+**Coverage update (31 Dec 2026):** `settings_dialog_all_six_tabs_live_behavior_and_full_prefs_roundtrip`, `modal_focus_skip_disabled_overwrite_queue_and_reset_split_view`, and Xvfb PNG captures at `840×560` verify all eight tabs, `thumbs_audio`, non-overlapping right scrollbar, theme swatch pills, and `reset_settings_to_defaults` (`UI-01`, `UI-06`). Live Wayland pointer/keyboard checks remain open.
 
 ### Preference inventory
 
@@ -47,7 +51,7 @@ Every field in `FmPrefs`, grouped by source default. These are not necessarily t
 | name, asc | `sort_col`, `sort_order` | Natural numeric names across tabs and folder overrides. |
 | 82, 126, 86 | `size_col_w`, `mod_col_w`, `perms_col_w` | Narrow and wide resize; settings stay in sensible bounds. |
 | 210, 300, false | `sidebar_width`, `preview_width`, `disk_usage_mode` | Hide, resize, relaunch; verify background scans stop when disabled. |
-| true | `show_places_sidebar`, `show_bookmarks_sidebar`, `show_tags_sidebar`, `show_smart_searches_sidebar` | Distinguish collapsed from hidden; empty sections and custom pins. |
+| true | `show_places_sidebar`, `show_tags_sidebar`, `show_smart_searches_sidebar` | Distinguish collapsed from hidden; empty sections and custom pins (`show_bookmarks_sidebar` struct field removed; legacy key ignored on load). |
 | true | `show_recent_sidebar`, `show_drives_sidebar`, `show_network_sidebar`, `show_trash_sidebar` | Toggle with and without data; check independent results. |
 | 15 | `max_recent_folders` | Test bounds 4 and 30; truncate only the history. |
 | false, normal, 3 | `compact_toolbar`, `row_density`, `grid_label_lines` | Long names and large fonts in each layout. |
@@ -59,7 +63,7 @@ Every field in `FmPrefs`, grouped by source default. These are not necessarily t
 | true, true, false | `dirs_first`, `natural_sort`, `case_sensitive_sort` | Mixed case, accented names, dotfiles and numbered files. |
 | none, binary, iso | `group_by`, `size_format`, `date_format` | Group headings match sort order; properties agree with list. |
 | true | `show_col_type`, `show_col_size`, `show_col_modified`, `show_col_perms` | Responsive hiding must not rewrite explicit visibility choices. |
-| true | `thumbs_enabled`, `thumbs_images`, `thumbs_videos`, `thumbs_pdfs`, `thumbs_svgs`, `folder_previews` | Check global switch over per-type choices and cached previews. |
+| true | `thumbs_enabled`, `thumbs_images`, `thumbs_videos`, `thumbs_audio`, `thumbs_pdfs`, `thumbs_svgs`, `folder_previews` | Check global switch over per-type choices (including embedded audio covers) and cached previews. |
 | 25, 64 | `max_thumb_image_mb`, `max_text_preview_kb` | Check just below/at/above limits and truncated multibyte text. |
 | auto, empty | `custom_terminal`, `hidden_toolbar_items` | Missing terminal; toolbar recovery and independent reset. |
 
@@ -75,7 +79,10 @@ Serialization uses repeated entries `bookmark`, `session_tab`, `recent` and `hid
 | Folder → PLACES heading | `app.rs::pin_dropped_places` | Pins all valid unique dropped folders in order without moving and reports ignored duplicates/non-folders (`DND-01`, verified headless; verify live Wayland DnD). |
 | Place row → place row | `app.rs:5353–5372,6329+` | Reorder, reopen app and verify order. No filesystem move. |
 | Files → place row / pane header / folder row | `app.rs:5373–5383,6430–6434,7030–7036` | Internal drop: Ctrl copies, otherwise moves. Verify exact destination and feedback before release. |
-| External files → window | `app.rs:3097–3113` | Active directory receives copy unless Shift requests move. Check inactive pane, hovered folder and Places; don't assume internal hit testing applies. |
-| Drag over folder | `app.rs:1351,10811` | With spring loading on, hold for 700 ms, leave and cancel. Repeat disabled. No accidental transfer. |
+| Location / breadcrumb bar | `app.rs::render_toolbar` | Click any breadcrumb segment to navigate; click empty space or edit icon to pre-select path text; Enter navigates, Escape or focus loss reverts (verified headless + Xvfb PNG). |
+| Hover `+` / `✓` selection badge | `app.rs` Grid / List / Compact | Hover item (`rect_contains_pointer`), click `+` to multi-select without clearing selection or opening; click `✓` to deselect (verified headless + Xvfb PNG across all 3 views). |
+| Right-click context menus | `app.rs::render_entry_context_menu`, `render_app_ui` | Pure Dolphin/Thunar full-width rows with icons, aligned submenus, dynamic shortcuts, and Sidebar Trash menu (verified via Xvfb PNG; verify corner placement on Wayland). |
+| External files → window | `app.rs::handle_os_dropped_files` | Hit-tests hovered split pane, blocks drops in Trash or behind blocking modals; copy unless Shift requests move. Verify live Wayland external drop behavior. |
+| Drag over folder | `app.rs::update_spring_loaded_folder` | Works across List, Grid, and Compact with target pane tracking and self-drop guard; hold for 700 ms, leave and cancel on Wayland. |
 
 Keep this inventory synchronized with [the behavior matrix](FEATURE_MATRIX.md). Add a row for every newly discovered input path, especially if it bypasses a shared handler.

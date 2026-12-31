@@ -1,18 +1,24 @@
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
-use std::io::{Cursor, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{Cursor, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_THUMB_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_PENDING_QUEUE: usize = 512;
 const THUMB_DIM: u32 = 256;
+const MAX_NEGATIVE_AUDIO_CACHE: usize = 2048;
+
+pub(crate) const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_SUBPROCESS_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_SUBPROCESS_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Default entry cap for the worker's in-memory decoded thumbnail LRU cache.
 pub const DEFAULT_MAX_CACHED_THUMBS: usize = 512;
@@ -29,6 +35,230 @@ pub fn set_max_thumb_image_bytes(bytes: u64) {
     MAX_THUMB_IMAGE_BYTES.store(bytes.clamp(1024 * 1024, 200 * 1024 * 1024), Ordering::Relaxed);
 }
 
+/// Decompression-bomb guard limits applied to all image decodes in thumbnails and previews.
+pub(crate) fn image_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits
+}
+
+pub(crate) fn decode_image_from_memory_limited(
+    bytes: &[u8],
+) -> Result<image::DynamicImage, image::ImageError> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(image_decode_limits());
+    reader.decode()
+}
+
+fn decode_image_file_limited(path: &Path) -> Result<image::DynamicImage, image::ImageError> {
+    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    reader.limits(image_decode_limits());
+    reader.decode()
+}
+
+/// Formats a filesystem path as a literal `file:<canonical_path>` argument for `ffmpeg`,
+/// `ffprobe`, and `ffmpegthumbnailer`, neutralizing `-`-prefixed and `proto:` filenames.
+pub(crate) fn ffmpeg_file_input(path: &Path) -> OsString {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut arg = OsString::from("file:");
+    arg.push(canon.as_os_str());
+    arg
+}
+
+/// Runs an external command with a hard wall-clock timeout and capped stdout capture.
+/// Never deadlocks on large stdout output and always kills & reaps timed-out children.
+pub(crate) fn run_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let cap = (max_stdout_bytes as u64).saturating_add(1);
+        let _ = stdout.by_ref().take(cap).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 4u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(sleep_ms));
+                sleep_ms = (sleep_ms + 4).min(20);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let bytes = reader.join().ok()?;
+    let status = status?;
+    if !status.success() || bytes.len() > max_stdout_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Runs an external command with a hard wall-clock timeout, discarding stdout/stderr.
+fn run_status_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 4u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(sleep_ms));
+                sleep_ms = (sleep_ms + 4).min(20);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Private `0700` temporary directory with guaranteed RAII cleanup on drop.
+struct PrivateTempDir {
+    path: PathBuf,
+}
+
+impl PrivateTempDir {
+    fn new(prefix: &str) -> std::io::Result<Self> {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = base.join(format!(
+            "rust-fm-{prefix}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+type AudioNegKey = (PathBuf, Option<i64>, u64);
+
+struct AudioNegativeCache {
+    entries: HashMap<AudioNegKey, u64>,
+    clock: u64,
+}
+
+impl AudioNegativeCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn contains(&mut self, key: &AudioNegKey) -> bool {
+        if let Some(tick) = self.entries.get_mut(key) {
+            self.clock = self.clock.wrapping_add(1);
+            *tick = self.clock;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert(&mut self, key: AudioNegKey) {
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(key, self.clock);
+        while self.entries.len() > MAX_NEGATIVE_AUDIO_CACHE {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, tick)| **tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove_for_path(&mut self, path: &Path) {
+        self.entries.retain(|(p, _, _), _| p != path);
+    }
+}
+
+fn audio_negative_cache() -> &'static Mutex<AudioNegativeCache> {
+    static CACHE: OnceLock<Mutex<AudioNegativeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AudioNegativeCache::new()))
+}
+
+fn is_audio_negatively_cached(path: &Path, mtime_secs: Option<i64>, size: u64) -> bool {
+    let key = (path.to_path_buf(), mtime_secs, size);
+    audio_negative_cache()
+        .lock()
+        .is_ok_and(|mut cache| cache.contains(&key))
+}
+
+fn record_audio_negative_miss(path: &Path, mtime_secs: Option<i64>, size: u64) {
+    if let Ok(mut cache) = audio_negative_cache().lock() {
+        cache.insert((path.to_path_buf(), mtime_secs, size));
+    }
+}
+
+fn clear_audio_negative_miss(path: &Path) {
+    if let Ok(mut cache) = audio_negative_cache().lock() {
+        cache.remove_for_path(path);
+    }
+}
+
 #[derive(Clone)]
 struct CachedThumb {
     width: u32,
@@ -36,6 +266,7 @@ struct CachedThumb {
     rgba: Vec<u8>,
     duration: Option<String>,
     src_mtime: Option<SystemTime>,
+    src_size: Option<u64>,
 }
 
 struct LruEntry<V> {
@@ -143,8 +374,7 @@ fn thumb_worker_count() -> usize {
     let detected = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    let count = env.unwrap_or(detected).clamp(1, 4);
-    if count == 0 { 1 } else { count }
+    env.unwrap_or(detected).clamp(1, 4)
 }
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const FAIL_APP_DIR: &str = "rust-fm";
@@ -213,6 +443,7 @@ impl Drop for ThumbnailWorker {
         let (lock, cvar) = &*self.queue;
         if let Ok(mut state) = lock.lock() {
             state.closed = true;
+            state.pending.clear();
             cvar.notify_all();
         }
     }
@@ -248,7 +479,7 @@ impl ThumbnailWorker {
             let fail_dir = fail_dir.clone();
             let mem_cache = Arc::clone(&mem_cache);
 
-            thread::Builder::new()
+            let _ = thread::Builder::new()
                 .name(format!("rust-fm-thumbs-{worker_idx}"))
                 .spawn(move || {
                     loop {
@@ -263,7 +494,7 @@ impl ThumbnailWorker {
                                     Err(_) => return,
                                 }
                             }
-                            if state.closed && state.pending.is_empty() {
+                            if state.closed {
                                 break;
                             }
                             state.pending.pop_back()
@@ -273,11 +504,16 @@ impl ThumbnailWorker {
                             continue;
                         };
 
-                        // Check bounded in-memory LRU cache first when mtime is known & unchanged.
+                        let req_size = fs::metadata(&req.path)
+                            .ok()
+                            .filter(|m| !m.is_dir())
+                            .map(|m| m.len());
+
+                        // Check bounded in-memory LRU cache first when mtime and size match.
                         let mem_hit = req.modified.and_then(|req_mtime| {
                             let mut cache = mem_cache.lock().ok()?;
                             let entry = cache.get(&req.path)?;
-                            if entry.src_mtime == Some(req_mtime) {
+                            if entry.src_mtime == Some(req_mtime) && entry.src_size == req_size {
                                 Some(ThumbResult::Ready {
                                     path: req.path.clone(),
                                     width: entry.width,
@@ -317,6 +553,7 @@ impl ThumbnailWorker {
                                         rgba: rgba.clone(),
                                         duration: duration.clone(),
                                         src_mtime: req.modified,
+                                        src_size: req_size,
                                     },
                                     byte_size,
                                 );
@@ -328,8 +565,7 @@ impl ThumbnailWorker {
                         }
                         repaint_ctx.request_repaint();
                     }
-                })
-                .expect("failed to spawn thumbnail worker thread");
+                });
         }
 
         Self { queue, rx: res_rx }
@@ -408,6 +644,17 @@ pub fn is_thumbnailable_video(path: &Path) -> bool {
     .any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+pub fn is_thumbnailable_audio(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    [
+        "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "aiff", "wv", "ape", "alac",
+    ]
+    .iter()
+    .any(|e| ext.eq_ignore_ascii_case(e))
+}
+
 pub fn is_thumbnailable_pdf(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -425,45 +672,76 @@ pub fn is_thumbnailable_media(path: &Path) -> bool {
 }
 
 pub fn is_thumbnailable(path: &Path) -> bool {
-    is_thumbnailable_media(path) || is_thumbnailable_pdf(path) || is_thumbnailable_svg(path)
+    is_thumbnailable_media(path)
+        || is_thumbnailable_audio(path)
+        || is_thumbnailable_pdf(path)
+        || is_thumbnailable_svg(path)
 }
 
-/// Renders the first page of a PDF document scaled to fit within `max_dim x max_dim` via `pdftoppm`.
-pub fn extract_pdf_page(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let prefix = std::env::temp_dir().join(format!(
-        "rust-fm-pdf-{}-{seq}-{nanos}",
-        std::process::id()
-    ));
-    let png_path = prefix.with_extension("png");
-
-    let status = Command::new("pdftoppm")
-        .args(["-png", "-f", "1", "-l", "1", "-singlefile", "-scale-to"])
-        .arg(max_dim.to_string())
-        .arg(path)
-        .arg(&prefix)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok();
-
-    let bytes = if status.is_some_and(|s| s.success()) {
-        fs::read(&png_path).ok()
+/// Extracts embedded album cover art from an audio file (MP3 ID3 APIC, FLAC PICTURE,
+/// M4A `covr`, OGG/Opus `METADATA_BLOCK_PICTURE`, etc.) directly via `ffmpeg` stdout pipe
+/// with zero temporary files, `file:` protocol safety, hard timeout, and `image::Limits`.
+pub fn extract_audio_cover(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_secs = meta.modified().ok().map(system_time_to_unix_secs);
+    let size = meta.len();
+    if is_audio_negatively_cached(path, mtime_secs, size) {
+        return None;
+    }
+    let res = extract_audio_cover_uncached(path, max_dim);
+    if res.is_none() {
+        record_audio_negative_miss(path, mtime_secs, size);
     } else {
-        None
-    };
-    let _ = fs::remove_file(&png_path);
+        clear_audio_negative_miss(path);
+    }
+    res
+}
 
-    let bytes = bytes?;
+fn extract_audio_cover_uncached(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin", "-i"])
+        .arg(ffmpeg_file_input(path))
+        .args([
+            "-an",
+            "-map",
+            "0:v:0",
+            "-vframes",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ]);
+    let bytes = run_output_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT, MAX_SUBPROCESS_IMAGE_BYTES)?;
     if bytes.is_empty() {
         return None;
     }
-    let img = image::load_from_memory(&bytes).ok()?;
+    let img = decode_image_from_memory_limited(&bytes).ok()?;
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
+    } else {
+        img
+    };
+    Some(resized.to_rgba8())
+}
+
+/// Renders the first page of a PDF document scaled to fit within `max_dim x max_dim` via
+/// `pdftoppm` streamed directly to stdout (zero temp files, `--` option terminator, timeout).
+pub fn extract_pdf_page(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
+    let mut cmd = Command::new("pdftoppm");
+    cmd.args(["-png", "-f", "1", "-l", "1", "-scale-to"])
+        .arg(max_dim.to_string())
+        .arg("--")
+        .arg(path);
+    let bytes = run_output_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT, MAX_SUBPROCESS_IMAGE_BYTES)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let img = decode_image_from_memory_limited(&bytes).ok()?;
     let resized = if img.width() > max_dim || img.height() > max_dim {
         img.thumbnail(max_dim, max_dim)
     } else {
@@ -474,22 +752,19 @@ pub fn extract_pdf_page(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
 
 /// Rasterizes an SVG file scaled to fit within `max_dim x max_dim` via `rsvg-convert`.
 pub fn extract_svg_image(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
-    let output = Command::new("rsvg-convert")
-        .arg("-w")
+    let mut cmd = Command::new("rsvg-convert");
+    cmd.arg("-w")
         .arg(max_dim.to_string())
         .arg("-h")
         .arg(max_dim.to_string())
         .arg("--keep-aspect-ratio")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-
-    if !output.status.success() || output.stdout.is_empty() {
+        .arg("--")
+        .arg(path);
+    let bytes = run_output_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT, MAX_SUBPROCESS_IMAGE_BYTES)?;
+    if bytes.is_empty() {
         return None;
     }
-    let img = image::load_from_memory(&output.stdout).ok()?;
+    let img = decode_image_from_memory_limited(&bytes).ok()?;
     let resized = if img.width() > max_dim || img.height() > max_dim {
         img.thumbnail(max_dim, max_dim)
     } else {
@@ -511,19 +786,12 @@ pub fn extract_video_frame(path: &Path, max_dim: u32) -> Option<image::RgbaImage
 }
 
 fn extract_video_frame_ffmpegthumbnailer(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_png = std::env::temp_dir().join(format!(
-        "rust-fm-vthumb-{}-{seq}-{nanos}.png",
-        std::process::id()
-    ));
+    let tmp_dir = PrivateTempDir::new("vthumb").ok()?;
+    let tmp_png = tmp_dir.path().join("frame.png");
 
-    let status = Command::new("ffmpegthumbnailer")
-        .arg("-i")
-        .arg(path)
+    let mut cmd = Command::new("ffmpegthumbnailer");
+    cmd.arg("-i")
+        .arg(ffmpeg_file_input(path))
         .arg("-o")
         .arg(&tmp_png)
         .arg("-s")
@@ -532,24 +800,17 @@ fn extract_video_frame_ffmpegthumbnailer(path: &Path, max_dim: u32) -> Option<im
         .arg("10%")
         .arg("-c")
         .arg("png")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok();
+        .arg("-P")
+        .arg("file");
 
-    let bytes = if status.is_some_and(|s| s.success()) {
-        fs::read(&tmp_png).ok()
-    } else {
-        None
-    };
-    let _ = fs::remove_file(&tmp_png);
-
-    let bytes = bytes?;
-    if bytes.is_empty() {
+    if !run_status_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT) {
         return None;
     }
-    let img = image::load_from_memory(&bytes).ok()?;
+    let bytes = fs::read(&tmp_png).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_SUBPROCESS_IMAGE_BYTES {
+        return None;
+    }
+    let img = decode_image_from_memory_limited(&bytes).ok()?;
     let resized = if img.width() > max_dim || img.height() > max_dim {
         img.thumbnail(max_dim, max_dim)
     } else {
@@ -566,14 +827,14 @@ fn extract_video_frame_ffmpeg(
     let scale_filter = format!(
         "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
     );
-    let output = Command::new("ffmpeg")
-        .arg("-nostdin")
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-nostdin")
         .arg("-v")
         .arg("error")
         .arg("-ss")
         .arg(seek_secs)
         .arg("-i")
-        .arg(path)
+        .arg(ffmpeg_file_input(path))
         .arg("-frames:v")
         .arg("1")
         .arg("-vf")
@@ -582,16 +843,13 @@ fn extract_video_frame_ffmpeg(
         .arg("image2pipe")
         .arg("-vcodec")
         .arg("png")
-        .arg("pipe:1")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .arg("pipe:1");
 
-    if !output.status.success() || output.stdout.is_empty() {
+    let bytes = run_output_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT, MAX_SUBPROCESS_IMAGE_BYTES)?;
+    if bytes.is_empty() {
         return None;
     }
-    let img = image::load_from_memory(&output.stdout).ok()?;
+    let img = decode_image_from_memory_limited(&bytes).ok()?;
     let resized = if img.width() > max_dim || img.height() > max_dim {
         img.thumbnail(max_dim, max_dim)
     } else {
@@ -909,24 +1167,18 @@ pub fn format_video_duration(secs: f64) -> String {
 
 /// Probes formatted video duration via `ffprobe` for video thumbnail duration pills.
 pub fn probe_video_duration(path: &Path) -> Option<String> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+    ])
+    .arg(ffmpeg_file_input(path));
+    let bytes = run_output_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT, MAX_SUBPROCESS_TEXT_BYTES)?;
+    let text = String::from_utf8_lossy(&bytes);
     let secs = text.trim().parse::<f64>().ok()?;
     if secs.is_finite() && secs >= 0.0 {
         Some(format_video_duration(secs))
@@ -1212,7 +1464,18 @@ fn is_cache_fresh_chunks(
     chunks: &[(String, String)],
     cache_mtime: Option<SystemTime>,
     src_modified: Option<SystemTime>,
+    src_size: Option<u64>,
 ) -> bool {
+    if let (Some(size_str), Some(expected_size)) = (png_text_value(chunks, "Thumb::Size"), src_size)
+    {
+        let Ok(thumb_size) = size_str.trim().parse::<u64>() else {
+            return false;
+        };
+        if thumb_size != expected_size {
+            return false;
+        }
+    }
+
     if let Some(mtime_str) = png_text_value(chunks, "Thumb::MTime") {
         let Ok(thumb_secs) = mtime_str.trim().parse::<i64>() else {
             return false;
@@ -1237,14 +1500,19 @@ fn is_cache_fresh_bytes(
     png_bytes: &[u8],
     cache_mtime: Option<SystemTime>,
     src_modified: Option<SystemTime>,
+    src_size: Option<u64>,
 ) -> bool {
     let Some(chunks) = read_png_text_chunks(png_bytes) else {
         return false;
     };
-    is_cache_fresh_chunks(&chunks, cache_mtime, src_modified)
+    is_cache_fresh_chunks(&chunks, cache_mtime, src_modified, src_size)
 }
 
-fn is_fail_marker_fresh(fail_path: &Path, src_modified: Option<SystemTime>) -> bool {
+fn is_fail_marker_fresh(
+    fail_path: &Path,
+    src_modified: Option<SystemTime>,
+    src_size: Option<u64>,
+) -> bool {
     let Some(src_m) = src_modified else {
         return false;
     };
@@ -1260,6 +1528,15 @@ fn is_fail_marker_fresh(fail_path: &Path, src_modified: Option<SystemTime>) -> b
     let Some(chunks) = read_png_text_chunks(&bytes) else {
         return false;
     };
+    if let (Some(size_str), Some(expected_size)) = (png_text_value(&chunks, "Thumb::Size"), src_size)
+    {
+        let Ok(fail_size) = size_str.trim().parse::<u64>() else {
+            return false;
+        };
+        if fail_size != expected_size {
+            return false;
+        }
+    }
     let Some(mtime_str) = png_text_value(&chunks, "Thumb::MTime") else {
         return false;
     };
@@ -1269,7 +1546,12 @@ fn is_fail_marker_fresh(fail_path: &Path, src_modified: Option<SystemTime>) -> b
     fail_secs == system_time_to_unix_secs(src_m)
 }
 
-fn write_fail_marker(fail_path: &Path, uri: &str, src_mtime_secs: Option<i64>) {
+fn write_fail_marker(
+    fail_path: &Path,
+    uri: &str,
+    src_mtime_secs: Option<i64>,
+    src_size: Option<u64>,
+) {
     let blank = image::DynamicImage::ImageRgba8(image::RgbaImage::new(1, 1));
     let mut png_bytes = Vec::new();
     if blank
@@ -1280,9 +1562,13 @@ fn write_fail_marker(fail_path: &Path, uri: &str, src_mtime_secs: Option<i64>) {
     }
 
     let mtime_str = src_mtime_secs.map(|s| s.to_string());
+    let size_str = src_size.map(|s| s.to_string());
     let mut entries: Vec<(&str, &str)> = vec![("Thumb::URI", uri)];
     if let Some(m) = &mtime_str {
         entries.push(("Thumb::MTime", m.as_str()));
+    }
+    if let Some(sz) = &size_str {
+        entries.push(("Thumb::Size", sz.as_str()));
     }
 
     if let Some(injected) = inject_png_text_chunks(&png_bytes, &entries) {
@@ -1302,13 +1588,19 @@ fn generate_or_load_thumb(
         };
     };
     let is_dir = meta.is_dir();
+    if !is_dir && !meta.is_file() {
+        return ThumbResult::Failed {
+            path: path.to_path_buf(),
+        };
+    }
     let is_video = !is_dir && is_thumbnailable_video(path);
+    let is_audio = !is_dir && is_thumbnailable_audio(path);
     let is_pdf = !is_dir && is_thumbnailable_pdf(path);
     let is_svg = !is_dir && is_thumbnailable_svg(path);
-    // Videos & PDFs are decoded via external tools without loading the whole file into RAM,
-    // so only enforce the configured image byte cap on raw image/SVG files.
+    // Videos, audio, and PDFs are decoded via external tools without loading the whole file
+    // into RAM, so only enforce the configured image byte cap on raw image/SVG files.
     let img_byte_cap = max_thumb_image_bytes();
-    if !is_dir && !is_video && !is_pdf && meta.len() > img_byte_cap {
+    if !is_dir && !is_video && !is_audio && !is_pdf && meta.len() > img_byte_cap {
         return ThumbResult::Failed {
             path: path.to_path_buf(),
         };
@@ -1317,19 +1609,20 @@ fn generate_or_load_thumb(
     let (uri, filename) = canonical_uri_and_filename(path);
     let src_mtime = src_modified.or_else(|| meta.modified().ok());
     let src_mtime_secs = src_mtime.map(system_time_to_unix_secs);
+    let src_size = if is_dir { None } else { Some(meta.len()) };
 
     let cache_path = cache_dir.map(|dir| dir.join(&filename));
     let fail_path = fail_dir.map(|dir| dir.join(&filename));
 
-    // Try Freedesktop thumbnail cache hit first if fresh via Thumb::MTime (or mtime fallback).
+    // Try Freedesktop thumbnail cache hit first if fresh via Thumb::MTime + Thumb::Size.
     // Parse PNG tEXt chunks once to check freshness and extract video duration in one pass.
     if let Some(cp) = &cache_path
         && let Ok(cache_meta) = fs::metadata(cp)
         && cache_meta.len() <= MAX_THUMB_FILE_BYTES
         && let Ok(bytes) = fs::read(cp)
         && let Some(chunks) = read_png_text_chunks(&bytes)
-        && is_cache_fresh_chunks(&chunks, cache_meta.modified().ok(), src_mtime)
-        && let Ok(img) = image::load_from_memory(&bytes)
+        && is_cache_fresh_chunks(&chunks, cache_meta.modified().ok(), src_mtime, src_size)
+        && let Ok(img) = decode_image_from_memory_limited(&bytes)
     {
         let duration = png_text_value(&chunks, "Thumb::VideoDuration").map(str::to_owned);
         let rgba = img.to_rgba8();
@@ -1343,23 +1636,45 @@ fn generate_or_load_thumb(
         };
     }
 
-    // Skip re-decoding corrupt files while a matching fail marker is current.
-    if let Some(fp) = &fail_path
-        && is_fail_marker_fresh(fp, src_mtime)
-    {
+    // Fast in-memory negative miss hit for audio files known to lack embedded cover art.
+    if is_audio && is_audio_negatively_cached(path, src_mtime_secs, meta.len()) {
         return ThumbResult::Failed {
             path: path.to_path_buf(),
         };
     }
 
-    // Cache miss: render folder icon/collage, extract video/pdf/svg, or decode source image.
+    // Skip re-decoding corrupt or artless files while a matching fail marker is current.
+    if let Some(fp) = &fail_path
+        && is_fail_marker_fresh(fp, src_mtime, src_size)
+    {
+        if is_audio {
+            record_audio_negative_miss(path, src_mtime_secs, meta.len());
+        }
+        return ThumbResult::Failed {
+            path: path.to_path_buf(),
+        };
+    }
+
+    // Cache miss: render folder icon/collage, extract audio/video/pdf/svg, or decode source image.
     let mut duration: Option<String> = None;
     let rgba = if is_dir {
         render_folder_collage_icon(path, THUMB_DIM, cache_dir, fail_dir)
+    } else if is_audio {
+        let Some(cover) = extract_audio_cover_uncached(path, THUMB_DIM) else {
+            record_audio_negative_miss(path, src_mtime_secs, meta.len());
+            if let Some(fp) = &fail_path {
+                write_fail_marker(fp, &uri, src_mtime_secs, src_size);
+            }
+            return ThumbResult::Failed {
+                path: path.to_path_buf(),
+            };
+        };
+        clear_audio_negative_miss(path);
+        cover
     } else if is_video {
         let Some(frame) = extract_video_frame(path, THUMB_DIM) else {
             if let Some(fp) = &fail_path {
-                write_fail_marker(fp, &uri, src_mtime_secs);
+                write_fail_marker(fp, &uri, src_mtime_secs, src_size);
             }
             return ThumbResult::Failed {
                 path: path.to_path_buf(),
@@ -1370,7 +1685,7 @@ fn generate_or_load_thumb(
     } else if is_pdf {
         let Some(page) = extract_pdf_page(path, THUMB_DIM) else {
             if let Some(fp) = &fail_path {
-                write_fail_marker(fp, &uri, src_mtime_secs);
+                write_fail_marker(fp, &uri, src_mtime_secs, src_size);
             }
             return ThumbResult::Failed {
                 path: path.to_path_buf(),
@@ -1380,7 +1695,7 @@ fn generate_or_load_thumb(
     } else if is_svg {
         let Some(raster) = extract_svg_image(path, THUMB_DIM) else {
             if let Some(fp) = &fail_path {
-                write_fail_marker(fp, &uri, src_mtime_secs);
+                write_fail_marker(fp, &uri, src_mtime_secs, src_size);
             }
             return ThumbResult::Failed {
                 path: path.to_path_buf(),
@@ -1388,9 +1703,9 @@ fn generate_or_load_thumb(
         };
         raster
     } else {
-        let Ok(img) = image::open(path) else {
+        let Ok(img) = decode_image_file_limited(path) else {
             if let Some(fp) = &fail_path {
-                write_fail_marker(fp, &uri, src_mtime_secs);
+                write_fail_marker(fp, &uri, src_mtime_secs, src_size);
             }
             return ThumbResult::Failed {
                 path: path.to_path_buf(),
@@ -1452,7 +1767,7 @@ mod tests {
 
     impl ScratchDir {
         fn new(label: &str) -> Self {
-            let base = PathBuf::from("/var/tmp/pip-scratch/opencode");
+            let base = std::env::temp_dir();
             fs::create_dir_all(&base).expect("create scratch base");
             let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
             let nanos = SystemTime::now()
@@ -1667,11 +1982,29 @@ mod tests {
         );
         assert!(image::load_from_memory(&cached_bytes).is_ok());
 
-        // Overwrite source with a green image, but query with the SAME mtime (t1):
-        // must hit cache and return the cached red pixels.
+        // Overwrite source with a DIFFERENT-sized green image while keeping the same mtime (t1):
+        // Thumb::Size mismatch MUST invalidate the cache and decode the new green image.
         let green_png = make_solid_png_bytes(16, 16, [0, 255, 0, 255]);
+        assert_ne!(green_png.len(), red_png.len());
         fs::write(&src_path, &green_png).expect("write green source image");
 
+        let size_invalidated = generate_or_load_thumb(
+            &src_path,
+            Some(t1),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        match size_invalidated {
+            ThumbResult::Ready { rgba, .. } => {
+                assert_eq!(&rgba[..4], &[0, 255, 0, 255]);
+            }
+            ThumbResult::Failed { .. } => panic!("expected size-invalidated Ready thumbnail"),
+        }
+
+        // Overwrite source with corrupt bytes of the EXACT same length while keeping t1:
+        // must hit cache (same Thumb::MTime AND Thumb::Size) and return cached green pixels.
+        let same_size_garbage = vec![b'X'; green_png.len()];
+        fs::write(&src_path, &same_size_garbage).expect("write same-size placeholder");
         let hit = generate_or_load_thumb(
             &src_path,
             Some(t1),
@@ -1680,12 +2013,14 @@ mod tests {
         );
         match hit {
             ThumbResult::Ready { rgba, .. } => {
-                assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
+                assert_eq!(&rgba[..4], &[0, 255, 0, 255]);
             }
             ThumbResult::Failed { .. } => panic!("expected cached Ready hit"),
         }
 
-        // Query with a DIFFERENT mtime (t2): must invalidate and decode the green image.
+        // Restore a valid blue PNG and query with a DIFFERENT mtime (t2): must invalidate and decode blue.
+        let blue_png = make_solid_png_bytes(16, 16, [0, 0, 255, 255]);
+        fs::write(&src_path, &blue_png).expect("write blue source image");
         let invalidated = generate_or_load_thumb(
             &src_path,
             Some(t2),
@@ -1694,7 +2029,7 @@ mod tests {
         );
         match invalidated {
             ThumbResult::Ready { rgba, .. } => {
-                assert_eq!(&rgba[..4], &[0, 255, 0, 255]);
+                assert_eq!(&rgba[..4], &[0, 0, 255, 255]);
             }
             ThumbResult::Failed { .. } => panic!("expected regenerated Ready thumbnail"),
         }
@@ -1708,9 +2043,9 @@ mod tests {
 
         // Fallback when Thumb::MTime is absent: uses cache_mtime >= src_mtime.
         let plain_png = make_solid_png_bytes(8, 8, [0, 0, 255, 255]);
-        assert!(is_cache_fresh_bytes(&plain_png, Some(t2), Some(t1)));
-        assert!(is_cache_fresh_bytes(&plain_png, Some(t1), Some(t1)));
-        assert!(!is_cache_fresh_bytes(&plain_png, Some(t1), Some(t2)));
+        assert!(is_cache_fresh_bytes(&plain_png, Some(t2), Some(t1), Some(42)));
+        assert!(is_cache_fresh_bytes(&plain_png, Some(t1), Some(t1), Some(42)));
+        assert!(!is_cache_fresh_bytes(&plain_png, Some(t1), Some(t2), Some(42)));
     }
 
     #[test]
@@ -1761,9 +2096,20 @@ mod tests {
             Some("1700001000")
         );
 
-        // Replace with a valid PNG, but keep the same mtime (t1):
+        // Replace with a valid PNG of the SAME byte size while keeping mtime t1:
         // fail marker must short-circuit and skip re-decoding.
         let valid_png = make_solid_png_bytes(128, 128, [10, 20, 30, 255]);
+        // Re-seed corrupt file with exact same length as valid_png to verify same-size fail-marker hit.
+        let same_len_corrupt = vec![b'!'; valid_png.len()];
+        fs::write(&img_path, &same_len_corrupt).expect("write sized corrupt file");
+        let first_sized = generate_or_load_thumb(
+            &img_path,
+            Some(t1),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        assert!(matches!(first_sized, ThumbResult::Failed { .. }));
+
         fs::write(&img_path, &valid_png).expect("replace with valid PNG");
 
         let skipped = generate_or_load_thumb(
@@ -2030,12 +2376,21 @@ mod tests {
         assert!(matches!(first, ThumbResult::Failed { .. }));
         assert!(fail_file_for(&fail_dir, &vpath).exists());
 
-        // Replace with valid video, same mtime -> short-circuited by fail marker
+        // Replace with valid video, keep same mtime -> size change invalidates fail marker, OR
+        // same size + same mtime -> short-circuited by fail marker.
         assert!(generate_test_video(
             &vpath,
             "1",
             &["-c:v", "libx264", "-pix_fmt", "yuv420p"]
         ));
+        let valid_bytes = fs::read(&vpath).unwrap();
+        // Write corrupt bytes of identical length to test same-mtime+same-size fail marker hit.
+        fs::write(&vpath, vec![0u8; valid_bytes.len()]).unwrap();
+        assert!(matches!(
+            generate_or_load_thumb(&vpath, Some(t1), Some(&normal_dir), Some(&fail_dir)),
+            ThumbResult::Failed { .. }
+        ));
+        fs::write(&vpath, &valid_bytes).unwrap();
         let skipped = generate_or_load_thumb(&vpath, Some(t1), Some(&normal_dir), Some(&fail_dir));
         assert!(matches!(skipped, ThumbResult::Failed { .. }));
 
@@ -2224,9 +2579,10 @@ startxref\n261\n%%EOF\n";
             Some("0:05")
         );
 
-        // Overwrite source with corrupt bytes while keeping the same mtime:
+        // Overwrite source with corrupt bytes of the EXACT same length while keeping mtime t1:
         // cache hit must still return "0:05" with zero ffprobe invocation.
-        fs::write(&vpath, b"corrupted").unwrap();
+        let orig_len = fs::metadata(&vpath).unwrap().len() as usize;
+        fs::write(&vpath, vec![0u8; orig_len]).unwrap();
         let hit = generate_or_load_thumb(&vpath, Some(t1), Some(&large_dir), Some(&fail_dir));
         match hit {
             ThumbResult::Ready { duration, .. } => {
@@ -2411,5 +2767,183 @@ startxref\n261\n%%EOF\n";
             render_folder_collage_icon(&album, 256, Some(&cache_dir), Some(&fail_dir));
         assert_eq!(disabled_img.get_pixel(73, 113).0, [70, 116, 196, 255]);
         set_folder_previews_enabled(true);
+    }
+
+    #[test]
+    fn audio_extension_detection_covers_all_supported_formats() {
+        for ext in [
+            "mp3", "MP3", "flac", "FLAC", "m4a", "aac", "ogg", "opus", "wav", "wma", "aiff",
+            "wv", "ape", "alac",
+        ] {
+            let p = PathBuf::from(format!("/tmp/track.{ext}"));
+            assert!(is_thumbnailable_audio(&p), "expected audio for .{ext}");
+            assert!(is_thumbnailable(&p), "expected thumbnailable for .{ext}");
+            assert!(!is_thumbnailable_image(&p));
+            assert!(!is_thumbnailable_video(&p));
+        }
+        assert!(!is_thumbnailable_audio(Path::new("/tmp/photo.png")));
+        assert!(!is_thumbnailable_audio(Path::new("/tmp/clip.mp4")));
+        assert!(!is_thumbnailable_audio(Path::new("/tmp/readme.txt")));
+    }
+
+    #[test]
+    fn audio_cover_extraction_cache_freshness_and_negative_cache() {
+        let scratch = ScratchDir::new("audio-cover");
+        let cache_dir = scratch.path.join("thumbnails").join("large");
+        let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
+
+        // Create a vivid red cover PNG and embed it into an MP3 with a tricky `-`-prefixed name.
+        let cover_png = scratch.path.join("cover.png");
+        fs::write(&cover_png, make_solid_png_bytes(128, 128, [235, 30, 40, 255])).unwrap();
+
+        let mp3_with_cover = scratch.path.join("-song:with_cover.mp3");
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo",
+                "-i",
+            ])
+            .arg(&cover_png)
+            .args([
+                "-t",
+                "0.5",
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:a",
+                "libmp3lame",
+                "-c:v",
+                "mjpeg",
+                "-id3v2_version",
+                "3",
+                "-disposition:v:0",
+                "attached_pic",
+            ])
+            .arg(&mp3_with_cover)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            // Gracefully skip if ffmpeg/libmp3lame is unavailable in minimal environments.
+            return;
+        }
+
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_050_000);
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_700_050_060);
+        let res = generate_or_load_thumb(
+            &mp3_with_cover,
+            Some(t1),
+            Some(&cache_dir),
+            Some(&fail_dir),
+        );
+        match res {
+            ThumbResult::Ready {
+                width,
+                height,
+                rgba,
+                ..
+            } => {
+                assert_eq!((width, height), (128, 128));
+                // JPEG round-trip preserves strong red channel Dominance
+                assert!(rgba[0] > 180 && rgba[1] < 80 && rgba[2] < 80, "px={:?}", &rgba[..4]);
+            }
+            ThumbResult::Failed { .. } => panic!("expected embedded audio cover thumbnail"),
+        }
+
+        // Verify FreeDesktop cache PNG + Thumb::MTime + Thumb::Size written cleanly.
+        let cache_file = cache_dir.join(thumbnail_cache_filename(&mp3_with_cover));
+        assert!(cache_file.exists());
+        let cached_bytes = fs::read(&cache_file).unwrap();
+        let chunks = read_png_text_chunks(&cached_bytes).unwrap();
+        assert_eq!(png_text_value(&chunks, "Thumb::MTime"), Some("1700050000"));
+        assert_eq!(
+            png_text_value(&chunks, "Thumb::Size"),
+            Some(fs::metadata(&mp3_with_cover).unwrap().len().to_string().as_str())
+        );
+
+        // Cache hit on same mtime + size
+        assert!(matches!(
+            generate_or_load_thumb(&mp3_with_cover, Some(t1), Some(&cache_dir), Some(&fail_dir)),
+            ThumbResult::Ready { .. }
+        ));
+
+        // Now test audio WITHOUT cover art -> negative in-memory cache prevents re-spawning ffmpeg.
+        let mp3_no_cover = scratch.path.join("no_cover.mp3");
+        let ok_plain = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo",
+                "-t",
+                "0.5",
+                "-c:a",
+                "libmp3lame",
+            ])
+            .arg(&mp3_no_cover)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok_plain, "ffmpeg should generate plain mp3");
+
+        let no_cover_size = fs::metadata(&mp3_no_cover).unwrap().len();
+        let miss = generate_or_load_thumb(&mp3_no_cover, Some(t1), None, None);
+        assert!(matches!(miss, ThumbResult::Failed { .. }));
+        assert!(is_audio_negatively_cached(
+            &mp3_no_cover,
+            Some(system_time_to_unix_secs(t1)),
+            no_cover_size
+        ));
+
+        // Different mtime or different size misses negative cache cleanly.
+        assert!(!is_audio_negatively_cached(
+            &mp3_no_cover,
+            Some(system_time_to_unix_secs(t2)),
+            no_cover_size
+        ));
+        assert!(!is_audio_negatively_cached(
+            &mp3_no_cover,
+            Some(system_time_to_unix_secs(t1)),
+            no_cover_size + 1
+        ));
+
+        // Replacing artless MP3 with cover-bearing MP3 (different size/mtime) extracts cover cleanly!
+        fs::copy(&mp3_with_cover, &mp3_no_cover).unwrap();
+        let recovered = generate_or_load_thumb(
+            &mp3_no_cover,
+            Some(t2),
+            Some(&cache_dir),
+            Some(&fail_dir),
+        );
+        assert!(matches!(recovered, ThumbResult::Ready { .. }));
+    }
+
+    #[test]
+    fn worker_drop_clears_pending_queue_immediately() {
+        let worker = ThumbnailWorker::spawn(egui::Context::default());
+        let queue_ref = Arc::clone(&worker.queue);
+        for i in 0..100 {
+            worker.request(PathBuf::from(format!("/nonexistent/queued_{i}.png")), None);
+        }
+        drop(worker);
+        let (lock, _) = &*queue_ref;
+        let state = lock.lock().unwrap();
+        assert!(state.closed);
+        assert!(state.pending.is_empty());
     }
 }

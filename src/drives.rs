@@ -389,7 +389,13 @@ fn should_skip_partition(
     }
     if let Some(mp) = mount_point {
         let s = mp.to_string_lossy();
-        if s.starts_with("/boot") || s.starts_with("/efi") || s.starts_with("/var/") {
+        let is_boot = s == "/boot" || s.starts_with("/boot/");
+        let is_efi = s == "/efi" || s.starts_with("/efi/");
+        let is_sys_var = s.starts_with("/var/")
+            && s != "/var/mnt"
+            && !s.starts_with("/var/mnt/")
+            && !s.starts_with("/var/run/media/");
+        if is_boot || is_efi || is_sys_var {
             return true;
         }
     }
@@ -704,6 +710,7 @@ pub fn parse_udisksctl_mount_output(stdout: &str) -> Option<PathBuf> {
 
 fn udisksctl_mount(device: &str) -> Result<Option<PathBuf>, String> {
     let output = Command::new("udisksctl")
+        .env("LC_ALL", "C")
         .args(["mount", "-b", device, "--no-user-interaction"])
         .stdin(Stdio::null())
         .output()
@@ -725,7 +732,7 @@ fn udisksctl_mount(device: &str) -> Result<Option<PathBuf>, String> {
 
 fn udisksctl_unmount(device: &str, force: bool) -> Result<(), String> {
     let mut cmd = Command::new("udisksctl");
-    cmd.args(["unmount", "-b", device]);
+    cmd.env("LC_ALL", "C").args(["unmount", "-b", device]);
     if force {
         cmd.arg("--force");
     }
@@ -751,7 +758,8 @@ fn udisksctl_unmount(device: &str, force: bool) -> Result<(), String> {
 
 fn lazy_umount(mount_point: &Path) -> Result<(), String> {
     let output = Command::new("umount")
-        .arg("-l")
+        .env("LC_ALL", "C")
+        .args(["-l", "--"])
         .arg(mount_point)
         .stdin(Stdio::null())
         .output()
@@ -773,6 +781,7 @@ fn lazy_umount(mount_point: &Path) -> Result<(), String> {
 
 fn udisksctl_power_off(device: &str) -> Result<(), String> {
     let output = Command::new("udisksctl")
+        .env("LC_ALL", "C")
         .args(["power-off", "-b", device, "--no-user-interaction"])
         .stdin(Stdio::null())
         .output()
@@ -1071,6 +1080,60 @@ async fn power_off_object(
         }
     }
 
+    // Also unmount any sibling mounted partitions belonging to the same physical drive
+    // so multi-partition USB drives power off cleanly without failing on busy siblings.
+    if let Ok(objects) = udisks.client.object_manager().get_managed_objects().await {
+        for (obj_path, interfaces) in objects {
+            let obj_str = obj_path.as_str();
+            if obj_str == fs_object_path
+                || !interfaces.contains_key("org.freedesktop.UDisks2.Filesystem")
+                || !interfaces.contains_key("org.freedesktop.UDisks2.Block")
+            {
+                continue;
+            }
+            let Ok(block) = udisks2::block::BlockProxy::builder(conn)
+                .path(obj_path.clone())
+                .build()
+                .await
+            else {
+                continue;
+            };
+            let Ok(sibling_drive) = block.drive().await else {
+                continue;
+            };
+            if sibling_drive.as_str() != drive_object_path {
+                continue;
+            }
+            let Ok(sibling_fs) = udisks2::filesystem::FilesystemProxy::builder(conn)
+                .path(obj_path.clone())
+                .build()
+                .await
+            else {
+                continue;
+            };
+            let mounted = !sibling_fs.mount_points().await.unwrap_or_default().is_empty();
+            if !mounted {
+                continue;
+            }
+            match unmount_object(udisks, obj_str, force).await {
+                UnmountOutcome::Ok(_) => {}
+                UnmountOutcome::Busy {
+                    label,
+                    mount_point,
+                    blockers,
+                    ..
+                } => {
+                    return PowerOffOutcome::Busy {
+                        label,
+                        mount_point,
+                        blockers,
+                    };
+                }
+                UnmountOutcome::Err(err) => return PowerOffOutcome::Err(err),
+            }
+        }
+    }
+
     let drive_obj = match udisks2::zbus::ObjectPath::try_from(drive_object_path) {
         Ok(p) => p,
         Err(e) => return PowerOffOutcome::Err(format!("Invalid drive object path: {e}")),
@@ -1265,6 +1328,25 @@ mod tests {
             32_000_000,
             "vfat",
             None
+        ));
+        // /var/mnt/* and /var/run/media/* (immutable distros) must remain visible, while /var/lib/* is hidden.
+        assert!(!should_skip_partition(
+            "/dev/sdc1",
+            128_000_000_000,
+            "ext4",
+            Some(Path::new("/var/mnt/Games"))
+        ));
+        assert!(!should_skip_partition(
+            "/dev/sdd1",
+            64_000_000_000,
+            "exfat",
+            Some(Path::new("/var/run/media/user/Backup"))
+        ));
+        assert!(should_skip_partition(
+            "/dev/nvme0n1p4",
+            10_000_000_000,
+            "ext4",
+            Some(Path::new("/var/lib/containers"))
         ));
     }
 

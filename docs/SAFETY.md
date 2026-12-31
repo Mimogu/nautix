@@ -2,6 +2,27 @@
 
 Test only in a fresh disposable directory and isolated user profile. Names below are relative to that directory. Keep the existing data set for inspection after a failure. These are release criteria, not promises about the current binary.
 
+## UI overhaul, audio covers & P0/P1 stress-audit hardening · 31 December 2026
+
+Environment: Linux, isolated temporary `HOME`, `TMPDIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, with `DISPLAY`, `WAYLAND_DISPLAY`, and `DBUS_SESSION_BUS_ADDRESS` unset for headless checks (`CARGO_HOME` pointed at local offline crate cache), plus real rendered PNG visual verification under Xvfb (`1280×800` and `840×560`).
+
+Commands and results:
+- `cargo clippy --offline --locked --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+- `RUSTFLAGS="-D dead_code -D unused_imports -D unused_variables" cargo check --offline --locked --all-targets`: **0 warnings, 0 errors**.
+- `cargo test --offline --locked -- --test-threads=2`: **225 passed, 0 failed, 0 ignored** (up from 184 baseline; +41 new security, safety, audio-cover, WCAG contrast, and interactive UI regression tests).
+- `cargo build --offline --locked --release`: **PASS** (0 warnings; zero new `Cargo.toml`/`Cargo.lock` dependencies).
+- Real Xvfb PNG visual audit across **9 rendered views** (Obsidian Grid with embedded MP3 album covers + `+`/`✓` multi-select + 3-zone status bar, Dolphin right-click context menu with aligned submenus, click-anywhere pre-selected location bar, List + Split View non-overlapping columns, Compact View inline checkboxes, Daylight light theme contrast + audio preview, compact Settings Thumbnails & Appearance tabs, and compact `840×560` Command Drawer): **all 9 visually verified clean** after fixing 5 layout defects caught in Round 1.
+
+Verified P0/P1 stress-audit & UI fixes:
+- **Expanded tree child safety (`app.rs`)**: `ContextAction` and `visible_rects` pass `PathBuf` (never `usize` `idx = 0`), with expanded-child-aware `selected_paths()` and `primary_selected_entry()` (`app::tests::expanded_tree_child_context_action_never_acts_on_entries_zero`).
+- **Shortcut recorder isolation (`app.rs`)**: `handle_shortcuts` gates on `rebinding_action.is_none()` and clears recorder state on Settings close/tab switch (`app::tests::shortcut_recorder_blocks_delete_and_clears_on_close`).
+- **INI injection & `NaN` float hardening (`fs_ops.rs`, `tags.rs`, `shortcuts.rs`)**: Escaped `\`, `\n`, `\r` in `FmPrefs` and `#`/`;`/`[` keys in `TagStore`; guarded all parsed `f32` values with `is_finite()`; validated conflicts in `ShortcutStore::load_from`.
+- **Command & archive security (`custom_actions.rs`, `open_with.rs`, `archives.rs`, `fs_ops.rs`, `checksum.rs`, `remote.rs`, `drives.rs`, `cmd_drawer.rs`, `portals.rs`)**: Fixed quoted `"%f"`/`'%f'` shell injection; added `(dev, ino)` cycle guard + depth cap in `.desktop` scanner; pre-validated archive members (`..`, absolute paths, escaping symlinks/hardlinks) + `--force-local --no-same-owner --no-same-permissions` + `./`-prefixed `7z` args + `Stdio::null()`; fail-closed relative `.sha256` manifest canonicalization + FIFO rejection + 16 MiB cap; masked `set_executable` to read bits (`(mode & 0o444) >> 2`) and refused symlinks; `waitid` before `child.wait()` in `cmd_drawer` (blocks PID-reuse `SIGKILL` race) + bounded line/channel caps; redacted inline credentials in `remote.rs`; unmounted sibling partitions before `power_off` in `drives.rs`; reaped detached GUI child launches (zero zombies).
+- **Audio covers & media hardening (`thumbs.rs`, `preview.rs`, `theme.rs`, `icons.rs`)**: Embedded album cover extraction (`MP3`/`FLAC`/`M4A`/`OGG`/`Opus`/etc.) via `ffmpeg` stdout pipe with zero `/tmp`, 5s timeout, `image::Limits` (16384×16384 / 128 MiB), `Thumb::MTime`+`Thumb::Size` freshness check, negative miss cache, `PreviewData::Audio` + `AudioMeta`, WCAG AAA `on_accent`, and WCAG AA Daylight category inks.
+- **Interactive UI & MDI (`app.rs`)**: Working `+`/`✓` hover multi-select across Grid/List/Compact, zero-overlap 3-region status bar, click-anywhere pre-selected location bar, Dolphin/Thunar context menus (5-icon top strip removed), MDI `Escape` dismissal & worker cancellation, singleton Smart Search payload replacement, modal focus sync & `pending_modals` queue, and Trash View `confirm_permanent_delete` + error surfacing.
+
+Remaining live checks (not covered by headless or Xvfb single-app runs): live Wayland compositor input/shortcuts, cross-app clipboard (`OPS-05`), native Wayland fractional HiDPI scaling, screen-reader accessibility labels (`UI-04`), removable-volume Trash (`OPS-04`), external cross-app drag targets (`DND-03`, `DND-04`), and large-tree interaction on modest real hardware (`SYS-05`). Still open for `SAFE-01`: edits before source open, indistinguishable filesystem timestamps, concurrent path substitution between verification and cleanup/rollback, and filesystems lacking `renameat2`.
+
 ## P0 safety & P1 controls verification · 27 December 2026
 
 Environment: Linux, scratch `CARGO_TARGET_DIR`, isolated temporary `HOME`, `TMPDIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, with `DISPLAY`, `WAYLAND_DISPLAY`, and `DBUS_SESSION_BUS_ADDRESS` unset (`CARGO_HOME` pointed at local offline crate cache).

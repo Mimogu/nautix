@@ -1,11 +1,9 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -13,8 +11,6 @@ const MAX_IMAGE_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_PREVIEW_DIM: u32 = 1024;
 const MAX_DIR_PREVIEW_COUNT: usize = 10_000;
 const PDF_PREVIEW_DPI: u32 = 140;
-
-static PDF_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VideoMeta {
@@ -33,14 +29,90 @@ impl VideoMeta {
     }
 
     pub fn formatted_bitrate(&self) -> Option<String> {
-        let bps = self.bitrate?;
-        if bps >= 1_000_000 {
-            Some(format!("{:.1} Mbps", bps as f64 / 1_000_000.0))
-        } else if bps >= 1_000 {
-            Some(format!("{} kbps", bps / 1_000))
+        format_bitrate_bps(self.bitrate?)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioMeta {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub bitrate: Option<u64>,
+    pub codec: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u32>,
+}
+
+impl AudioMeta {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.artist.is_none()
+            && self.album.is_none()
+            && self.duration_secs.is_none()
+            && self.bitrate.is_none()
+            && self.codec.is_none()
+            && self.sample_rate.is_none()
+            && self.channels.is_none()
+    }
+
+    pub fn formatted_bitrate(&self) -> Option<String> {
+        format_bitrate_bps(self.bitrate?)
+    }
+
+    pub fn formatted_sample_rate(&self) -> Option<String> {
+        let hz = self.sample_rate?;
+        if hz >= 1_000 {
+            if hz.is_multiple_of(1_000) {
+                Some(format!("{} kHz", hz / 1_000))
+            } else {
+                Some(format!("{:.1} kHz", hz as f64 / 1_000.0))
+            }
         } else {
-            Some(format!("{bps} bps"))
+            Some(format!("{hz} Hz"))
         }
+    }
+
+    /// Formats concise technical metadata chips (`duration`, `codec`, `bitrate`, `sample_rate`, `channels`).
+    pub fn summary_chips(&self) -> Vec<String> {
+        let mut chips = Vec::new();
+        if let Some(dur) = self.duration_secs {
+            chips.push(format_duration(dur));
+        }
+        if let Some(codec) = &self.codec {
+            chips.push(codec.to_uppercase());
+        }
+        if let Some(br) = self.formatted_bitrate() {
+            chips.push(br);
+        }
+        if let Some(sr) = self.formatted_sample_rate() {
+            chips.push(sr);
+        }
+        if let Some(ch) = self.channels {
+            let label = match ch {
+                1 => "Mono".to_owned(),
+                2 => "Stereo".to_owned(),
+                6 => "5.1".to_owned(),
+                8 => "7.1".to_owned(),
+                n => format!("{n} ch"),
+            };
+            chips.push(label);
+        }
+        chips
+    }
+}
+
+fn format_bitrate_bps(bps: u64) -> Option<String> {
+    if bps == 0 {
+        return None;
+    }
+    if bps >= 1_000_000 {
+        Some(format!("{:.1} Mbps", bps as f64 / 1_000_000.0))
+    } else if bps >= 1_000 {
+        Some(format!("{} kbps", bps / 1_000))
+    } else {
+        Some(format!("{bps} bps"))
     }
 }
 
@@ -56,148 +128,317 @@ pub fn format_duration(secs: f64) -> String {
     }
 }
 
-/// Probes video/media metadata (duration, resolution, codecs, fps) via `ffprobe`.
+/// Probes video/media metadata (duration, resolution, codecs, fps) via `ffprobe`
+/// using explicit `[STREAM]`/`[FORMAT]` wrappers, `file:` input safety, and hard timeout.
 pub fn probe_video_meta(path: &Path) -> Option<VideoMeta> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration,bit_rate:stream=codec_type,codec_name,width,height,r_frame_rate",
-            "-of",
-            "default=noprint_wrappers=1",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration,bit_rate:stream=codec_type,codec_name,width,height,r_frame_rate:stream_disposition=attached_pic",
+        "-of",
+        "default=noprint_wrappers=0",
+    ])
+    .arg(crate::thumbs::ffmpeg_file_input(path));
 
-    if !output.status.success() {
-        return None;
+    let bytes = crate::thumbs::run_output_with_timeout(
+        &mut cmd,
+        crate::thumbs::SUBPROCESS_TIMEOUT,
+        crate::thumbs::MAX_SUBPROCESS_TEXT_BYTES,
+    )?;
+    let text = String::from_utf8_lossy(&bytes);
+    parse_video_meta_ffprobe(&text)
+}
+
+fn parse_video_meta_ffprobe(text: &str) -> Option<VideoMeta> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Stream,
+        Format,
     }
 
-    let text = String::from_utf8_lossy(&output.stdout);
     let mut meta = VideoMeta::default();
-    let mut cur_stream_type = String::new();
+    let mut section = Section::None;
+    let mut cur_type = String::new();
     let mut cur_codec = Option::<String>::None;
     let mut cur_w = Option::<u32>::None;
     let mut cur_h = Option::<u32>::None;
     let mut cur_fps = Option::<f32>::None;
+    let mut cur_attached_pic = false;
 
-    let flush_stream = |stype: &str,
-                        codec: &mut Option<String>,
-                        w: &mut Option<u32>,
-                        h: &mut Option<u32>,
-                        fps: &mut Option<f32>,
-                        meta: &mut VideoMeta| {
-        if stype == "video" && meta.video_codec.is_none() {
-            meta.video_codec = codec.take();
-            meta.width = w.take();
-            meta.height = h.take();
-            meta.fps = fps.take();
-        } else if stype == "audio" && meta.audio_codec.is_none() {
-            meta.audio_codec = codec.take();
-        }
-        *codec = None;
-        *w = None;
-        *h = None;
-        *fps = None;
-    };
-
-    for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let v = v.trim();
-        match k.trim() {
-            "codec_name" => {
-                // `codec_name` starts a new stream block in ffprobe default output
-                if !cur_stream_type.is_empty() {
-                    flush_stream(
-                        &cur_stream_type,
-                        &mut cur_codec,
-                        &mut cur_w,
-                        &mut cur_h,
-                        &mut cur_fps,
-                        &mut meta,
-                    );
-                    cur_stream_type.clear();
-                }
-                if !v.is_empty() && v != "N/A" {
-                    cur_codec = Some(v.to_owned());
-                }
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        match line {
+            "[STREAM]" => {
+                section = Section::Stream;
+                cur_type.clear();
+                cur_codec = None;
+                cur_w = None;
+                cur_h = None;
+                cur_fps = None;
+                cur_attached_pic = false;
+                continue;
             }
-            "codec_type" => {
-                cur_stream_type = v.to_owned();
-            }
-            "width" => {
-                if let Ok(n) = v.parse::<u32>()
-                    && n > 0
-                {
-                    cur_w = Some(n);
-                }
-            }
-            "height" => {
-                if let Ok(n) = v.parse::<u32>()
-                    && n > 0
-                {
-                    cur_h = Some(n);
-                }
-            }
-            "r_frame_rate" => {
-                if let Some((num, den)) = v.split_once('/')
-                    && let (Ok(n), Ok(d)) = (num.parse::<f32>(), den.parse::<f32>())
-                    && d > 0.0
-                    && n > 0.0
-                {
-                    let rate = n / d;
-                    if rate <= 240.0 {
-                        cur_fps = Some(rate);
+            "[/STREAM]" => {
+                if section == Section::Stream {
+                    if cur_type == "video" && !cur_attached_pic && meta.video_codec.is_none() {
+                        meta.video_codec = cur_codec.take();
+                        meta.width = cur_w.take();
+                        meta.height = cur_h.take();
+                        meta.fps = cur_fps.take();
+                    } else if cur_type == "audio" && meta.audio_codec.is_none() {
+                        meta.audio_codec = cur_codec.take();
                     }
                 }
+                section = Section::None;
+                continue;
             }
-            "bit_rate" => {
-                if let Ok(b) = v.parse::<u64>()
-                    && b > 0
-                {
-                    meta.bitrate = Some(b);
-                }
+            "[FORMAT]" => {
+                section = Section::Format;
+                continue;
             }
-            "duration" => {
-                if !cur_stream_type.is_empty() {
-                    flush_stream(
-                        &cur_stream_type,
-                        &mut cur_codec,
-                        &mut cur_w,
-                        &mut cur_h,
-                        &mut cur_fps,
-                        &mut meta,
-                    );
-                    cur_stream_type.clear();
-                }
-                if let Ok(d) = v.parse::<f64>()
-                    && d.is_finite()
-                    && d >= 0.0
-                {
-                    meta.duration_secs = Some(d);
-                }
+            "[/FORMAT]" => {
+                section = Section::None;
+                continue;
             }
             _ => {}
         }
-    }
-    if !cur_stream_type.is_empty() {
-        flush_stream(
-            &cur_stream_type,
-            &mut cur_codec,
-            &mut cur_w,
-            &mut cur_h,
-            &mut cur_fps,
-            &mut meta,
-        );
+
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() || val == "N/A" {
+            continue;
+        }
+
+        match section {
+            Section::Stream => match key {
+                "codec_type" => cur_type = val.to_owned(),
+                "codec_name" => cur_codec = Some(val.to_owned()),
+                "width" => {
+                    if let Ok(n) = val.parse::<u32>()
+                        && n > 0
+                    {
+                        cur_w = Some(n);
+                    }
+                }
+                "height" => {
+                    if let Ok(n) = val.parse::<u32>()
+                        && n > 0
+                    {
+                        cur_h = Some(n);
+                    }
+                }
+                "r_frame_rate" => {
+                    if let Some((num, den)) = val.split_once('/')
+                        && let (Ok(n), Ok(d)) = (num.parse::<f32>(), den.parse::<f32>())
+                        && d > 0.0
+                        && n > 0.0
+                    {
+                        let rate = n / d;
+                        if rate <= 240.0 {
+                            cur_fps = Some(rate);
+                        }
+                    }
+                }
+                "DISPOSITION:attached_pic" => {
+                    cur_attached_pic = val == "1";
+                }
+                _ => {}
+            },
+            Section::Format => match key {
+                "duration" => {
+                    if let Ok(d) = val.parse::<f64>()
+                        && d.is_finite()
+                        && d >= 0.0
+                    {
+                        meta.duration_secs = Some(d);
+                    }
+                }
+                "bit_rate" => {
+                    if let Ok(b) = val.parse::<u64>()
+                        && b > 0
+                    {
+                        meta.bitrate = Some(b);
+                    }
+                }
+                _ => {}
+            },
+            Section::None => {}
+        }
     }
 
     if meta.duration_secs.is_none() && meta.video_codec.is_none() && meta.width.is_none() {
+        None
+    } else {
+        Some(meta)
+    }
+}
+
+/// Probes audio metadata (title, artist, album, duration, bitrate, codec, sample rate, channels)
+/// via `ffprobe` with explicit `[STREAM]`/`[FORMAT]` wrappers, `file:` input safety, and timeout.
+pub fn probe_audio_meta(path: &Path) -> Option<AudioMeta> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration,bit_rate:format_tags=title,artist,album:stream=codec_type,codec_name,sample_rate,channels:stream_tags=title,artist,album",
+        "-of",
+        "default=noprint_wrappers=0",
+    ])
+    .arg(crate::thumbs::ffmpeg_file_input(path));
+
+    let bytes = crate::thumbs::run_output_with_timeout(
+        &mut cmd,
+        crate::thumbs::SUBPROCESS_TIMEOUT,
+        crate::thumbs::MAX_SUBPROCESS_TEXT_BYTES,
+    )?;
+    let text = String::from_utf8_lossy(&bytes);
+    parse_audio_meta_ffprobe(&text)
+}
+
+fn parse_audio_meta_ffprobe(text: &str) -> Option<AudioMeta> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Stream,
+        Format,
+    }
+
+    let mut meta = AudioMeta::default();
+    let mut section = Section::None;
+    let mut cur_type = String::new();
+    let mut cur_codec = Option::<String>::None;
+    let mut cur_sr = Option::<u32>::None;
+    let mut cur_ch = Option::<u32>::None;
+    let mut stream_title = Option::<String>::None;
+    let mut stream_artist = Option::<String>::None;
+    let mut stream_album = Option::<String>::None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        match line {
+            "[STREAM]" => {
+                section = Section::Stream;
+                cur_type.clear();
+                cur_codec = None;
+                cur_sr = None;
+                cur_ch = None;
+                stream_title = None;
+                stream_artist = None;
+                stream_album = None;
+                continue;
+            }
+            "[/STREAM]" => {
+                if section == Section::Stream && cur_type == "audio" {
+                    if meta.codec.is_none() {
+                        meta.codec = cur_codec.take();
+                        meta.sample_rate = cur_sr.take();
+                        meta.channels = cur_ch.take();
+                    }
+                    if meta.title.is_none() {
+                        meta.title = stream_title.take();
+                    }
+                    if meta.artist.is_none() {
+                        meta.artist = stream_artist.take();
+                    }
+                    if meta.album.is_none() {
+                        meta.album = stream_album.take();
+                    }
+                }
+                section = Section::None;
+                continue;
+            }
+            "[FORMAT]" => {
+                section = Section::Format;
+                continue;
+            }
+            "[/FORMAT]" => {
+                section = Section::None;
+                continue;
+            }
+            _ => {}
+        }
+
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() || val == "N/A" {
+            continue;
+        }
+
+        match section {
+            Section::Stream => {
+                if let Some(tag_key) = key.strip_prefix("TAG:") {
+                    match tag_key.to_ascii_lowercase().as_str() {
+                        "title" => stream_title = Some(val.to_owned()),
+                        "artist" => stream_artist = Some(val.to_owned()),
+                        "album" => stream_album = Some(val.to_owned()),
+                        _ => {}
+                    }
+                } else {
+                    match key {
+                        "codec_type" => cur_type = val.to_owned(),
+                        "codec_name" => cur_codec = Some(val.to_owned()),
+                        "sample_rate" => {
+                            if let Ok(sr) = val.parse::<u32>()
+                                && sr > 0
+                            {
+                                cur_sr = Some(sr);
+                            }
+                        }
+                        "channels" => {
+                            if let Ok(ch) = val.parse::<u32>()
+                                && ch > 0
+                            {
+                                cur_ch = Some(ch);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Section::Format => {
+                if let Some(tag_key) = key.strip_prefix("TAG:") {
+                    match tag_key.to_ascii_lowercase().as_str() {
+                        "title" => meta.title = Some(val.to_owned()),
+                        "artist" => meta.artist = Some(val.to_owned()),
+                        "album" => meta.album = Some(val.to_owned()),
+                        _ => {}
+                    }
+                } else {
+                    match key {
+                        "duration" => {
+                            if let Ok(d) = val.parse::<f64>()
+                                && d.is_finite()
+                                && d >= 0.0
+                            {
+                                meta.duration_secs = Some(d);
+                            }
+                        }
+                        "bit_rate" => {
+                            if let Ok(b) = val.parse::<u64>()
+                                && b > 0
+                            {
+                                meta.bitrate = Some(b);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Section::None => {}
+        }
+    }
+
+    if meta.is_empty() {
         None
     } else {
         Some(meta)
@@ -227,6 +468,12 @@ pub enum PreviewData {
         height: u32,
         rgba: Vec<u8>,
         video_meta: Option<VideoMeta>,
+    },
+    Audio {
+        cover_width: u32,
+        cover_height: u32,
+        cover_rgba: Vec<u8>,
+        meta: AudioMeta,
     },
     Pdf {
         page: usize,
@@ -321,18 +568,16 @@ fn load_preview(path: &Path) -> PreviewData {
     load_preview_with_limit(path, MAX_TEXT_BYTES, None)
 }
 
-/// Returns total page count of a PDF document via `pdfinfo`.
+/// Returns total page count of a PDF document via `pdfinfo` (`--` safe, timed out).
 pub fn probe_pdf_page_count(path: &Path) -> Option<usize> {
-    let output = Command::new("pdfinfo")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let mut cmd = Command::new("pdfinfo");
+    cmd.arg("--").arg(path);
+    let bytes = crate::thumbs::run_output_with_timeout(
+        &mut cmd,
+        crate::thumbs::SUBPROCESS_TIMEOUT,
+        crate::thumbs::MAX_SUBPROCESS_TEXT_BYTES,
+    )?;
+    let text = String::from_utf8_lossy(&bytes);
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Pages:")
             && let Ok(n) = rest.trim().parse::<usize>()
@@ -344,45 +589,27 @@ pub fn probe_pdf_page_count(path: &Path) -> Option<usize> {
     None
 }
 
-/// Renders a specific 1-indexed page of a PDF document at `dpi` via `pdftoppm`.
+/// Renders a specific 1-indexed page of a PDF document at `dpi` via `pdftoppm`
+/// streamed directly to stdout (zero temp files, `--` safe, timed out, `image::Limits` guarded).
 pub fn render_pdf_page(path: &Path, page: usize, dpi: u32) -> Option<image::RgbaImage> {
     let page = page.max(1);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = PDF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let prefix = std::env::temp_dir().join(format!(
-        "rust-fm-pdf-preview-{}-{seq}-{nanos}",
-        std::process::id()
-    ));
-    let png_path = prefix.with_extension("png");
     let page_str = page.to_string();
 
-    let status = Command::new("pdftoppm")
-        .args(["-png", "-f", &page_str, "-l", &page_str, "-r"])
+    let mut cmd = Command::new("pdftoppm");
+    cmd.args(["-png", "-f", &page_str, "-l", &page_str, "-r"])
         .arg(dpi.to_string())
-        .arg("-singlefile")
-        .arg(path)
-        .arg(&prefix)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok();
+        .arg("--")
+        .arg(path);
 
-    let bytes = if status.is_some_and(|s| s.success()) {
-        fs::read(&png_path).ok()
-    } else {
-        None
-    };
-    let _ = fs::remove_file(&png_path);
-
-    let bytes = bytes?;
+    let bytes = crate::thumbs::run_output_with_timeout(
+        &mut cmd,
+        crate::thumbs::SUBPROCESS_TIMEOUT,
+        crate::thumbs::MAX_SUBPROCESS_IMAGE_BYTES,
+    )?;
     if bytes.is_empty() {
         return None;
     }
-    let img = image::load_from_memory(&bytes).ok()?;
+    let img = crate::thumbs::decode_image_from_memory_limited(&bytes).ok()?;
     let resized = if img.width() > MAX_PREVIEW_DIM || img.height() > MAX_PREVIEW_DIM {
         img.thumbnail(MAX_PREVIEW_DIM, MAX_PREVIEW_DIM)
     } else {
@@ -416,13 +643,38 @@ fn load_preview_with_limit(
         };
     }
 
-    if is_image_extension(path) || has_image_magic(path) {
+    if is_image_extension(path) || (!is_known_non_image_extension(path) && has_image_magic(path)) {
         if meta.len() > MAX_IMAGE_FILE_BYTES {
             return PreviewData::Binary {
                 reason: "Image is larger than 25 MiB preview limit.".to_owned(),
             };
         }
         return decode_image_preview(path);
+    }
+
+    if crate::thumbs::is_thumbnailable_audio(path) {
+        let audio_meta = probe_audio_meta(path).unwrap_or_default();
+        let cover = crate::thumbs::extract_audio_cover(path, 512);
+        if let Some(rgba) = cover {
+            let (cover_width, cover_height) = rgba.dimensions();
+            return PreviewData::Audio {
+                cover_width,
+                cover_height,
+                cover_rgba: rgba.into_raw(),
+                meta: audio_meta,
+            };
+        }
+        if !audio_meta.is_empty() {
+            return PreviewData::Audio {
+                cover_width: 0,
+                cover_height: 0,
+                cover_rgba: Vec::new(),
+                meta: audio_meta,
+            };
+        }
+        return PreviewData::Binary {
+            reason: "Audio file (could not read artwork or metadata).".to_owned(),
+        };
     }
 
     if crate::thumbs::is_thumbnailable_video(path) {
@@ -491,6 +743,32 @@ fn is_image_extension(path: &Path) -> bool {
         .any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+/// Returns `true` for well-known non-image extensions so previewing text, code, audio, video,
+/// PDF, SVG, or archive files avoids an unnecessary `File::open` + header read syscall.
+fn is_known_non_image_extension(path: &Path) -> bool {
+    if crate::thumbs::is_thumbnailable_audio(path)
+        || crate::thumbs::is_thumbnailable_video(path)
+        || crate::thumbs::is_thumbnailable_pdf(path)
+        || crate::thumbs::is_thumbnailable_svg(path)
+        || is_code_extension(path)
+    {
+        return true;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    [
+        "txt", "log", "csv", "tsv", "ini", "conf", "cfg", "env", "lock", "diff", "patch", "rst",
+        "org", "rtf", "tex", "doc", "docx", "odt", "ods", "odp", "xls", "xlsx", "ppt", "pptx",
+        "zip", "tar", "gz", "tgz", "xz", "zst", "bz2", "7z", "rar", "lz4", "deb", "rpm",
+        "appimage", "iso", "img", "so", "a", "o", "rlib", "rmeta", "d", "pyc", "class", "jar",
+        "wasm", "sqlite", "db", "ttf", "otf", "woff", "woff2", "sha256", "sha512", "md5", "sig",
+        "asc", "mid", "midi",
+    ]
+    .iter()
+    .any(|e| ext.eq_ignore_ascii_case(e))
+}
+
 fn has_image_magic(path: &Path) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
@@ -537,10 +815,11 @@ fn decode_image_preview(path: &Path) -> PreviewData {
         Ok(r) => r,
         Err(e) => return PreviewData::Error(format!("Cannot open image: {e}")),
     };
-    let reader = match reader.with_guessed_format() {
+    let mut reader = match reader.with_guessed_format() {
         Ok(r) => r,
         Err(e) => return PreviewData::Error(format!("Cannot detect image format: {e}")),
     };
+    reader.limits(crate::thumbs::image_decode_limits());
     let img = match reader.decode() {
         Ok(i) => i,
         Err(e) => return PreviewData::Error(format!("Image decode failed: {e}")),
@@ -1210,7 +1489,7 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = PathBuf::from("/var/tmp/pip-scratch/opencode")
+            let dir = std::env::temp_dir()
                 .join(format!("rust-fm-preview-test-{label}-{nanos}-{seq}"));
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -1538,5 +1817,162 @@ startxref\n261\n%%EOF\n";
         assert!(toml_kv.iter().any(|(k, t)| *k == SyntaxKind::TypeName && t == "edition"));
         assert!(toml_kv.iter().any(|(k, t)| *k == SyntaxKind::StringLit && t == "\"2024\""));
         assert!(toml_kv.iter().any(|(k, t)| *k == SyntaxKind::Comment && t == "# rust"));
+    }
+
+    #[test]
+    fn video_and_audio_ffprobe_parsers_respect_stream_boundaries() {
+        let video_out = "\
+[STREAM]
+codec_name=bin_data
+codec_type=data
+[/STREAM]
+[STREAM]
+codec_name=mjpeg
+codec_type=video
+width=500
+height=500
+DISPOSITION:attached_pic=1
+[/STREAM]
+[STREAM]
+codec_name=h264
+codec_type=video
+width=1920
+height=1080
+r_frame_rate=30000/1001
+DISPOSITION:attached_pic=0
+[/STREAM]
+[STREAM]
+codec_name=aac
+codec_type=audio
+[/STREAM]
+[FORMAT]
+duration=125.4
+bit_rate=4200000
+[/FORMAT]
+";
+        let vm = parse_video_meta_ffprobe(video_out).expect("parsed video meta");
+        assert_eq!(vm.video_codec.as_deref(), Some("h264"));
+        assert_eq!(vm.width, Some(1920));
+        assert_eq!(vm.height, Some(1080));
+        assert_eq!(vm.audio_codec.as_deref(), Some("aac"));
+        assert_eq!(vm.bitrate, Some(4_200_000));
+        assert!(vm.duration_secs.is_some_and(|d| (d - 125.4).abs() < 0.01));
+        assert!(vm.fps.is_some_and(|f| (f - 29.97).abs() < 0.1));
+
+        let audio_out = "\
+[STREAM]
+codec_name=mjpeg
+codec_type=video
+[/STREAM]
+[STREAM]
+codec_name=flac
+codec_type=audio
+sample_rate=48000
+channels=2
+TAG:TITLE=Stream Fallback Title
+[/STREAM]
+[FORMAT]
+duration=214.5
+bit_rate=960000
+TAG:TITLE=Real Format Title
+TAG:ARTIST=The Artist
+TAG:ALBUM=The Album
+[/FORMAT]
+";
+        let am = parse_audio_meta_ffprobe(audio_out).expect("parsed audio meta");
+        assert_eq!(am.codec.as_deref(), Some("flac"));
+        assert_eq!(am.sample_rate, Some(48_000));
+        assert_eq!(am.channels, Some(2));
+        assert_eq!(am.title.as_deref(), Some("Real Format Title"));
+        assert_eq!(am.artist.as_deref(), Some("The Artist"));
+        assert_eq!(am.album.as_deref(), Some("The Album"));
+        assert_eq!(am.formatted_bitrate().as_deref(), Some("960 kbps"));
+        assert_eq!(am.formatted_sample_rate().as_deref(), Some("48 kHz"));
+        let chips = am.summary_chips();
+        assert!(chips.contains(&"03:35".to_owned()));
+        assert!(chips.contains(&"FLAC".to_owned()));
+        assert!(chips.contains(&"960 kbps".to_owned()));
+        assert!(chips.contains(&"48 kHz".to_owned()));
+        assert!(chips.contains(&"Stereo".to_owned()));
+    }
+
+    #[test]
+    fn audio_preview_loads_cover_art_and_metadata() {
+        let tmp = TempDir::new("audio-preview");
+        let cover = tmp.path().join("art.png");
+        let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 140, 240, 255]));
+        img.save_with_format(&cover, image::ImageFormat::Png).unwrap();
+
+        let mp3 = tmp.path().join("-demo:track.mp3");
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo",
+                "-i",
+            ])
+            .arg(&cover)
+            .args([
+                "-t",
+                "1",
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:a",
+                "libmp3lame",
+                "-c:v",
+                "mjpeg",
+                "-id3v2_version",
+                "3",
+                "-metadata",
+                "title=Styx Helix",
+                "-metadata",
+                "artist=MYTH & ROID",
+                "-metadata",
+                "album=Single",
+                "-disposition:v:0",
+                "attached_pic",
+            ])
+            .arg(&mp3)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return;
+        }
+
+        match load_preview(&mp3) {
+            PreviewData::Audio {
+                cover_width,
+                cover_height,
+                cover_rgba,
+                meta,
+            } => {
+                assert_eq!((cover_width, cover_height), (64, 64));
+                assert_eq!(cover_rgba.len(), (cover_width * cover_height * 4) as usize);
+                assert_eq!(meta.title.as_deref(), Some("Styx Helix"));
+                assert_eq!(meta.artist.as_deref(), Some("MYTH & ROID"));
+                assert_eq!(meta.album.as_deref(), Some("Single"));
+                assert_eq!(meta.codec.as_deref(), Some("mp3"));
+                assert_eq!(meta.sample_rate, Some(44_100));
+                assert_eq!(meta.channels, Some(2));
+                assert!(meta.duration_secs.is_some_and(|d| d >= 0.5));
+            }
+            other => panic!(
+                "expected Audio preview, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        assert!(is_known_non_image_extension(Path::new("notes.txt")));
+        assert!(is_known_non_image_extension(Path::new("song.mp3")));
+        assert!(is_known_non_image_extension(Path::new("main.rs")));
+        assert!(!is_known_non_image_extension(Path::new("extensionless")));
+        assert!(!is_known_non_image_extension(Path::new("mystery.dat")));
     }
 }

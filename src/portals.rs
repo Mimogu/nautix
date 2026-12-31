@@ -1,4 +1,5 @@
-use std::fs::File;
+use std::fs::{self, File};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -157,15 +158,23 @@ fn open_file_via_portal(path: &Path, ask: bool) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
 
-    if !path.exists() {
-        return format!("Cannot open {name}: file does not exist");
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return format!("Cannot open {name}: file does not exist"),
+    };
+    if !meta.is_file() {
+        return format!("Cannot open {name}: not a regular file");
     }
 
     open_file_with_strategy(
         &name,
         ask,
         || fs_ops::open_with_default_app(path),
-        || match File::open(path) {
+        || match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
             Err(e) => PortalOpenOutcome::Failed(format!("Cannot open {name}: {e}")),
             Ok(file) => pollster::block_on(async {
                 let request = match OpenFileRequest::default().ask(ask).send_file(&file).await {
@@ -183,7 +192,15 @@ fn open_file_via_portal(path: &Path, ask: bool) -> String {
 
 /// Fallback to `org.freedesktop.portal.Trash` if direct Freedesktop trash fails.
 pub fn trash_via_portal(path: &Path) -> Result<(), String> {
-    let file = File::open(path).map_err(|e| format!("Cannot open for portal trash: {e}"))?;
+    let meta = fs::metadata(path).map_err(|e| format!("Cannot inspect for portal trash: {e}"))?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err("Cannot trash non-regular file via portal".to_owned());
+    }
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("Cannot open for portal trash: {e}"))?;
     pollster::block_on(ashpd::desktop::trash::trash_file(&file))
         .map_err(|e| format!("Portal trash failed: {e}"))
 }
@@ -352,5 +369,37 @@ mod tests {
         );
         assert_eq!(msg, "Opened FATIMA KEITA.pdf via Open With portal");
         assert!(!direct_called);
+    }
+
+    #[test]
+    fn portal_open_and_trash_reject_fifo_without_blocking() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rust-fm-portal-fifo-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe.fifo");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let msg = open_file_via_portal(&fifo, true);
+            assert!(msg.contains("not a regular file"), "unexpected message: {msg}");
+
+            let trash_err = trash_via_portal(&fifo).unwrap_err();
+            assert!(
+                trash_err.contains("non-regular"),
+                "unexpected trash error: {trash_err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

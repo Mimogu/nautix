@@ -6,7 +6,6 @@ pub struct PlaceItem {
     pub label: String,
     pub path: PathBuf,
     pub icon_hint: String,
-    pub is_bookmark: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,7 +38,6 @@ impl PlacesStore {
                     label: label.to_string(),
                     path,
                     icon_hint: icon_hint.to_string(),
-                    is_bookmark: false,
                 });
             }
         }
@@ -109,7 +107,6 @@ impl PlacesStore {
             label: default_label_for_path(path),
             path: path.to_path_buf(),
             icon_hint: infer_icon_hint(path).to_string(),
-            is_bookmark: true,
         };
         match index {
             Some(idx) if idx <= self.items.len() => self.items.insert(idx, item),
@@ -203,7 +200,6 @@ fn parse_places_ini(content: &str) -> PlacesStore {
                 label: String::new(),
                 path: PathBuf::new(),
                 icon_hint: "folder".to_string(),
-                is_bookmark: false,
             });
             continue;
         }
@@ -320,13 +316,11 @@ mod tests {
                     label: "Home".into(),
                     path: PathBuf::from("/home/user"),
                     icon_hint: "home".into(),
-                    is_bookmark: false,
                 },
                 PlaceItem {
                     label: "日本語 = Docs".into(),
                     path: PathBuf::from("/home/user/My Docs/a=b"),
                     icon_hint: "folder".into(),
-                    is_bookmark: false,
                 },
             ],
         };

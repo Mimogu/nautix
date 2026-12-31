@@ -210,7 +210,7 @@ impl TagStore {
         let mut color_rows: Vec<(String, String)> = self
             .defs
             .values()
-            .map(|def| (escape_token(&def.name), def.color.key().to_string()))
+            .map(|def| (escape_key_token(&def.name), def.color.key().to_string()))
             .collect();
         color_rows.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
 
@@ -219,7 +219,7 @@ impl TagStore {
             .iter()
             .filter(|(_, keys)| !keys.is_empty())
             .map(|(p, keys)| {
-                let k = escape_token(&p.to_string_lossy());
+                let k = escape_key_token(&p.to_string_lossy());
                 let v = keys
                     .iter()
                     .map(|key| {
@@ -470,7 +470,13 @@ impl TagStore {
                 } else {
                     old_path
                 };
-                self.file_tags.insert(new_path, keys);
+                let entry = self.file_tags.entry(new_path).or_default();
+                for k in keys {
+                    if !entry.contains(&k) {
+                        entry.push(k);
+                    }
+                }
+                entry.sort();
             }
         }
     }
@@ -513,6 +519,15 @@ fn normalize_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
+fn escape_key_token(s: &str) -> String {
+    let escaped = escape_token(s);
+    if escaped.starts_with('#') || escaped.starts_with(';') || escaped.starts_with('[') {
+        format!("\\{escaped}")
+    } else {
+        escaped
+    }
+}
+
 fn escape_token(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -536,6 +551,9 @@ fn unescape_token(s: &str) -> String {
             match chars.next() {
                 Some('=') => out.push('='),
                 Some(',') => out.push(','),
+                Some('#') => out.push('#'),
+                Some(';') => out.push(';'),
+                Some('[') => out.push('['),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('\\') => out.push('\\'),
@@ -753,5 +771,37 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn comment_prefixed_tags_roundtrip_and_rename_path_merges_existing_tags() {
+        let ini_path = unique_temp_path("special_tags.ini");
+        let mut store = TagStore::default();
+        let p1 = PathBuf::from("/tmp/first.txt");
+        let p2 = PathBuf::from("/tmp/second.txt");
+
+        store.toggle_tag(&p1, "#todo", TagColor::Red);
+        store.toggle_tag(&p1, ";later", TagColor::Yellow);
+        store.toggle_tag(&p1, "[wip]", TagColor::Blue);
+        store.toggle_tag(&p2, "Keep", TagColor::Green);
+
+        store.save_to(&ini_path).unwrap();
+        let mut loaded = TagStore::load_from(&ini_path);
+        assert_eq!(loaded, store);
+        assert!(loaded.has_tag(&p1, "#todo"));
+        assert_eq!(
+            loaded.tags_for(&p1).iter().find(|d| d.name == "#todo").unwrap().color,
+            TagColor::Red
+        );
+        assert!(loaded.has_tag(&p1, ";later"));
+        assert!(loaded.has_tag(&p1, "[wip]"));
+
+        // Renaming p1 onto p2 merges tags rather than discarding p2's existing tags.
+        loaded.rename_path(&p1, &p2);
+        assert!(loaded.tags_for(&p1).is_empty());
+        assert!(loaded.has_tag(&p2, "#todo"));
+        assert!(loaded.has_tag(&p2, "Keep"));
+
+        let _ = fs::remove_dir_all(ini_path.parent().unwrap());
     }
 }

@@ -1,6 +1,8 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultiHash {
@@ -31,9 +33,17 @@ pub fn is_checksum_file(path: &Path) -> bool {
         || lower == "sha256sums.txt"
 }
 
+fn open_regular_file(path: &Path) -> Result<File, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("Refusing to hash non-regular file: {}", path.display()));
+    }
+    File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))
+}
+
 /// Computes MD5, SHA-1, SHA-256, and SHA-512 in a single buffered streaming pass.
 pub fn compute_all_hashes(path: &Path) -> Result<MultiHash, String> {
-    let mut file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let mut file = open_regular_file(path)?;
     let mut md5_ctx = md5::Context::new();
     let mut sha1 = Sha1::new();
     let mut sha256 = Sha256::new();
@@ -63,7 +73,7 @@ pub fn compute_all_hashes(path: &Path) -> Result<MultiHash, String> {
 }
 
 fn compute_sha256_only(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let mut file = open_regular_file(path)?;
     let mut sha256 = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -82,36 +92,82 @@ fn compute_sha256_only(path: &Path) -> Result<String, String> {
 pub fn write_sha256sum_file(paths: &[PathBuf], dest_file: &Path) -> Result<usize, String> {
     let mut lines = Vec::new();
     for p in paths {
-        if !p.is_file() {
+        let Ok(meta) = fs::metadata(p) else {
+            continue;
+        };
+        if !meta.is_file() {
             continue;
         }
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if name.contains('\n') || name.contains('\r') {
+            return Err(format!(
+                "Cannot write checksum entry for filename containing newline: {name:?}"
+            ));
+        }
         let hash = compute_sha256_only(p)?;
         lines.push(format!("{hash}  {name}\n"));
     }
     if lines.is_empty() {
         return Err("No regular files selected to hash".to_owned());
     }
-    let mut out = File::create(dest_file)
-        .map_err(|e| format!("Cannot create {}: {e}", dest_file.display()))?;
-    for line in &lines {
-        out.write_all(line.as_bytes())
-            .map_err(|e| format!("Write error on {}: {e}", dest_file.display()))?;
-    }
+    let body = lines.concat();
+    crate::fs_ops::atomic_write_file(dest_file, body.as_bytes())
+        .map_err(|e| format!("Cannot write {}: {e}", dest_file.display()))?;
     Ok(lines.len())
+}
+
+fn resolve_manifest_base_dir(sum_file: &Path) -> Result<(&Path, PathBuf), String> {
+    let raw_parent = sum_file
+        .parent()
+        .ok_or_else(|| "Checksum file has no parent directory".to_owned())?;
+    let base_dir = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    let canon_base = fs::canonicalize(base_dir).map_err(|e| {
+        format!(
+            "Cannot resolve checksum directory {}: {e}",
+            base_dir.display()
+        )
+    })?;
+    Ok((base_dir, canon_base))
 }
 
 /// Parses and verifies a GNU `sha256sum` manifest, safely rejecting any path traversal (`..` or
 /// absolute paths) outside `sum_file.parent()`.
 pub fn verify_sha256sum_file(sum_file: &Path) -> Result<Vec<VerifyEntry>, String> {
-    let base_dir = sum_file
-        .parent()
-        .ok_or_else(|| "Checksum file has no parent directory".to_owned())?;
-    let canon_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
-    let text = fs::read_to_string(sum_file)
+    let (base_dir, canon_base) = resolve_manifest_base_dir(sum_file)?;
+    let manifest_meta = fs::metadata(sum_file)
+        .map_err(|e| format!("Cannot inspect {}: {e}", sum_file.display()))?;
+    if !manifest_meta.is_file() {
+        return Err(format!(
+            "Checksum manifest is not a regular file: {}",
+            sum_file.display()
+        ));
+    }
+    if manifest_meta.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "Checksum manifest exceeds {} MiB limit",
+            MAX_MANIFEST_BYTES / (1024 * 1024)
+        ));
+    }
+    let file = File::open(sum_file)
         .map_err(|e| format!("Cannot read {}: {e}", sum_file.display()))?;
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("Cannot read {}: {e}", sum_file.display()))?;
+    if raw_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "Checksum manifest exceeds {} MiB limit",
+            MAX_MANIFEST_BYTES / (1024 * 1024)
+        ));
+    }
+    let text = String::from_utf8(raw_bytes)
+        .map_err(|e| format!("Checksum manifest {} is not valid UTF-8: {e}", sum_file.display()))?;
 
     let mut results = Vec::new();
     for raw_line in text.lines() {
@@ -712,5 +768,54 @@ mod tests {
         assert!(after[2].error.as_deref().unwrap().contains("unsafe path"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_manifest_resolves_dot_and_blocks_symlink_escape_fifo_and_newlines() {
+        // Bare relative filename has empty parent "" which must normalize to "." and canonicalize!
+        let (base_dir, canon_base) = resolve_manifest_base_dir(Path::new("SHA256SUMS")).unwrap();
+        assert_eq!(base_dir, Path::new("."));
+        assert!(canon_base.is_absolute());
+
+        // Nonexistent base directory must fail closed (not fall back to uncanonicalized path).
+        assert!(
+            resolve_manifest_base_dir(Path::new("/nonexistent_rust_fm_dir_xyz/SHA256SUMS")).is_err()
+        );
+
+        let dir = unique_temp_dir("security");
+        let outside = unique_temp_dir("outside");
+        let secret = outside.join("secret.txt");
+        fs::write(&secret, b"top-secret").unwrap();
+        let secret_hash = compute_sha256_only(&secret).unwrap();
+
+        let escape_link = dir.join("escape.txt");
+        std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
+        let sum_file = dir.join("SHA256SUMS");
+        fs::write(&sum_file, format!("{secret_hash}  escape.txt\n")).unwrap();
+
+        let verified = verify_sha256sum_file(&sum_file).unwrap();
+        assert_eq!(verified.len(), 1);
+        assert!(!verified[0].ok);
+        assert!(verified[0].error.as_deref().unwrap().contains("symlink"));
+
+        // Reject newline in filename when writing manifest.
+        let nl_file = dir.join("bad\nname.txt");
+        fs::write(&nl_file, b"abc").unwrap();
+        assert!(write_sha256sum_file(&[nl_file], &dir.join("out.sha256")).is_err());
+
+        // Reject FIFO (non-regular file) immediately without blocking.
+        let fifo = dir.join("pipe.fifo");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(compute_all_hashes(&fifo).is_err());
+            assert!(compute_sha256_only(&fifo).is_err());
+            assert!(verify_sha256sum_file(&fifo).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

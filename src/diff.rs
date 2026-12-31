@@ -215,6 +215,9 @@ fn read_bounded_text_lines(
     if meta.is_dir() {
         return Err(format!("Cannot diff directory: {}", path.display()));
     }
+    if !meta.is_file() {
+        return Err(format!("Cannot diff non-regular file: {}", path.display()));
+    }
     let total_bytes = meta.len();
 
     let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
@@ -673,6 +676,25 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("read cap"))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_rejects_fifo_without_blocking() {
+        let dir = unique_temp_dir("fifo");
+        let fifo = dir.join("pipe.fifo");
+        let regular = dir.join("regular.txt");
+        fs::write(&regular, "hello\n").unwrap();
+
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let err = compute_file_diff(&fifo, &regular, 100).unwrap_err();
+            assert!(err.contains("non-regular"), "unexpected error: {err}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

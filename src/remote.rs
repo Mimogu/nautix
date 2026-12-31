@@ -67,8 +67,10 @@ impl RemoteWorker {
                                         let after = list_gvfs_mounts();
                                         let mount_path = find_mounted_path(&after, &before, &uri);
                                         let _ = ev_tx.send(RemoteEvent::MountsUpdated(after));
-                                        let _ =
-                                            ev_tx.send(RemoteEvent::Connected { uri, mount_path });
+                                        let _ = ev_tx.send(RemoteEvent::Connected {
+                                            uri: redact_uri_credentials(&uri),
+                                            mount_path,
+                                        });
                                     }
                                     Err(err) => {
                                         let _ = ev_tx.send(RemoteEvent::Error(err));
@@ -87,8 +89,9 @@ impl RemoteWorker {
                                     Ok(()) => {
                                         let after = list_gvfs_mounts();
                                         let _ = ev_tx.send(RemoteEvent::MountsUpdated(after));
-                                        let _ =
-                                            ev_tx.send(RemoteEvent::Disconnected { target: trimmed });
+                                        let _ = ev_tx.send(RemoteEvent::Disconnected {
+                                            target: redact_uri_credentials(&trimmed),
+                                        });
                                     }
                                     Err(err) => {
                                         let _ = ev_tx.send(RemoteEvent::Error(err));
@@ -119,6 +122,51 @@ impl RemoteWorker {
     pub fn poll(&self) -> Option<RemoteEvent> {
         self.ev_rx.try_recv().ok()
     }
+}
+
+/// Redacts inline password credentials (`scheme://user:pass@host/...` -> `scheme://user:***@host/...`)
+/// so cleartext passwords are never exposed in status bars, error banners, or logs.
+pub fn redact_uri_credentials(uri: &str) -> String {
+    let Some(scheme_end) = uri.find("://") else {
+        return uri.to_owned();
+    };
+    let after_scheme = &uri[scheme_end + 3..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return uri.to_owned();
+    };
+    let Some((user, _pass)) = userinfo.split_once(':') else {
+        return uri.to_owned();
+    };
+    let rest = &after_scheme[auth_end..];
+    if user.is_empty() {
+        format!("{}://***@{host}{rest}", &uri[..scheme_end])
+    } else {
+        format!("{}://{user}:***@{host}{rest}", &uri[..scheme_end])
+    }
+}
+
+fn redact_embedded_uris(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = text;
+    while let Some(idx) = cursor.find("://") {
+        let token_start = cursor[..idx]
+            .rfind(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | '<' | '['))
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        out.push_str(&cursor[..token_start]);
+        let candidate = &cursor[token_start..];
+        let token_end = candidate
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | '>' | ']'))
+            .unwrap_or(candidate.len());
+        out.push_str(&redact_uri_credentials(&candidate[..token_end]));
+        cursor = &candidate[token_end..];
+    }
+    out.push_str(cursor);
+    out
 }
 
 /// Validates that `uri` uses a supported remote scheme (`sftp://`, `smb://`, `dav://`, `davs://`,
@@ -190,10 +238,13 @@ fn list_gvfs_mounts_in(gvfs_dir: &Path) -> Vec<RemoteMount> {
 
     let mut mounts = Vec::new();
     for entry in read_dir.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
             continue;
         }
+        let path = entry.path();
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -303,7 +354,7 @@ fn percent_decode(input: &str) -> String {
 
 fn run_gio_mount(uri: &str) -> Result<(), String> {
     let output = Command::new("gio")
-        .args(["mount", uri])
+        .args(["mount", "--", uri])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Failed to run 'gio mount': {e} (is gvfs installed?)"))?;
@@ -311,9 +362,10 @@ fn run_gio_mount(uri: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stderr = redact_embedded_uris(String::from_utf8_lossy(&output.stderr).trim());
+        let safe_uri = redact_uri_credentials(uri);
         if stderr.is_empty() {
-            Err(format!("Failed to mount {uri} ({})", output.status))
+            Err(format!("Failed to mount {safe_uri} ({})", output.status))
         } else {
             Err(stderr)
         }
@@ -322,7 +374,7 @@ fn run_gio_mount(uri: &str) -> Result<(), String> {
 
 fn run_gio_unmount(target: &str) -> Result<(), String> {
     let output = Command::new("gio")
-        .args(["mount", "-u", target])
+        .args(["mount", "-u", "--", target])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Failed to run 'gio mount -u': {e}"))?;
@@ -330,9 +382,10 @@ fn run_gio_unmount(target: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stderr = redact_embedded_uris(String::from_utf8_lossy(&output.stderr).trim());
+        let safe_target = redact_uri_credentials(target);
         if stderr.is_empty() {
-            Err(format!("Failed to unmount {target} ({})", output.status))
+            Err(format!("Failed to unmount {safe_target} ({})", output.status))
         } else {
             Err(stderr)
         }
@@ -422,5 +475,29 @@ mod tests {
         assert_eq!(dav.uri, "davs://cloud.org/remote/dav");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redacts_inline_uri_credentials_without_altering_clean_uris() {
+        assert_eq!(
+            redact_uri_credentials("sftp://alice:s3cr3t@nas.local/home/alice"),
+            "sftp://alice:***@nas.local/home/alice"
+        );
+        assert_eq!(
+            redact_uri_credentials("smb://bob:p@ss:word@192.168.1.5/media"),
+            "smb://bob:***@192.168.1.5/media"
+        );
+        assert_eq!(
+            redact_uri_credentials("ftp://:onlypass@ftp.example.com/pub"),
+            "ftp://***@ftp.example.com/pub"
+        );
+        assert_eq!(
+            redact_uri_credentials("sftp://alice@nas.local/home"),
+            "sftp://alice@nas.local/home"
+        );
+        assert_eq!(
+            redact_embedded_uris("gio: sftp://alice:hunter2@box.local/dir: Connection refused"),
+            "gio: sftp://alice:***@box.local/dir: Connection refused"
+        );
     }
 }

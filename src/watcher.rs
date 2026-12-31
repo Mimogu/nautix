@@ -25,11 +25,11 @@ impl FolderWatcher {
         let (tx, rx) = mpsc::channel::<()>();
         let debouncer = new_debouncer(
             Duration::from_millis(200),
-            move |res: DebounceEventResult| {
-                if res.is_ok() {
-                    let _ = tx.send(());
-                    repaint_ctx.request_repaint();
-                }
+            move |_res: DebounceEventResult| {
+                // Signal on both normal events and watcher errors (e.g. IN_Q_OVERFLOW)
+                // so the active directory reloads cleanly instead of silently going stale.
+                let _ = tx.send(());
+                repaint_ctx.request_repaint();
             },
         )
         .ok();
@@ -69,6 +69,9 @@ impl FolderWatcher {
             self.watched_dir = Some(dir.to_path_buf());
             self.watched_id = dir_identity(dir);
         }
+
+        // Drain any stale change events queued for the previous watched directory.
+        while self.rx.try_recv().is_ok() {}
     }
 
     /// Returns `true` if any filesystem change event arrived since the last poll.
@@ -96,7 +99,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = PathBuf::from("/var/tmp/pip-scratch/opencode").join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "rust-fm-watcher-{tag}-{}-{nanos}",
             std::process::id()
         ));
@@ -155,5 +158,28 @@ mod tests {
             detected,
             "FolderWatcher did not detect file written after directory recreation"
         );
+    }
+
+    #[test]
+    fn watch_dir_drains_stale_events_from_previous_directory() {
+        let dir_a = unique_test_dir("drain-a");
+        let dir_b = unique_test_dir("drain-b");
+        let mut watcher = FolderWatcher::new(egui::Context::default());
+        watcher.watch_dir(&dir_a);
+        let _ = watcher.poll_changed();
+
+        // Trigger an event in dir_a and wait until it is queued (without polling yet).
+        std::fs::write(dir_a.join("event.txt"), b"1").unwrap();
+        thread::sleep(Duration::from_millis(350));
+
+        // Switching to dir_b must drain the stale event from dir_a.
+        watcher.watch_dir(&dir_b);
+        assert!(
+            !watcher.poll_changed(),
+            "stale event from previous directory must be drained on watch_dir"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

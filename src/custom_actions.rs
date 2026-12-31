@@ -295,72 +295,173 @@ pub fn shell_quote(s: &str) -> String {
     out
 }
 
-/// Expand `%f` (first path), `%F` (all paths), `%n` (first filename), `%N` (all filenames),
-/// `%d` (current dir), and `%%` (literal `%`) in a single pass with POSIX shell quoting.
-pub fn expand_action_command(command: &str, current_dir: &Path, selected: &[PathBuf]) -> String {
-    let mut out = String::with_capacity(command.len() + 64);
-    let mut chars = command.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
-            if let Some(&next) = chars.peek() {
-                match next {
-                    '%' => {
-                        chars.next();
-                        out.push('%');
-                    }
-                    'f' => {
-                        chars.next();
-                        if let Some(first) = selected.first() {
-                            out.push_str(&shell_quote(&first.to_string_lossy()));
-                        }
-                    }
-                    'F' => {
-                        chars.next();
-                        let joined = selected
-                            .iter()
-                            .map(|p| shell_quote(&p.to_string_lossy()))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        out.push_str(&joined);
-                    }
-                    'n' => {
-                        chars.next();
-                        if let Some(first) = selected.first() {
-                            let name = first
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| first.to_string_lossy().into_owned());
-                            out.push_str(&shell_quote(&name));
-                        }
-                    }
-                    'N' => {
-                        chars.next();
-                        let joined = selected
-                            .iter()
-                            .map(|p| {
-                                let name = p
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| p.to_string_lossy().into_owned());
-                                shell_quote(&name)
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        out.push_str(&joined);
-                    }
-                    'd' => {
-                        chars.next();
-                        out.push_str(&shell_quote(&current_dir.to_string_lossy()));
-                    }
-                    _ => out.push('%'),
-                }
-            } else {
-                out.push('%');
-            }
+/// Single-quote escape body (without surrounding `'...'`), safe inside an already-open single-quoted string.
+fn shell_quote_inner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
         } else {
             out.push(ch);
         }
+    }
+    out
+}
+
+fn format_placeholder_values(
+    code: char,
+    current_dir: &Path,
+    selected: &[PathBuf],
+    in_single: bool,
+    in_double: bool,
+) -> String {
+    let quote_one = |val: &str| -> String {
+        if in_single {
+            shell_quote_inner(val)
+        } else if in_double {
+            format!("\"{}\"", shell_quote(val))
+        } else {
+            shell_quote(val)
+        }
+    };
+    let quote_many = |vals: Vec<String>| -> String {
+        if in_single {
+            vals.iter()
+                .map(|v| shell_quote_inner(v))
+                .collect::<Vec<_>>()
+                .join("' '")
+        } else if in_double {
+            let joined = vals
+                .iter()
+                .map(|v| shell_quote(v))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("\"{joined}\"")
+        } else {
+            vals.iter()
+                .map(|v| shell_quote(v))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+
+    match code {
+        'f' => selected
+            .first()
+            .map(|first| quote_one(&first.to_string_lossy()))
+            .unwrap_or_default(),
+        'F' => quote_many(
+            selected
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        ),
+        'n' => selected
+            .first()
+            .map(|first| {
+                let name = first
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| first.to_string_lossy().into_owned());
+                quote_one(&name)
+            })
+            .unwrap_or_default(),
+        'N' => quote_many(
+            selected
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.to_string_lossy().into_owned())
+                })
+                .collect(),
+        ),
+        'd' => quote_one(&current_dir.to_string_lossy()),
+        _ => String::new(),
+    }
+}
+
+/// Expand `%f` (first path), `%F` (all paths), `%n` (first filename), `%N` (all filenames),
+/// `%d` (current dir), and `%%` (literal `%`) in a single pass with POSIX shell quoting.
+/// Surrounding matching quotes around placeholders (e.g. `"%f"`, `'%f'`) are stripped before
+/// emitting single-quoted values to prevent shell command substitution injection.
+pub fn expand_action_command(command: &str, current_dir: &Path, selected: &[PathBuf]) -> String {
+    let mut out = String::with_capacity(command.len() + 64);
+    let chars: Vec<char> = command.chars().collect();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+
+        // Outside quotes, detect standalone quoted placeholders like `"%f"` or `'%F'` and
+        // strip the surrounding quotes before emitting the safely single-quoted expansion.
+        if !in_single
+            && !in_double
+            && (ch == '"' || ch == '\'')
+            && i + 3 < chars.len()
+            && chars[i + 1] == '%'
+            && matches!(chars[i + 2], 'f' | 'F' | 'n' | 'N' | 'd')
+            && chars[i + 3] == ch
+        {
+            out.push_str(&format_placeholder_values(
+                chars[i + 2],
+                current_dir,
+                selected,
+                false,
+                false,
+            ));
+            i += 4;
+            continue;
+        }
+
+        if ch == '\\' && !in_single && i + 1 < chars.len() {
+            out.push(ch);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if ch == '%' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            match next {
+                '%' => {
+                    out.push('%');
+                    i += 2;
+                    continue;
+                }
+                'f' | 'F' | 'n' | 'N' | 'd' => {
+                    out.push_str(&format_placeholder_values(
+                        next,
+                        current_dir,
+                        selected,
+                        in_single,
+                        in_double,
+                    ));
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        out.push(ch);
+        i += 1;
     }
 
     out
@@ -390,7 +491,7 @@ pub fn expand_and_run_action(
         cmd.current_dir(current_dir);
     }
 
-    cmd.spawn()
+    crate::fs_ops::spawn_detached(&mut cmd)
         .map_err(|e| format!("Failed to run action '{}': {e}", action.name))?;
 
     Ok(expanded)
@@ -595,5 +696,38 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn quoted_placeholders_block_shell_injection() {
+        let dir = Path::new("/tmp/$(echo DIR_PWN)");
+        let malicious = vec![PathBuf::from("/tmp/$(id).txt")];
+
+        let dbl = expand_action_command(r#"echo "%f" "%d" "%n""#, dir, &malicious);
+        assert_eq!(
+            dbl,
+            "echo '/tmp/$(id).txt' '/tmp/$(echo DIR_PWN)' '$(id).txt'"
+        );
+
+        let sgl = expand_action_command("echo '%f' '%F'", dir, &malicious);
+        assert_eq!(sgl, "echo '/tmp/$(id).txt' '/tmp/$(id).txt'");
+
+        // Execute via real `sh -c` to prove `$(...)` is printed literally and never executed.
+        let out_dbl = Command::new("sh")
+            .arg("-c")
+            .arg(expand_action_command(r#"printf '%s' "%f""#, dir, &malicious))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out_dbl.stdout), "/tmp/$(id).txt");
+
+        let out_embedded = Command::new("sh")
+            .arg("-c")
+            .arg(expand_action_command(r#"printf '%s' "%f.mp4""#, dir, &malicious))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out_embedded.stdout),
+            "/tmp/$(id).txt.mp4"
+        );
     }
 }

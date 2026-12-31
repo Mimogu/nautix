@@ -59,6 +59,7 @@ pub struct Palette {
     pub text_primary: egui::Color32,
     pub text_muted: egui::Color32,
     pub accent: egui::Color32,
+    pub on_accent: egui::Color32,
     pub accent_soft: egui::Color32,
     pub folder_color: egui::Color32,
     pub success: egui::Color32,
@@ -82,21 +83,22 @@ pub struct Palette {
 pub fn palette(id: ThemeId) -> Palette {
     match id {
         ThemeId::Obsidian => {
-            let surface_lowest = egui::Color32::from_rgb(11, 14, 20);
-            let surface_low = egui::Color32::from_rgb(17, 20, 28);
-            let surface = egui::Color32::from_rgb(22, 26, 36);
-            let surface_high = egui::Color32::from_rgb(30, 35, 48);
-            let surface_highest = egui::Color32::from_rgb(39, 45, 62);
-            let outline_variant = egui::Color32::from_rgb(46, 53, 72);
+            let surface_lowest = egui::Color32::from_rgb(13, 16, 23);
+            let surface_low = egui::Color32::from_rgb(18, 22, 31);
+            let surface = egui::Color32::from_rgb(23, 27, 38);
+            let surface_high = egui::Color32::from_rgb(31, 36, 50);
+            let surface_highest = egui::Color32::from_rgb(41, 48, 66);
+            let outline_variant = egui::Color32::from_rgb(48, 56, 76);
             Palette {
                 bg_base: surface_lowest,
                 bg_panel: surface_low,
                 bg_surface: surface,
                 bg_elevated: surface_high,
                 border: outline_variant,
-                text_primary: egui::Color32::from_rgb(242, 246, 255),
-                text_muted: egui::Color32::from_rgb(168, 179, 204),
+                text_primary: egui::Color32::from_rgb(243, 246, 255),
+                text_muted: egui::Color32::from_rgb(168, 180, 206),
                 accent: egui::Color32::from_rgb(122, 174, 255),
+                on_accent: egui::Color32::from_rgb(11, 18, 32),
                 accent_soft: egui::Color32::from_rgba_unmultiplied(74, 132, 240, 68),
                 folder_color: egui::Color32::from_rgb(134, 186, 255),
                 success: egui::Color32::from_rgb(92, 218, 152),
@@ -109,19 +111,19 @@ pub fn palette(id: ThemeId) -> Palette {
                 surface_high,
                 surface_highest,
                 primary_container: egui::Color32::from_rgb(30, 58, 108),
-                on_primary_container: egui::Color32::from_rgb(220, 234, 255),
+                on_primary_container: egui::Color32::from_rgb(224, 237, 255),
                 secondary_container: egui::Color32::from_rgb(40, 49, 72),
-                outline: egui::Color32::from_rgb(90, 99, 126),
+                outline: egui::Color32::from_rgb(92, 102, 130),
                 outline_variant,
             }
         }
         ThemeId::Midnight => {
-            let surface_lowest = egui::Color32::from_rgb(10, 11, 21);
-            let surface_low = egui::Color32::from_rgb(16, 18, 32);
-            let surface = egui::Color32::from_rgb(22, 25, 44);
-            let surface_high = egui::Color32::from_rgb(31, 35, 60);
-            let surface_highest = egui::Color32::from_rgb(41, 46, 76);
-            let outline_variant = egui::Color32::from_rgb(50, 56, 88);
+            let surface_lowest = egui::Color32::from_rgb(11, 12, 23);
+            let surface_low = egui::Color32::from_rgb(17, 19, 34);
+            let surface = egui::Color32::from_rgb(23, 26, 46);
+            let surface_high = egui::Color32::from_rgb(32, 36, 62);
+            let surface_highest = egui::Color32::from_rgb(42, 48, 79);
+            let outline_variant = egui::Color32::from_rgb(52, 58, 92);
             Palette {
                 bg_base: surface_lowest,
                 bg_panel: surface_low,
@@ -129,10 +131,11 @@ pub fn palette(id: ThemeId) -> Palette {
                 bg_elevated: surface_high,
                 border: outline_variant,
                 text_primary: egui::Color32::from_rgb(244, 245, 255),
-                text_muted: egui::Color32::from_rgb(172, 180, 214),
-                accent: egui::Color32::from_rgb(182, 142, 255),
+                text_muted: egui::Color32::from_rgb(174, 182, 216),
+                accent: egui::Color32::from_rgb(184, 146, 255),
+                on_accent: egui::Color32::from_rgb(13, 10, 30),
                 accent_soft: egui::Color32::from_rgba_unmultiplied(146, 102, 245, 68),
-                folder_color: egui::Color32::from_rgb(192, 162, 255),
+                folder_color: egui::Color32::from_rgb(194, 164, 255),
                 success: egui::Color32::from_rgb(92, 220, 164),
                 warning: egui::Color32::from_rgb(246, 196, 92),
                 danger: egui::Color32::from_rgb(250, 116, 134),
@@ -143,19 +146,19 @@ pub fn palette(id: ThemeId) -> Palette {
                 surface_high,
                 surface_highest,
                 primary_container: egui::Color32::from_rgb(58, 38, 112),
-                on_primary_container: egui::Color32::from_rgb(236, 224, 255),
+                on_primary_container: egui::Color32::from_rgb(238, 226, 255),
                 secondary_container: egui::Color32::from_rgb(44, 44, 78),
-                outline: egui::Color32::from_rgb(96, 102, 140),
+                outline: egui::Color32::from_rgb(98, 104, 142),
                 outline_variant,
             }
         }
         ThemeId::Forest => {
-            let surface_lowest = egui::Color32::from_rgb(10, 15, 14);
-            let surface_low = egui::Color32::from_rgb(15, 22, 20);
-            let surface = egui::Color32::from_rgb(21, 30, 27);
-            let surface_high = egui::Color32::from_rgb(29, 42, 38);
-            let surface_highest = egui::Color32::from_rgb(39, 55, 50);
-            let outline_variant = egui::Color32::from_rgb(46, 66, 59);
+            let surface_lowest = egui::Color32::from_rgb(10, 16, 15);
+            let surface_low = egui::Color32::from_rgb(16, 23, 21);
+            let surface = egui::Color32::from_rgb(22, 31, 28);
+            let surface_high = egui::Color32::from_rgb(30, 43, 39);
+            let surface_highest = egui::Color32::from_rgb(40, 56, 51);
+            let outline_variant = egui::Color32::from_rgb(48, 68, 61);
             Palette {
                 bg_base: surface_lowest,
                 bg_panel: surface_low,
@@ -165,6 +168,7 @@ pub fn palette(id: ThemeId) -> Palette {
                 text_primary: egui::Color32::from_rgb(240, 252, 247),
                 text_muted: egui::Color32::from_rgb(166, 196, 185),
                 accent: egui::Color32::from_rgb(74, 226, 168),
+                on_accent: egui::Color32::from_rgb(8, 22, 18),
                 accent_soft: egui::Color32::from_rgba_unmultiplied(54, 198, 144, 64),
                 folder_color: egui::Color32::from_rgb(88, 232, 178),
                 success: egui::Color32::from_rgb(86, 232, 162),
@@ -177,15 +181,15 @@ pub fn palette(id: ThemeId) -> Palette {
                 surface_high,
                 surface_highest,
                 primary_container: egui::Color32::from_rgb(18, 76, 56),
-                on_primary_container: egui::Color32::from_rgb(208, 252, 234),
+                on_primary_container: egui::Color32::from_rgb(212, 253, 236),
                 secondary_container: egui::Color32::from_rgb(34, 58, 50),
-                outline: egui::Color32::from_rgb(84, 114, 104),
+                outline: egui::Color32::from_rgb(86, 116, 106),
                 outline_variant,
             }
         }
         ThemeId::Daylight => {
             let surface_lowest = egui::Color32::from_rgb(255, 255, 255);
-            let surface_low = egui::Color32::from_rgb(246, 249, 253);
+            let surface_low = egui::Color32::from_rgb(247, 249, 253);
             let surface = egui::Color32::from_rgb(239, 244, 250);
             let surface_high = egui::Color32::from_rgb(229, 236, 246);
             let surface_highest = egui::Color32::from_rgb(218, 227, 241);
@@ -197,12 +201,13 @@ pub fn palette(id: ThemeId) -> Palette {
                 bg_elevated: surface_high,
                 border: outline_variant,
                 text_primary: egui::Color32::from_rgb(14, 20, 34),
-                text_muted: egui::Color32::from_rgb(68, 82, 104),
-                accent: egui::Color32::from_rgb(26, 84, 212),
+                text_muted: egui::Color32::from_rgb(66, 80, 102),
+                accent: egui::Color32::from_rgb(20, 72, 196),
+                on_accent: egui::Color32::from_rgb(255, 255, 255),
                 accent_soft: egui::Color32::from_rgba_unmultiplied(37, 99, 235, 38),
-                folder_color: egui::Color32::from_rgb(26, 84, 212),
+                folder_color: egui::Color32::from_rgb(20, 72, 196),
                 success: egui::Color32::from_rgb(19, 122, 58),
-                warning: egui::Color32::from_rgb(168, 76, 6),
+                warning: egui::Color32::from_rgb(162, 74, 6),
                 danger: egui::Color32::from_rgb(185, 28, 28),
                 is_light: true,
                 surface_lowest,
@@ -560,7 +565,7 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
         egui::Visuals::dark()
     };
 
-    // Material 3 tonal surface roles
+    // Material 3 / Dolphin Breeze tonal surface roles
     visuals.panel_fill = p.bg_base;
     visuals.window_fill = if p.is_light {
         p.surface_lowest
@@ -570,14 +575,19 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     visuals.extreme_bg_color = p.bg_surface;
     visuals.faint_bg_color = p.bg_panel;
     visuals.override_text_color = Some(p.text_primary);
+    visuals.hyperlink_color = p.accent;
+    visuals.warn_fg_color = p.warning;
+    visuals.error_fg_color = p.danger;
+    visuals.slider_trailing_fill = true;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
 
-    // Material 3 comfortable rounding
+    // Crisp comfortable rounding
     visuals.window_corner_radius = egui::CornerRadius::same(12);
     visuals.menu_corner_radius = egui::CornerRadius::same(10);
-    visuals.window_stroke = egui::Stroke::new(0.75, p.outline_variant);
+    visuals.window_stroke = egui::Stroke::new(0.85, p.outline_variant);
 
-    // Soft Win11 Files / Material 3 elevation shadows
-    let shadow_alpha = if p.is_light { 26 } else { 108 };
+    // Soft Dolphin / Material 3 elevation shadows
+    let shadow_alpha = if p.is_light { 24 } else { 104 };
     visuals.window_shadow = egui::Shadow {
         offset: [0, 8],
         blur: 24,
@@ -585,8 +595,8 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
         color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
     };
     visuals.popup_shadow = egui::Shadow {
-        offset: [0, 5],
-        blur: 16,
+        offset: [0, 6],
+        blur: 18,
         spread: 0,
         color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
     };
@@ -595,7 +605,7 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     visuals.selection.bg_fill = p.primary_container;
     visuals.selection.stroke = egui::Stroke::new(1.0, p.accent);
 
-    // Subtle tonal widget states (8px buttons/inputs, subtle borders instead of harsh outlines)
+    // Clean Dolphin/Breeze widget states (8px controls, subtle borders, crisp hover/active)
     let subtle_stroke = egui::Stroke::new(0.75, p.outline_variant);
     let inactive_fill = if p.is_light {
         p.surface
@@ -620,7 +630,7 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, p.accent);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
     visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
-    visuals.widgets.hovered.expansion = 0.5;
+    visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = p.primary_container;
     visuals.widgets.active.weak_bg_fill = p.primary_container;
@@ -642,30 +652,31 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     ctx.set_theme(egui_theme);
     ctx.set_visuals_of(egui_theme, visuals);
 
+    let is_light = p.is_light;
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 5.5);
+        style.spacing.button_padding = egui::vec2(11.0, 5.5);
         style.spacing.window_margin = egui::Margin::same(16);
-        style.spacing.menu_margin = egui::Margin::same(8);
+        style.spacing.menu_margin = egui::Margin::same(7);
         style.spacing.indent = 18.0;
         style.spacing.interact_size = egui::vec2(36.0, 26.0);
 
-        // Sleek floating Material 3 scrollbars
+        // Smooth floating Dolphin / Material 3 scrollbars with clear light & dark visibility
         style.spacing.scroll = egui::style::ScrollStyle {
             floating: true,
-            bar_width: 7.0,
-            handle_min_length: 28.0,
+            bar_width: 7.5,
+            handle_min_length: 30.0,
             bar_inner_margin: 3.0,
             bar_outer_margin: 2.0,
-            floating_width: 4.5,
+            floating_width: 5.0,
             floating_allocated_width: 0.0,
             foreground_color: true,
             dormant_background_opacity: 0.0,
-            active_background_opacity: 0.28,
-            interact_background_opacity: 0.45,
-            dormant_handle_opacity: 0.18,
-            active_handle_opacity: 0.55,
-            interact_handle_opacity: 0.85,
+            active_background_opacity: if is_light { 0.22 } else { 0.28 },
+            interact_background_opacity: if is_light { 0.36 } else { 0.45 },
+            dormant_handle_opacity: if is_light { 0.28 } else { 0.22 },
+            active_handle_opacity: if is_light { 0.62 } else { 0.58 },
+            interact_handle_opacity: 0.88,
             ..egui::style::ScrollStyle::floating()
         };
 
@@ -818,6 +829,42 @@ pub fn paint_video_play_badge(painter: &egui::Painter, img_rect: egui::Rect) {
         egui::Color32::WHITE,
         egui::Stroke::NONE,
     ));
+}
+
+/// Paint a sleek translucent audio disc/note badge in the bottom-right corner of album art.
+pub fn paint_audio_badge(painter: &egui::Painter, img_rect: egui::Rect) {
+    let radius = (img_rect.height() * 0.145).clamp(8.5, 13.5);
+    let center = egui::pos2(
+        img_rect.right() - radius - 4.0,
+        img_rect.bottom() - radius - 4.0,
+    );
+    painter.circle_filled(
+        center,
+        radius,
+        egui::Color32::from_rgba_unmultiplied(10, 12, 18, 200),
+    );
+    painter.circle_stroke(
+        center,
+        radius,
+        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 155)),
+    );
+    let s = radius * 0.52;
+    let x1 = center.x - s * 0.35;
+    let x2 = center.x + s * 0.52;
+    let top1 = center.y - s * 0.55;
+    let top2 = center.y - s * 0.78;
+    let bot1 = center.y + s * 0.45;
+    let bot2 = center.y + s * 0.26;
+    let stroke = egui::Stroke::new(1.35, egui::Color32::WHITE);
+    painter.line_segment([egui::pos2(x1, bot1), egui::pos2(x1, top1)], stroke);
+    painter.line_segment([egui::pos2(x2, bot2), egui::pos2(x2, top2)], stroke);
+    painter.line_segment(
+        [egui::pos2(x1, top1), egui::pos2(x2, top2)],
+        egui::Stroke::new(1.9, egui::Color32::WHITE),
+    );
+    let head_r = (radius * 0.21).max(1.7);
+    painter.circle_filled(egui::pos2(x1 - head_r * 0.45, bot1), head_r, egui::Color32::WHITE);
+    painter.circle_filled(egui::pos2(x2 - head_r * 0.45, bot2), head_r, egui::Color32::WHITE);
 }
 
 /// Paint a sleek translucent dark duration pill in the bottom-left corner of a video thumbnail.
@@ -1053,6 +1100,14 @@ mod tests {
             assert!(
                 container_cr >= 7.0,
                 "{:?} on_primary_container/primary_container failed WCAG AAA: {container_cr:.2}",
+                t
+            );
+
+            // WCAG AAA (>= 7.0) for on_accent on accent (checkbox checkmarks, hovered FABs)
+            let on_accent_cr = contrast_ratio(p.on_accent, p.accent);
+            assert!(
+                on_accent_cr >= 7.0,
+                "{:?} on_accent/accent failed WCAG AAA: {on_accent_cr:.2}",
                 t
             );
 

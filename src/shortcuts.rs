@@ -647,7 +647,8 @@ impl ShortcutStore {
             return Self::default();
         };
 
-        let mut store = Self::default();
+        // Parse overrides first (last value per action wins), rejecting fixed-chord collisions.
+        let mut parsed: Vec<(ShortcutAction, KeyChord)> = Vec::new();
         for raw_line in content.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -660,10 +661,50 @@ impl ShortcutStore {
                 && let Some(action) = ShortcutAction::from_key(k)
                 && let Some(chord) = KeyChord::parse_chord(v)
             {
-                store.set(action, chord);
+                if Self::fixed_conflict(chord).is_some() {
+                    continue;
+                }
+                if let Some(slot) = parsed.iter_mut().find(|(a, _)| *a == action) {
+                    slot.1 = chord;
+                } else {
+                    parsed.push((action, chord));
+                }
             }
         }
-        store
+
+        // Iteratively discard any override that collides with an active default or an earlier
+        // override, while preserving valid mutual swaps saved by `set_or_swap`.
+        loop {
+            let mut candidate = Self::default();
+            for &(action, chord) in &parsed {
+                candidate.set(action, chord);
+            }
+
+            let mut used: HashMap<KeyChord, ShortcutAction> = HashMap::new();
+            // Defaults of non-overridden actions always hold priority over colliding overrides.
+            for action in ShortcutAction::ALL {
+                if !parsed.iter().any(|(a, _)| *a == action) {
+                    used.insert(action.default_chord(), action);
+                }
+            }
+
+            let mut dropped_any = false;
+            let mut next_parsed = Vec::with_capacity(parsed.len());
+            for (action, chord) in parsed {
+                if let Some(&owner) = used.get(&chord)
+                    && owner != action
+                {
+                    dropped_any = true;
+                    continue;
+                }
+                used.insert(chord, action);
+                next_parsed.push((action, chord));
+            }
+            parsed = next_parsed;
+            if !dropped_any {
+                return candidate;
+            }
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
@@ -1188,5 +1229,39 @@ mod tests {
         let store = ShortcutStore::default();
         assert!(store.save_to(&dir).is_err());
         let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn load_from_rejects_conflicts_and_preserves_valid_swaps() {
+        let path = unique_temp_path("conflicts.ini");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // 1. Fixed conflict (Ctrl+C) and colliding default (Ctrl+H owned by toggle_hidden) must be rejected.
+        fs::write(
+            &path,
+            "[shortcuts]\nnew_tab=Ctrl+C\nclose_tab=Ctrl+H\nquick_look=Ctrl+Alt+Q\nrefresh=Ctrl+Alt+Q\n",
+        )
+        .unwrap();
+        let loaded = ShortcutStore::load_from(&path);
+        assert!(loaded.all_conflicts().is_empty());
+        assert_eq!(loaded.chord(ShortcutAction::NewTab), ShortcutAction::NewTab.default_chord());
+        assert_eq!(loaded.chord(ShortcutAction::CloseTab), ShortcutAction::CloseTab.default_chord());
+        assert_eq!(
+            loaded.chord(ShortcutAction::QuickLook),
+            KeyChord::new(true, false, true, egui::Key::Q)
+        );
+        assert_eq!(loaded.chord(ShortcutAction::Refresh), ShortcutAction::Refresh.default_chord());
+
+        // 2. Valid mutual swap saved by `set_or_swap` round-trips cleanly with zero conflicts.
+        let mut swapped = ShortcutStore::default();
+        swapped
+            .set_or_swap(ShortcutAction::NewTab, ShortcutAction::ToggleHidden.default_chord())
+            .unwrap();
+        swapped.save_to(&path).unwrap();
+        let reloaded = ShortcutStore::load_from(&path);
+        assert!(reloaded.all_conflicts().is_empty());
+        assert_eq!(reloaded, swapped);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

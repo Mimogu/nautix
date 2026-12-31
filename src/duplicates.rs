@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -123,7 +124,13 @@ pub fn scan_duplicates_sync(
     cancel: &AtomicBool,
 ) -> DuplicateScanResult {
     let mut size_buckets: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    let mut seen_file_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut seen_dir_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut scanned_files = 0usize;
+
+    if let Ok(root_meta) = fs::metadata(root) {
+        seen_dir_inodes.insert((root_meta.dev(), root_meta.ino()));
+    }
 
     // Stage 1: walk directory tree and group by byte size.
     let mut stack = vec![root.to_path_buf()];
@@ -168,10 +175,16 @@ pub fn scan_duplicates_sync(
                 continue;
             }
             if meta.is_dir() {
-                stack.push(path);
+                if seen_dir_inodes.insert((meta.dev(), meta.ino())) {
+                    stack.push(path);
+                }
             } else if meta.is_file() {
                 let len = meta.len();
                 if len == 0 {
+                    continue;
+                }
+                // Hardlinks share the same (dev, ino) and reclaim 0 bytes; never report as duplicates.
+                if !seen_file_inodes.insert((meta.dev(), meta.ino())) {
                     continue;
                 }
                 scanned_files += 1;
@@ -369,6 +382,28 @@ mod tests {
         assert!(res.cancelled);
         assert!(res.groups.is_empty());
         assert_eq!(res.reclaimable_bytes, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardlinks_are_deduplicated_and_never_flagged_as_duplicates() {
+        let dir = unique_temp_dir("hardlinks");
+        let orig = dir.join("original.bin");
+        let link = dir.join("hardlink.bin");
+        fs::write(&orig, vec![0x7Au8; 4096]).unwrap();
+        fs::hard_link(&orig, &link).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let res = scan_duplicates_sync(&dir, false, &cancel);
+        assert!(!res.cancelled);
+        assert!(
+            res.groups.is_empty(),
+            "hardlinked inode must not be reported as duplicate: {:?}",
+            res.groups
+        );
+        assert_eq!(res.reclaimable_bytes, 0);
+        assert_eq!(res.scanned_files, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

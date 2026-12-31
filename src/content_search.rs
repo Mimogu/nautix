@@ -66,14 +66,26 @@ fn search_with_rg(
         .ok()?;
 
     let stdout = child.stdout.take()?;
-    let reader = BufReader::new(stdout);
+    let mut reader = BufReader::new(stdout);
+    let mut raw_line = Vec::new();
     let mut results = Vec::new();
     let mut hit_limit = false;
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
+    loop {
+        raw_line.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
             break;
         };
+        if n == 0 {
+            break;
+        }
+        if raw_line.last() == Some(&b'\n') {
+            raw_line.pop();
+        }
+        if raw_line.last() == Some(&b'\r') {
+            raw_line.pop();
+        }
+        let line = String::from_utf8_lossy(&raw_line);
         if let Some(m) = parse_rg_line(&line) {
             results.push(m);
             if results.len() >= max_results {
@@ -90,8 +102,9 @@ fn search_with_rg(
     }
 
     let status = child.wait().ok()?;
-    // rg exit codes: 0 = matches found, 1 = no matches, 2 = error.
-    if status.code() == Some(2) {
+    // rg exit codes: 0 = matches found, 1 = no matches, 2 = partial/fatal error.
+    // Preserve valid matches already collected on exit code 2 (e.g. one unreadable subdir).
+    if status.code() == Some(2) && results.is_empty() {
         return None;
     }
 
@@ -326,6 +339,23 @@ mod tests {
 
         let hits = search_file_contents_fallback(&big, "trailing_needle_past_cap", false, 10);
         assert!(hits.is_empty(), "fallback single-file read must stay bounded");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_utf8_lines_do_not_abort_search_matches() {
+        let dir = unique_temp_dir("nonutf8");
+        let f1 = dir.join("01_latin.txt");
+        let f2 = dir.join("02_clean.txt");
+        std::fs::write(&f1, b"prefix \xff\xfe needle_token suffix\n").unwrap();
+        std::fs::write(&f2, b"clean needle_token line\n").unwrap();
+
+        let matches = search_file_contents(&dir, "needle_token", false, 20);
+        assert!(
+            matches.iter().any(|m| m.path == f2),
+            "subsequent UTF-8 file match must not be aborted by non-UTF-8 line: {matches:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

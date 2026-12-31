@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use chrono::Local;
 
@@ -123,12 +123,24 @@ fn parse_trashinfo(info_path: &Path) -> Option<(PathBuf, String)> {
     }
 
     let path_str = raw_path?;
+    if path_str.is_empty() || path_str.contains('\0') {
+        return None;
+    }
     let path = if path_str.starts_with('/') {
         PathBuf::from(path_str)
-    } else if let Some(home) = dirs::home_dir() {
-        home.join(path_str)
     } else {
-        PathBuf::from(path_str)
+        let rel = Path::new(&path_str);
+        if rel
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            return None;
+        }
+        if let Some(home) = dirs::home_dir() {
+            home.join(rel)
+        } else {
+            rel.to_path_buf()
+        }
     };
     Some((path, del_date))
 }
@@ -499,22 +511,51 @@ pub fn empty_trash() -> Result<usize, String> {
 
 pub fn empty_trash_in(trash_root: &Path) -> Result<usize, String> {
     let mut removed = 0usize;
+    let mut errors = Vec::new();
     let files_dir = trash_root.join("files");
     let info_dir = trash_root.join("info");
 
     if let Ok(rd) = fs::read_dir(&files_dir) {
         for entry in rd.flatten() {
-            fs_ops::delete_permanently(&entry.path())
-                .map_err(|e| format!("Failed removing {}: {e}", entry.path().display()))?;
-            removed += 1;
+            let entry_path = entry.path();
+            match fs_ops::delete_permanently(&entry_path) {
+                Ok(()) => {
+                    removed += 1;
+                    let mut info_name = entry.file_name();
+                    info_name.push(".trashinfo");
+                    let _ = fs::remove_file(info_dir.join(info_name));
+                }
+                Err(e) => {
+                    errors.push(format!("{}: {e}", entry_path.display()));
+                }
+            }
         }
     }
+
+    // Clean up orphaned `.trashinfo` files whose payload no longer exists in `files/`.
     if let Ok(rd) = fs::read_dir(&info_dir) {
         for entry in rd.flatten() {
-            let _ = fs::remove_file(entry.path());
+            let p = entry.path();
+            let name = entry.file_name();
+            let keep = name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".trashinfo"))
+                .is_some_and(|stem| fs::symlink_metadata(files_dir.join(stem)).is_ok());
+            if !keep {
+                let _ = fs::remove_file(p);
+            }
         }
     }
-    Ok(removed)
+
+    if errors.is_empty() {
+        Ok(removed)
+    } else {
+        Err(format!(
+            "Emptied {removed} item(s), but {} failed: {}",
+            errors.len(),
+            errors.join("; ")
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -753,5 +794,73 @@ mod tests {
         // Clean up remaining v1 from isolated Trash
         let _ = restore_trashed_record(Some(&id1), &id1.original_path);
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn parse_trashinfo_rejects_parent_dir_traversal_in_relative_path() {
+        let base = temp_dir("rel-traversal");
+        let bad_info = base.join("escape.trashinfo");
+        fs::write(
+            &bad_info,
+            "[Trash Info]\nPath=../../etc/passwd\nDeletionDate=2026-12-31T00:00:00\n",
+        )
+        .unwrap();
+        assert!(parse_trashinfo(&bad_info).is_none());
+
+        let ok_info = base.join("ok.trashinfo");
+        fs::write(
+            &ok_info,
+            "[Trash Info]\nPath=Documents/notes.txt\nDeletionDate=2026-12-31T00:00:00\n",
+        )
+        .unwrap();
+        assert!(parse_trashinfo(&ok_info).is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn empty_trash_in_continues_past_unremovable_item_and_preserves_its_trashinfo() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let base = temp_dir("empty-partial");
+        let trash_root = base.join("Trash");
+        let files_dir = trash_root.join("files");
+        let info_dir = trash_root.join("info");
+        fs::create_dir_all(&files_dir).unwrap();
+        fs::create_dir_all(&info_dir).unwrap();
+
+        let removable = files_dir.join("deletable.txt");
+        fs::write(&removable, b"ok").unwrap();
+        fs::write(
+            info_dir.join("deletable.txt.trashinfo"),
+            "[Trash Info]\nPath=/tmp/deletable.txt\nDeletionDate=2026-12-31T00:00:00\n",
+        )
+        .unwrap();
+
+        let locked_dir = files_dir.join("locked_dir");
+        fs::create_dir(&locked_dir).unwrap();
+        fs::write(locked_dir.join("inner.txt"), b"stuck").unwrap();
+        fs::write(
+            info_dir.join("locked_dir.trashinfo"),
+            "[Trash Info]\nPath=/tmp/locked_dir\nDeletionDate=2026-12-31T00:00:00\n",
+        )
+        .unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = empty_trash_in(&trash_root).unwrap_err();
+        assert!(err.contains("Emptied 1 item(s)"));
+        assert!(!removable.exists(), "deletable item should have been removed");
+        assert!(
+            !info_dir.join("deletable.txt.trashinfo").exists(),
+            "removed item's trashinfo should be removed"
+        );
+        assert!(
+            info_dir.join("locked_dir.trashinfo").exists(),
+            "failed item's trashinfo must be preserved"
+        );
+
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 }

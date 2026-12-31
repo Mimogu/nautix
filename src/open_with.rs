@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+const MAX_DESKTOP_SCAN_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopApp {
@@ -39,9 +42,7 @@ pub fn detect_mime_type(path: &Path) -> String {
 fn query_gio_content_type(path: &Path) -> Option<String> {
     let output = Command::new("gio")
         .env("LC_ALL", "C")
-        .arg("info")
-        .arg("-a")
-        .arg("standard::content-type")
+        .args(["info", "-a", "standard::content-type", "--"])
         .arg(path)
         .stdin(Stdio::null())
         .output()
@@ -113,7 +114,6 @@ pub fn detect_mime_type_from_extension(path: &Path) -> String {
         "wmv" => "video/x-ms-wmv",
         "flv" => "video/x-flv",
         "ogv" => "video/ogg",
-        "ts" if is_video_context(path) => "video/mp2t",
 
         // Audio
         "mp3" => "audio/mpeg",
@@ -169,11 +169,6 @@ pub fn detect_mime_type_from_extension(path: &Path) -> String {
     mime.to_string()
 }
 
-fn is_video_context(_path: &Path) -> bool {
-    // Default `.ts` to TypeScript in extension-only fallback.
-    false
-}
-
 /// Standard categories shown in the Default Applications Manager UI.
 pub fn default_app_categories() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -189,7 +184,8 @@ pub fn default_app_categories() -> Vec<(&'static str, &'static str)> {
 
 /// Query the current default desktop ID (e.g. `org.gnome.Evince.desktop`) for a MIME type.
 pub fn current_default_app(mime: &str) -> Option<String> {
-    if mime.trim().is_empty() {
+    let mime = mime.trim();
+    if mime.is_empty() || mime.starts_with('-') {
         return None;
     }
 
@@ -199,9 +195,7 @@ pub fn current_default_app(mime: &str) -> Option<String> {
 
     let output = Command::new("xdg-mime")
         .env("LC_ALL", "C")
-        .arg("query")
-        .arg("default")
-        .arg(mime)
+        .args(["query", "default", mime])
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -218,18 +212,16 @@ pub fn current_default_app(mime: &str) -> Option<String> {
 pub fn set_default_app(mime: &str, desktop_id: &str) -> Result<(), String> {
     let mime = mime.trim();
     let desktop_id = desktop_id.trim();
-    if mime.is_empty() {
-        return Err("MIME type cannot be empty".to_string());
+    if mime.is_empty() || mime.starts_with('-') {
+        return Err("MIME type is empty or invalid".to_string());
     }
-    if desktop_id.is_empty() {
-        return Err("Desktop application ID cannot be empty".to_string());
+    if desktop_id.is_empty() || desktop_id.starts_with('-') {
+        return Err("Desktop application ID is empty or invalid".to_string());
     }
 
     let gio_res = Command::new("gio")
         .env("LC_ALL", "C")
-        .arg("mime")
-        .arg(mime)
-        .arg(desktop_id)
+        .args(["mime", "--", mime, desktop_id])
         .stdin(Stdio::null())
         .output();
 
@@ -240,9 +232,7 @@ pub fn set_default_app(mime: &str, desktop_id: &str) -> Result<(), String> {
 
     let xdg_res = Command::new("xdg-mime")
         .env("LC_ALL", "C")
-        .arg("default")
-        .arg(desktop_id)
-        .arg(mime)
+        .args(["default", desktop_id, mime])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Failed to run gio/xdg-mime: {e}"))?;
@@ -286,13 +276,14 @@ fn application_search_dirs() -> Vec<PathBuf> {
 
 fn scan_desktop_dirs(search_dirs: &[PathBuf]) -> Vec<DesktopApp> {
     let mut seen_ids = HashSet::new();
+    let mut visited_dirs = HashSet::new();
     let mut apps = Vec::new();
 
     for root in search_dirs {
         if !root.is_dir() {
             continue;
         }
-        collect_desktop_files(root, root, &mut seen_ids, &mut apps);
+        collect_desktop_files(root, root, 0, &mut visited_dirs, &mut seen_ids, &mut apps);
     }
 
     apps
@@ -301,9 +292,21 @@ fn scan_desktop_dirs(search_dirs: &[PathBuf]) -> Vec<DesktopApp> {
 fn collect_desktop_files(
     root: &Path,
     dir: &Path,
+    depth: usize,
+    visited_dirs: &mut HashSet<(u64, u64)>,
     seen_ids: &mut HashSet<String>,
     out: &mut Vec<DesktopApp>,
 ) {
+    if depth > MAX_DESKTOP_SCAN_DEPTH {
+        return;
+    }
+    let Ok(dir_meta) = fs::metadata(dir) else {
+        return;
+    };
+    if !visited_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
+        return;
+    }
+
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -311,7 +314,7 @@ fn collect_desktop_files(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_desktop_files(root, &path, seen_ids, out);
+            collect_desktop_files(root, &path, depth + 1, visited_dirs, seen_ids, out);
             continue;
         }
 
@@ -431,14 +434,14 @@ fn parse_desktop_entry(content: &str, desktop_id: &str, desktop_path: &Path) -> 
 }
 
 fn query_gio_mime(mime: &str) -> GioMimeInfo {
-    if mime.trim().is_empty() {
+    let mime = mime.trim();
+    if mime.is_empty() || mime.starts_with('-') {
         return GioMimeInfo::default();
     }
 
     let Ok(output) = Command::new("gio")
         .env("LC_ALL", "C")
-        .arg("mime")
-        .arg(mime)
+        .args(["mime", "--", mime])
         .stdin(Stdio::null())
         .output()
     else {
@@ -552,7 +555,7 @@ fn classify_and_sort_apps(apps: &mut [DesktopApp], mime: &str, gio_info: &GioMim
 pub fn launch_with_desktop_app(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), String> {
     if app.desktop_path.is_file() {
         let mut cmd = Command::new("gio");
-        cmd.arg("launch")
+        cmd.args(["launch", "--"])
             .arg(&app.desktop_path)
             .args(paths)
             .stdin(Stdio::null())
@@ -571,12 +574,13 @@ pub fn launch_with_desktop_app(app: &DesktopApp, paths: &[PathBuf]) -> Result<()
         .split_first()
         .ok_or_else(|| format!("Empty Exec command for {}", app.name))?;
 
-    Command::new(program)
+    let mut fallback = Command::new(program);
+    fallback
         .args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    crate::fs_ops::spawn_detached(&mut fallback)
         .map_err(|e| format!("Failed to launch {}: {e}", app.name))?;
 
     Ok(())
@@ -766,61 +770,140 @@ fn shell_quote(s: &str) -> String {
     out
 }
 
-fn expand_custom_command(cmd_template: &str, paths: &[PathBuf]) -> String {
-    let mut out = String::with_capacity(cmd_template.len() + 32);
-    let mut chars = cmd_template.chars().peekable();
-    let mut used_placeholder = false;
-
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
-            if let Some(&next) = chars.peek() {
-                match next {
-                    '%' => {
-                        chars.next();
-                        out.push('%');
-                    }
-                    'f' => {
-                        chars.next();
-                        used_placeholder = true;
-                        if let Some(first) = paths.first() {
-                            out.push_str(&shell_quote(&first.to_string_lossy()));
-                        }
-                    }
-                    'F' => {
-                        chars.next();
-                        used_placeholder = true;
-                        let joined = paths
-                            .iter()
-                            .map(|p| shell_quote(&p.to_string_lossy()))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        out.push_str(&joined);
-                    }
-                    'u' => {
-                        chars.next();
-                        used_placeholder = true;
-                        if let Some(first) = paths.first() {
-                            out.push_str(&shell_quote(&path_to_file_uri(first)));
-                        }
-                    }
-                    'U' => {
-                        chars.next();
-                        used_placeholder = true;
-                        let joined = paths
-                            .iter()
-                            .map(|p| shell_quote(&path_to_file_uri(p)))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        out.push_str(&joined);
-                    }
-                    _ => out.push('%'),
-                }
-            } else {
-                out.push('%');
-            }
+fn shell_quote_inner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
         } else {
             out.push(ch);
         }
+    }
+    out
+}
+
+fn format_custom_placeholder(
+    code: char,
+    paths: &[PathBuf],
+    in_single: bool,
+    in_double: bool,
+) -> String {
+    let quote_one = |val: &str| -> String {
+        if in_single {
+            shell_quote_inner(val)
+        } else if in_double {
+            format!("\"{}\"", shell_quote(val))
+        } else {
+            shell_quote(val)
+        }
+    };
+    let quote_many = |vals: Vec<String>| -> String {
+        if in_single {
+            vals.iter()
+                .map(|v| shell_quote_inner(v))
+                .collect::<Vec<_>>()
+                .join("' '")
+        } else if in_double {
+            let joined = vals
+                .iter()
+                .map(|v| shell_quote(v))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("\"{joined}\"")
+        } else {
+            vals.iter()
+                .map(|v| shell_quote(v))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+
+    match code {
+        'f' => paths
+            .first()
+            .map(|p| quote_one(&p.to_string_lossy()))
+            .unwrap_or_default(),
+        'F' => quote_many(
+            paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        ),
+        'u' => paths
+            .first()
+            .map(|p| quote_one(&path_to_file_uri(p)))
+            .unwrap_or_default(),
+        'U' => quote_many(paths.iter().map(|p| path_to_file_uri(p)).collect()),
+        _ => String::new(),
+    }
+}
+
+fn expand_custom_command(cmd_template: &str, paths: &[PathBuf]) -> String {
+    let mut out = String::with_capacity(cmd_template.len() + 32);
+    let chars: Vec<char> = cmd_template.chars().collect();
+    let mut i = 0usize;
+    let mut used_placeholder = false;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+
+        if !in_single
+            && !in_double
+            && (ch == '"' || ch == '\'')
+            && i + 3 < chars.len()
+            && chars[i + 1] == '%'
+            && matches!(chars[i + 2], 'f' | 'F' | 'u' | 'U')
+            && chars[i + 3] == ch
+        {
+            used_placeholder = true;
+            out.push_str(&format_custom_placeholder(chars[i + 2], paths, false, false));
+            i += 4;
+            continue;
+        }
+
+        if ch == '\\' && !in_single && i + 1 < chars.len() {
+            out.push(ch);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if ch == '%' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            match next {
+                '%' => {
+                    out.push('%');
+                    i += 2;
+                    continue;
+                }
+                'f' | 'F' | 'u' | 'U' => {
+                    used_placeholder = true;
+                    out.push_str(&format_custom_placeholder(next, paths, in_single, in_double));
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        out.push(ch);
+        i += 1;
     }
 
     if !used_placeholder && !paths.is_empty() {
@@ -841,13 +924,13 @@ pub fn launch_with_custom_command(cmd_template: &str, paths: &[PathBuf]) -> Resu
     }
 
     let expanded = expand_custom_command(trimmed, paths);
-    Command::new("sh")
-        .arg("-c")
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(&expanded)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    crate::fs_ops::spawn_detached(&mut cmd)
         .map_err(|e| format!("Failed to launch custom command: {e}"))?;
 
     Ok(())
@@ -1086,5 +1169,50 @@ Exec=/usr/bin/code --new-window
         assert!(cats.iter().any(|(_, m)| *m == "text/plain"));
         assert!(cats.iter().any(|(_, m)| *m == "application/zip"));
         assert!(cats.iter().any(|(_, m)| *m == "text/html"));
+    }
+
+    #[test]
+    fn custom_command_quoted_placeholders_block_injection() {
+        let paths = vec![PathBuf::from("/tmp/$(id).txt")];
+        let expanded = expand_custom_command(r#"echo "%f" '%f' "%u" "%U""#, &paths);
+        assert_eq!(
+            expanded,
+            "echo '/tmp/$(id).txt' '/tmp/$(id).txt' 'file:///tmp/%24%28id%29.txt' 'file:///tmp/%24%28id%29.txt'"
+        );
+
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(expand_custom_command(r#"printf '%s' "%f""#, &paths))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "/tmp/$(id).txt");
+    }
+
+    #[test]
+    fn desktop_scanner_handles_cyclic_symlinks_without_stack_overflow() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rust-fm-openwith-cycle-{}-{nanos}",
+            std::process::id()
+        ));
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&dir, sub.join("loop_back")).unwrap();
+        fs::write(
+            sub.join("demo.desktop"),
+            "[Desktop Entry]\nType=Application\nName=DemoApp\nExec=demo %f\n",
+        )
+        .unwrap();
+
+        let apps = scan_desktop_dirs(std::slice::from_ref(&dir));
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "DemoApp");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

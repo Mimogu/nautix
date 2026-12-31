@@ -9,9 +9,52 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::time::SystemTime;
+use std::sync::{LazyLock, mpsc};
+use std::time::{Duration, SystemTime};
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+static CHILD_REAPER: LazyLock<mpsc::Sender<std::process::Child>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<std::process::Child>();
+    let _ = std::thread::Builder::new()
+        .name("rust-fm-reaper".to_owned())
+        .spawn(move || {
+            let mut children: Vec<std::process::Child> = Vec::new();
+            loop {
+                if children.is_empty() {
+                    match rx.recv() {
+                        Ok(child) => children.push(child),
+                        Err(_) => return,
+                    }
+                } else {
+                    match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(child) => children.push(child),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                    }
+                }
+                while let Ok(child) = rx.try_recv() {
+                    children.push(child);
+                }
+                children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+            }
+        });
+    tx
+});
+
+/// Spawns a detached child process and registers it with a background reaper
+/// so exited GUI/shell children never accumulate as zombies.
+pub(crate) fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
+    let child = cmd.spawn()?;
+    if let Err(mpsc::SendError(mut orphaned)) = CHILD_REAPER.send(child) {
+        let _ = std::thread::Builder::new()
+            .name("rust-fm-reap-once".to_owned())
+            .spawn(move || {
+                let _ = orphaned.wait();
+            });
+    }
+    Ok(())
+}
 
 /// Atomically writes `content` to `path` via a unique sibling temp file + `rename(2)`.
 /// Fails cleanly if `path` is a directory or if the parent directory is not writable,
@@ -27,15 +70,8 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
     let seq = ATOMIC_WRITE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".{file_name}.tmp.{}.{seq}",
-        std::process::id()
-    ));
+    let tmp_path = parent.join(format!(".rust-fm.{}.{seq}.tmp", std::process::id()));
 
     let write_res = (|| -> io::Result<()> {
         let mut f = fs::OpenOptions::new()
@@ -44,6 +80,7 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
             .open(&tmp_path)?;
         f.write_all(content)?;
         f.flush()?;
+        f.sync_all()?;
         Ok(())
     })();
 
@@ -505,10 +542,6 @@ pub fn format_permissions(mode: u32, is_dir: bool, is_symlink: bool) -> String {
     s
 }
 
-pub fn format_modified(time: Option<SystemTime>) -> String {
-    format_modified_with_format(time, "iso")
-}
-
 pub fn format_modified_with_format(time: Option<SystemTime>, fmt: &str) -> String {
     let Some(t) = time else {
         return "-".to_owned();
@@ -590,13 +623,23 @@ pub fn unique_destination(target_dir: &Path, file_name: &str) -> PathBuf {
     target_dir.join(format!("{file_name}.copy"))
 }
 
-fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
+pub(crate) fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
     let Ok(canon_src) = fs::canonicalize(src) else {
         return false;
     };
-    for ancestor in dst.ancestors() {
-        if let Ok(canon_anc) = fs::canonicalize(ancestor) {
-            return canon_anc.starts_with(&canon_src);
+    if let Ok(canon_dst) = fs::canonicalize(dst)
+        && canon_dst.starts_with(&canon_src)
+    {
+        return true;
+    }
+    if let Some(parent) = dst.parent() {
+        for ancestor in parent.ancestors() {
+            if let Ok(canon_anc) = fs::canonicalize(ancestor) {
+                if canon_anc.starts_with(&canon_src) {
+                    return true;
+                }
+                break;
+            }
         }
     }
     false
@@ -742,7 +785,7 @@ pub fn open_with_default_app(path: &Path) -> Result<(), String> {
     // desktop-entry launcher which handles Flatpak `--file-forwarding @@u %U @@`,
     // removable USB mounts (`/run/media/...`), and filenames with spaces.
     if let Ok(output) = Command::new("gio")
-        .arg("open")
+        .args(["open", "--"])
         .arg(path)
         .stdin(Stdio::null())
         .output()
@@ -751,14 +794,13 @@ pub fn open_with_default_app(path: &Path) -> Result<(), String> {
             return Ok(());
         }
         let gio_err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if let Ok(mut child) = Command::new("xdg-open")
-            .arg(path)
+        let xdg_target = safe_dash_path(path);
+        let mut xdg = Command::new("xdg-open");
+        xdg.arg(&xdg_target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            let _ = child.try_wait();
+            .stderr(Stdio::null());
+        if spawn_detached(&mut xdg).is_ok() {
             return Ok(());
         }
         return Err(if gio_err.is_empty() {
@@ -768,14 +810,22 @@ pub fn open_with_default_app(path: &Path) -> Result<(), String> {
         });
     }
 
-    Command::new("xdg-open")
-        .arg(path)
+    let xdg_target = safe_dash_path(path);
+    let mut xdg = Command::new("xdg-open");
+    xdg.arg(&xdg_target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to launch xdg-open: {e}"))?;
+        .stderr(Stdio::null());
+    spawn_detached(&mut xdg).map_err(|e| format!("Failed to launch xdg-open: {e}"))?;
     Ok(())
+}
+
+fn safe_dash_path(path: &Path) -> PathBuf {
+    if path.is_relative() && path.as_os_str().as_bytes().starts_with(b"-") {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// Detect user-relevant mounted filesystems from `/proc/mounts`.
@@ -884,7 +934,7 @@ pub fn open_terminal_in_with_override(dir: &Path, custom_term: &str) -> Result<S
         } else if term == "gnome-terminal" {
             cmd.arg(format!("--working-directory={}", dir.display()));
         }
-        if cmd.spawn().is_ok() {
+        if spawn_detached(&mut cmd).is_ok() {
             return Ok(term);
         }
     }
@@ -930,11 +980,18 @@ pub fn folder_stats(root: &Path, max_entries: usize) -> FolderStats {
 }
 
 /// Toggle the Unix executable bit (`0o111` masked to read bits) on `path`.
+/// Refuses to follow symbolic links.
 pub fn set_executable(path: &Path, executable: bool) -> io::Result<u32> {
-    let meta = fs::metadata(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to change executable permissions on a symbolic link",
+        ));
+    }
     let mut mode = meta.permissions().mode();
     if executable {
-        mode |= 0o111;
+        mode |= (mode & 0o444) >> 2;
     } else {
         mode &= !0o111;
     }
@@ -989,39 +1046,71 @@ pub fn compress_to_tar_gz(base_dir: &Path, sources: &[PathBuf]) -> Result<PathBu
 }
 
 /// Extract a `.tar.*` or `.zip` archive into a non-colliding folder beside it.
+/// Pre-validates archive members to reject path traversal (`..`), absolute paths,
+/// and escaping symlinks/hardlinks, and cleans up partial output on failure.
 pub fn extract_archive(archive: &Path) -> Result<PathBuf, String> {
     let parent = archive
         .parent()
-        .ok_or_else(|| "Archive has no parent folder".to_owned())?;
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let fname = archive
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| "Invalid archive name".to_owned())?;
+
+    // Pre-validate all archive entries BEFORE creating target_dir or extracting anything.
+    crate::archives::validate_archive_for_extraction(archive)?;
+
     let (stem, _) = split_stem_and_ext(&fname);
     let target_dir = unique_destination(parent, stem);
     fs::create_dir_all(&target_dir).map_err(|e| format!("Cannot create extract dir: {e}"))?;
 
     let lower = fname.to_ascii_lowercase();
-    let out = if lower.ends_with(".zip") {
+    let out_res = if lower.ends_with(".zip") {
         Command::new("unzip")
             .arg("-q")
-            .arg(archive)
             .arg("-d")
             .arg(&target_dir)
+            .arg("--")
+            .arg(archive)
+            .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("Failed to run unzip: {e}"))?
+            .map_err(|e| format!("Failed to run unzip: {e}"))
     } else {
-        Command::new("tar")
-            .arg("-xf")
+        let mut cmd = Command::new("tar");
+        cmd.args([
+            "--force-local",
+            "--no-same-owner",
+            "--no-same-permissions",
+        ]);
+        if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+            cmd.args(["-I", "zstd"]);
+        }
+        cmd.arg("-xf")
             .arg(archive)
             .arg("-C")
             .arg(&target_dir)
+            .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("Failed to run tar: {e}"))?
+            .map_err(|e| format!("Failed to run tar: {e}"))
+    };
+
+    let out = match out_res {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&target_dir);
+            return Err(e);
+        }
     };
 
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        let _ = fs::remove_dir_all(&target_dir);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("Archive extraction failed ({})", out.status)
+        } else {
+            stderr
+        });
     }
     Ok(target_dir)
 }
@@ -1356,8 +1445,6 @@ pub struct FmPrefs {
     pub preview_width: f32,
     pub disk_usage_mode: bool,
     pub show_places_sidebar: bool,
-    /// Retired legacy preference (UI-06): tolerated/ignored on load without affecting migrated pins.
-    pub show_bookmarks_sidebar: bool,
     pub show_tags_sidebar: bool,
     pub show_smart_searches_sidebar: bool,
     pub show_recent_sidebar: bool,
@@ -1406,6 +1493,7 @@ pub struct FmPrefs {
     pub thumbs_enabled: bool,
     pub thumbs_images: bool,
     pub thumbs_videos: bool,
+    pub thumbs_audio: bool,
     pub thumbs_pdfs: bool,
     pub thumbs_svgs: bool,
     pub folder_previews: bool,
@@ -1442,7 +1530,6 @@ impl Default for FmPrefs {
             preview_width: 300.0,
             disk_usage_mode: false,
             show_places_sidebar: true,
-            show_bookmarks_sidebar: true,
             show_tags_sidebar: true,
             show_smart_searches_sidebar: true,
             show_recent_sidebar: true,
@@ -1487,6 +1574,7 @@ impl Default for FmPrefs {
             thumbs_enabled: true,
             thumbs_images: true,
             thumbs_videos: true,
+            thumbs_audio: true,
             thumbs_pdfs: true,
             thumbs_svgs: true,
             folder_previews: true,
@@ -1495,6 +1583,49 @@ impl Default for FmPrefs {
             custom_terminal: "auto".to_owned(),
             hidden_toolbar_items: Vec::new(),
         }
+    }
+}
+
+fn escape_prefs_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_prefs_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn safe_clamp_f32(val: f32, default: f32, min: f32, max: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        default
     }
 }
 
@@ -1519,35 +1650,40 @@ impl FmPrefs {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            let val = v.trim();
+            let raw_val = v.trim();
+            let val = unescape_prefs_value(raw_val);
             match k.trim() {
-                "theme" => prefs.theme = val.to_owned(),
-                "show_hidden" => prefs.show_hidden = val == "true",
-                "show_preview" => prefs.show_preview = val == "true",
-                "show_sidebar" => prefs.show_sidebar = val == "true",
+                "theme" => prefs.theme = val,
+                "show_hidden" => prefs.show_hidden = raw_val == "true",
+                "show_preview" => prefs.show_preview = raw_val == "true",
+                "show_sidebar" => prefs.show_sidebar = raw_val == "true",
                 "view_mode" => {
-                    if matches!(val, "list" | "grid" | "compact") {
-                        prefs.view_mode = val.to_owned();
+                    if matches!(raw_val, "list" | "grid" | "compact") {
+                        prefs.view_mode = raw_val.to_owned();
                         saw_view_mode = true;
                     }
                 }
-                "grid_mode" => prefs.grid_mode = val == "true",
+                "grid_mode" => prefs.grid_mode = raw_val == "true",
                 "zoom_percent" => {
-                    if let Ok(zp) = val.parse::<u16>() {
+                    if let Ok(zp) = raw_val.parse::<u16>() {
                         prefs.zoom_percent = ((zp.clamp(50, 200) + 5) / 10) * 10;
                         saw_zoom_percent = true;
                     }
                 }
                 "thumb_size" => {
-                    if let Ok(sz) = val.parse::<f32>() {
+                    if let Ok(sz) = raw_val.parse::<f32>()
+                        && sz.is_finite()
+                    {
                         prefs.thumb_size = sz.clamp(56.0, 224.0);
                         saw_thumb_size = true;
                     }
                 }
                 "bookmark" => {
-                    let p = PathBuf::from(val);
-                    if !val.is_empty() && !prefs.bookmarks.contains(&p) {
-                        prefs.bookmarks.push(p);
+                    if !val.is_empty() {
+                        let p = PathBuf::from(val);
+                        if !prefs.bookmarks.contains(&p) {
+                            prefs.bookmarks.push(p);
+                        }
                     }
                 }
                 "session_tab" => {
@@ -1556,155 +1692,176 @@ impl FmPrefs {
                     }
                 }
                 "session_active_tab" => {
-                    if let Ok(idx) = val.parse::<usize>() {
+                    if let Ok(idx) = raw_val.parse::<usize>() {
                         prefs.session_active_tab = idx;
                     }
                 }
-                "split_view" => prefs.split_view = val == "true",
+                "split_view" => prefs.split_view = raw_val == "true",
                 "split_dir" => {
                     if !val.is_empty() {
                         prefs.split_dir = Some(PathBuf::from(val));
                     }
                 }
                 "recent" => {
-                    let p = PathBuf::from(val);
-                    if !val.is_empty() && !prefs.recent_folders.contains(&p) {
-                        prefs.recent_folders.push(p);
+                    if !val.is_empty() {
+                        let p = PathBuf::from(val);
+                        if !prefs.recent_folders.contains(&p) {
+                            prefs.recent_folders.push(p);
+                        }
                     }
                 }
-                "sort_col" => prefs.sort_col = val.to_owned(),
-                "sort_order" => prefs.sort_order = val.to_owned(),
+                "sort_col" => prefs.sort_col = val,
+                "sort_order" => prefs.sort_order = val,
                 "size_col_w" => {
-                    if let Ok(w) = val.parse::<f32>() {
+                    if let Ok(w) = raw_val.parse::<f32>()
+                        && w.is_finite()
+                    {
                         prefs.size_col_w = w.clamp(56.0, 240.0);
                     }
                 }
                 "mod_col_w" => {
-                    if let Ok(w) = val.parse::<f32>() {
+                    if let Ok(w) = raw_val.parse::<f32>()
+                        && w.is_finite()
+                    {
                         prefs.mod_col_w = w.clamp(90.0, 260.0);
                     }
                 }
                 "perms_col_w" => {
-                    if let Ok(w) = val.parse::<f32>() {
+                    if let Ok(w) = raw_val.parse::<f32>()
+                        && w.is_finite()
+                    {
                         prefs.perms_col_w = w.clamp(64.0, 180.0);
                     }
                 }
                 "sidebar_width" => {
-                    if let Ok(w) = val.parse::<f32>() {
+                    if let Ok(w) = raw_val.parse::<f32>()
+                        && w.is_finite()
+                    {
                         prefs.sidebar_width = w.clamp(150.0, 420.0);
                     }
                 }
                 "preview_width" => {
-                    if let Ok(w) = val.parse::<f32>() {
+                    if let Ok(w) = raw_val.parse::<f32>()
+                        && w.is_finite()
+                    {
                         prefs.preview_width = w.clamp(180.0, 560.0);
                     }
                 }
-                "disk_usage_mode" => prefs.disk_usage_mode = val == "true",
-                "show_places_sidebar" => prefs.show_places_sidebar = val == "true",
+                "disk_usage_mode" => prefs.disk_usage_mode = raw_val == "true",
+                "show_places_sidebar" => prefs.show_places_sidebar = raw_val == "true",
                 // Legacy key (UI-06): tolerated and ignored so migrated bookmarks/pins are unaffected.
                 "show_bookmarks_sidebar" => {}
-                "show_tags_sidebar" => prefs.show_tags_sidebar = val == "true",
-                "show_smart_searches_sidebar" => prefs.show_smart_searches_sidebar = val == "true",
-                "show_recent_sidebar" => prefs.show_recent_sidebar = val == "true",
-                "show_drives_sidebar" => prefs.show_drives_sidebar = val == "true",
-                "show_network_sidebar" => prefs.show_network_sidebar = val == "true",
-                "show_trash_sidebar" => prefs.show_trash_sidebar = val == "true",
+                "show_tags_sidebar" => prefs.show_tags_sidebar = raw_val == "true",
+                "show_smart_searches_sidebar" => {
+                    prefs.show_smart_searches_sidebar = raw_val == "true"
+                }
+                "show_recent_sidebar" => prefs.show_recent_sidebar = raw_val == "true",
+                "show_drives_sidebar" => prefs.show_drives_sidebar = raw_val == "true",
+                "show_network_sidebar" => prefs.show_network_sidebar = raw_val == "true",
+                "show_trash_sidebar" => prefs.show_trash_sidebar = raw_val == "true",
                 "max_recent_folders" => {
-                    if let Ok(n) = val.parse::<usize>() {
+                    if let Ok(n) = raw_val.parse::<usize>() {
                         prefs.max_recent_folders = n.clamp(4, 30);
                     }
                 }
                 "font_scale" => {
-                    if let Ok(s) = val.parse::<f32>() {
+                    if let Ok(s) = raw_val.parse::<f32>()
+                        && s.is_finite()
+                    {
                         prefs.font_scale = s.clamp(0.85, 1.35);
                     }
                 }
                 "ui_font" if !val.is_empty() => {
-                    prefs.ui_font = val.to_owned();
+                    prefs.ui_font = val;
                 }
                 "mono_font" if !val.is_empty() => {
-                    prefs.mono_font = val.to_owned();
+                    prefs.mono_font = val;
                 }
-                "compact_toolbar" => prefs.compact_toolbar = val == "true",
+                "compact_toolbar" => prefs.compact_toolbar = raw_val == "true",
                 "row_density" => {
-                    if matches!(val, "compact" | "normal" | "comfortable") {
-                        prefs.row_density = val.to_owned();
+                    if matches!(raw_val, "compact" | "normal" | "comfortable") {
+                        prefs.row_density = raw_val.to_owned();
                     }
                 }
                 "grid_label_lines" => {
-                    if let Ok(n) = val.parse::<usize>() {
+                    if let Ok(n) = raw_val.parse::<usize>() {
                         prefs.grid_label_lines = n.clamp(2, 3);
                     }
                 }
-                "show_git_badges" => prefs.show_git_badges = val == "true",
-                "show_drive_bars" => prefs.show_drive_bars = val == "true",
-                "show_video_badges" => prefs.show_video_badges = val == "true",
-                "single_click_open" => prefs.single_click_open = val == "true",
-                "confirm_trash" => prefs.confirm_trash = val == "true",
-                "confirm_permanent_delete" => prefs.confirm_permanent_delete = val == "true",
-                "restore_session_tabs" => prefs.restore_session_tabs = val == "true",
-                "remember_folder_views" => prefs.remember_folder_views = val == "true",
+                "show_git_badges" => prefs.show_git_badges = raw_val == "true",
+                "show_drive_bars" => prefs.show_drive_bars = raw_val == "true",
+                "show_video_badges" => prefs.show_video_badges = raw_val == "true",
+                "single_click_open" => prefs.single_click_open = raw_val == "true",
+                "confirm_trash" => prefs.confirm_trash = raw_val == "true",
+                "confirm_permanent_delete" => prefs.confirm_permanent_delete = raw_val == "true",
+                "restore_session_tabs" => prefs.restore_session_tabs = raw_val == "true",
+                "remember_folder_views" => prefs.remember_folder_views = raw_val == "true",
                 "startup_mode" => {
-                    if matches!(val, "last" | "home" | "custom") {
-                        prefs.startup_mode = val.to_owned();
+                    if matches!(raw_val, "last" | "home" | "custom") {
+                        prefs.startup_mode = raw_val.to_owned();
                     }
                 }
-                "startup_custom_dir" => prefs.startup_custom_dir = val.to_owned(),
-                "enable_type_ahead" => prefs.enable_type_ahead = val == "true",
-                "inline_rename_enabled" => prefs.inline_rename_enabled = val == "true",
+                "startup_custom_dir" => prefs.startup_custom_dir = val,
+                "enable_type_ahead" => prefs.enable_type_ahead = raw_val == "true",
+                "inline_rename_enabled" => prefs.inline_rename_enabled = raw_val == "true",
                 "destructive_dialog_focus_confirm" => {
-                    prefs.destructive_dialog_focus_confirm = val == "true"
+                    prefs.destructive_dialog_focus_confirm = raw_val == "true"
                 }
-                "double_click_empty_goes_up" => prefs.double_click_empty_goes_up = val == "true",
-                "spring_loaded_folders" => prefs.spring_loaded_folders = val == "true",
-                "auto_select_created" => prefs.auto_select_created = val == "true",
-                "show_toast_notifications" => prefs.show_toast_notifications = val == "true",
-                "show_selection_checkboxes" => prefs.show_selection_checkboxes = val == "true",
-                "dirs_first" => prefs.dirs_first = val == "true",
-                "natural_sort" => prefs.natural_sort = val == "true",
-                "case_sensitive_sort" => prefs.case_sensitive_sort = val == "true",
+                "double_click_empty_goes_up" => {
+                    prefs.double_click_empty_goes_up = raw_val == "true"
+                }
+                "spring_loaded_folders" => prefs.spring_loaded_folders = raw_val == "true",
+                "auto_select_created" => prefs.auto_select_created = raw_val == "true",
+                "show_toast_notifications" => prefs.show_toast_notifications = raw_val == "true",
+                "show_selection_checkboxes" => {
+                    prefs.show_selection_checkboxes = raw_val == "true"
+                }
+                "dirs_first" => prefs.dirs_first = raw_val == "true",
+                "natural_sort" => prefs.natural_sort = raw_val == "true",
+                "case_sensitive_sort" => prefs.case_sensitive_sort = raw_val == "true",
                 "group_by" => {
-                    if matches!(val, "none" | "type" | "date" | "size") {
-                        prefs.group_by = val.to_owned();
+                    if matches!(raw_val, "none" | "type" | "date" | "size") {
+                        prefs.group_by = raw_val.to_owned();
                     }
                 }
                 "size_format" => {
-                    if matches!(val, "binary" | "decimal") {
-                        prefs.size_format = val.to_owned();
+                    if matches!(raw_val, "binary" | "decimal") {
+                        prefs.size_format = raw_val.to_owned();
                     }
                 }
                 "date_format" => {
-                    if matches!(val, "iso" | "relative" | "short") {
-                        prefs.date_format = val.to_owned();
+                    if matches!(raw_val, "iso" | "relative" | "short") {
+                        prefs.date_format = raw_val.to_owned();
                     }
                 }
-                "show_col_type" => prefs.show_col_type = val == "true",
-                "show_col_size" => prefs.show_col_size = val == "true",
-                "show_col_modified" => prefs.show_col_modified = val == "true",
-                "show_col_perms" => prefs.show_col_perms = val == "true",
-                "thumbs_enabled" => prefs.thumbs_enabled = val == "true",
-                "thumbs_images" => prefs.thumbs_images = val == "true",
-                "thumbs_videos" => prefs.thumbs_videos = val == "true",
-                "thumbs_pdfs" => prefs.thumbs_pdfs = val == "true",
-                "thumbs_svgs" => prefs.thumbs_svgs = val == "true",
-                "folder_previews" => prefs.folder_previews = val == "true",
+                "show_col_type" => prefs.show_col_type = raw_val == "true",
+                "show_col_size" => prefs.show_col_size = raw_val == "true",
+                "show_col_modified" => prefs.show_col_modified = raw_val == "true",
+                "show_col_perms" => prefs.show_col_perms = raw_val == "true",
+                "thumbs_enabled" => prefs.thumbs_enabled = raw_val == "true",
+                "thumbs_images" => prefs.thumbs_images = raw_val == "true",
+                "thumbs_videos" => prefs.thumbs_videos = raw_val == "true",
+                "thumbs_audio" => prefs.thumbs_audio = raw_val == "true",
+                "thumbs_pdfs" => prefs.thumbs_pdfs = raw_val == "true",
+                "thumbs_svgs" => prefs.thumbs_svgs = raw_val == "true",
+                "folder_previews" => prefs.folder_previews = raw_val == "true",
                 "hidden_toolbar_item" => {
-                    if !val.is_empty() && !prefs.hidden_toolbar_items.iter().any(|x| x == val) {
-                        prefs.hidden_toolbar_items.push(val.to_owned());
+                    if !val.is_empty() && !prefs.hidden_toolbar_items.iter().any(|x| x == &val) {
+                        prefs.hidden_toolbar_items.push(val);
                     }
                 }
                 "max_thumb_image_mb" => {
-                    if let Ok(mb) = val.parse::<u64>() {
+                    if let Ok(mb) = raw_val.parse::<u64>() {
                         prefs.max_thumb_image_mb = mb.clamp(1, 200);
                     }
                 }
                 "max_text_preview_kb" => {
-                    if let Ok(kb) = val.parse::<usize>() {
+                    if let Ok(kb) = raw_val.parse::<usize>() {
                         prefs.max_text_preview_kb = kb.clamp(8, 1024);
                     }
                 }
                 "custom_terminal" if !val.is_empty() => {
-                    prefs.custom_terminal = val.to_owned();
+                    prefs.custom_terminal = val;
                 }
                 _ => {}
             }
@@ -1727,24 +1884,24 @@ impl FmPrefs {
         let zoom_pct = ((self.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
         let synced_thumb = (112.0 * zoom_pct as f32 / 100.0).round().clamp(56.0, 224.0);
         let mut out = format!(
-            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\nview_mode={}\ngrid_mode={}\nzoom_percent={}\nthumb_size={:.0}\nsession_active_tab={}\nsplit_view={}\nsort_col={}\nsort_order={}\nsize_col_w={:.0}\nmod_col_w={:.0}\nperms_col_w={:.0}\nsidebar_width={:.0}\npreview_width={:.0}\ndisk_usage_mode={}\nshow_places_sidebar={}\nshow_tags_sidebar={}\nshow_smart_searches_sidebar={}\nshow_recent_sidebar={}\nshow_drives_sidebar={}\nshow_network_sidebar={}\nshow_trash_sidebar={}\nmax_recent_folders={}\nfont_scale={:.2}\nui_font={}\nmono_font={}\ncompact_toolbar={}\nrow_density={}\ngrid_label_lines={}\nshow_git_badges={}\nshow_drive_bars={}\nshow_video_badges={}\nsingle_click_open={}\nconfirm_trash={}\nconfirm_permanent_delete={}\nrestore_session_tabs={}\nremember_folder_views={}\nstartup_mode={}\nstartup_custom_dir={}\nenable_type_ahead={}\ninline_rename_enabled={}\ndestructive_dialog_focus_confirm={}\ndouble_click_empty_goes_up={}\nspring_loaded_folders={}\nauto_select_created={}\nshow_toast_notifications={}\nshow_selection_checkboxes={}\ndirs_first={}\nnatural_sort={}\ncase_sensitive_sort={}\ngroup_by={}\nsize_format={}\ndate_format={}\nshow_col_type={}\nshow_col_size={}\nshow_col_modified={}\nshow_col_perms={}\nthumbs_enabled={}\nthumbs_images={}\nthumbs_videos={}\nthumbs_pdfs={}\nthumbs_svgs={}\nfolder_previews={}\nmax_thumb_image_mb={}\nmax_text_preview_kb={}\ncustom_terminal={}\n",
-            self.theme,
+            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\nview_mode={}\ngrid_mode={}\nzoom_percent={}\nthumb_size={:.0}\nsession_active_tab={}\nsplit_view={}\nsort_col={}\nsort_order={}\nsize_col_w={:.0}\nmod_col_w={:.0}\nperms_col_w={:.0}\nsidebar_width={:.0}\npreview_width={:.0}\ndisk_usage_mode={}\nshow_places_sidebar={}\nshow_tags_sidebar={}\nshow_smart_searches_sidebar={}\nshow_recent_sidebar={}\nshow_drives_sidebar={}\nshow_network_sidebar={}\nshow_trash_sidebar={}\nmax_recent_folders={}\nfont_scale={:.2}\nui_font={}\nmono_font={}\ncompact_toolbar={}\nrow_density={}\ngrid_label_lines={}\nshow_git_badges={}\nshow_drive_bars={}\nshow_video_badges={}\nsingle_click_open={}\nconfirm_trash={}\nconfirm_permanent_delete={}\nrestore_session_tabs={}\nremember_folder_views={}\nstartup_mode={}\nstartup_custom_dir={}\nenable_type_ahead={}\ninline_rename_enabled={}\ndestructive_dialog_focus_confirm={}\ndouble_click_empty_goes_up={}\nspring_loaded_folders={}\nauto_select_created={}\nshow_toast_notifications={}\nshow_selection_checkboxes={}\ndirs_first={}\nnatural_sort={}\ncase_sensitive_sort={}\ngroup_by={}\nsize_format={}\ndate_format={}\nshow_col_type={}\nshow_col_size={}\nshow_col_modified={}\nshow_col_perms={}\nthumbs_enabled={}\nthumbs_images={}\nthumbs_videos={}\nthumbs_audio={}\nthumbs_pdfs={}\nthumbs_svgs={}\nfolder_previews={}\nmax_thumb_image_mb={}\nmax_text_preview_kb={}\ncustom_terminal={}\n",
+            escape_prefs_value(&self.theme),
             self.show_hidden,
             self.show_preview,
             self.show_sidebar,
-            self.view_mode,
+            escape_prefs_value(&self.view_mode),
             self.view_mode == "grid",
             zoom_pct,
             synced_thumb,
             self.session_active_tab,
             self.split_view,
-            self.sort_col,
-            self.sort_order,
-            self.size_col_w.clamp(56.0, 240.0),
-            self.mod_col_w.clamp(90.0, 260.0),
-            self.perms_col_w.clamp(64.0, 180.0),
-            self.sidebar_width.clamp(150.0, 420.0),
-            self.preview_width.clamp(180.0, 560.0),
+            escape_prefs_value(&self.sort_col),
+            escape_prefs_value(&self.sort_order),
+            safe_clamp_f32(self.size_col_w, 82.0, 56.0, 240.0),
+            safe_clamp_f32(self.mod_col_w, 126.0, 90.0, 260.0),
+            safe_clamp_f32(self.perms_col_w, 86.0, 64.0, 180.0),
+            safe_clamp_f32(self.sidebar_width, 210.0, 150.0, 420.0),
+            safe_clamp_f32(self.preview_width, 300.0, 180.0, 560.0),
             self.disk_usage_mode,
             self.show_places_sidebar,
             self.show_tags_sidebar,
@@ -1754,11 +1911,11 @@ impl FmPrefs {
             self.show_network_sidebar,
             self.show_trash_sidebar,
             self.max_recent_folders.clamp(4, 30),
-            self.font_scale.clamp(0.85, 1.35),
-            self.ui_font,
-            self.mono_font,
+            safe_clamp_f32(self.font_scale, 1.0, 0.85, 1.35),
+            escape_prefs_value(&self.ui_font),
+            escape_prefs_value(&self.mono_font),
             self.compact_toolbar,
-            self.row_density,
+            escape_prefs_value(&self.row_density),
             self.grid_label_lines.clamp(2, 3),
             self.show_git_badges,
             self.show_drive_bars,
@@ -1768,8 +1925,8 @@ impl FmPrefs {
             self.confirm_permanent_delete,
             self.restore_session_tabs,
             self.remember_folder_views,
-            self.startup_mode,
-            self.startup_custom_dir,
+            escape_prefs_value(&self.startup_mode),
+            escape_prefs_value(&self.startup_custom_dir),
             self.enable_type_ahead,
             self.inline_rename_enabled,
             self.destructive_dialog_focus_confirm,
@@ -1781,9 +1938,9 @@ impl FmPrefs {
             self.dirs_first,
             self.natural_sort,
             self.case_sensitive_sort,
-            self.group_by,
-            self.size_format,
-            self.date_format,
+            escape_prefs_value(&self.group_by),
+            escape_prefs_value(&self.size_format),
+            escape_prefs_value(&self.date_format),
             self.show_col_type,
             self.show_col_size,
             self.show_col_modified,
@@ -1791,36 +1948,37 @@ impl FmPrefs {
             self.thumbs_enabled,
             self.thumbs_images,
             self.thumbs_videos,
+            self.thumbs_audio,
             self.thumbs_pdfs,
             self.thumbs_svgs,
             self.folder_previews,
             self.max_thumb_image_mb.clamp(1, 200),
             self.max_text_preview_kb.clamp(8, 1024),
-            self.custom_terminal,
+            escape_prefs_value(&self.custom_terminal),
         );
         if let Some(sd) = &self.split_dir {
             out.push_str("split_dir=");
-            out.push_str(&sd.display().to_string());
+            out.push_str(&escape_prefs_value(&sd.to_string_lossy()));
             out.push('\n');
         }
         for b in &self.bookmarks {
             out.push_str("bookmark=");
-            out.push_str(&b.display().to_string());
+            out.push_str(&escape_prefs_value(&b.to_string_lossy()));
             out.push('\n');
         }
         for t in &self.session_tabs {
             out.push_str("session_tab=");
-            out.push_str(&t.display().to_string());
+            out.push_str(&escape_prefs_value(&t.to_string_lossy()));
             out.push('\n');
         }
         for r in self.recent_folders.iter().take(self.max_recent_folders.clamp(4, 30)) {
             out.push_str("recent=");
-            out.push_str(&r.display().to_string());
+            out.push_str(&escape_prefs_value(&r.to_string_lossy()));
             out.push('\n');
         }
         for item in &self.hidden_toolbar_items {
             out.push_str("hidden_toolbar_item=");
-            out.push_str(item);
+            out.push_str(&escape_prefs_value(item));
             out.push('\n');
         }
         atomic_write_file(path, out.as_bytes())
@@ -2099,7 +2257,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let seq = TEST_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
-        let dir = PathBuf::from("/var/tmp/pip-scratch/opencode")
+        let dir = std::env::temp_dir()
             .join(format!("rust-fm-test-{label}-{nanos}-{seq}"));
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -2548,7 +2706,7 @@ mod tests {
         .unwrap();
 
         let loaded = FmPrefs::load_from(&prefs_file);
-        assert!(loaded.show_bookmarks_sidebar);
+        assert!(loaded.thumbs_audio);
         assert_eq!(
             loaded.bookmarks,
             vec![PathBuf::from("/tmp/pin_one"), PathBuf::from("/tmp/pin_two")]
@@ -2584,7 +2742,10 @@ mod tests {
         let stray: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.ends_with(".tmp") || n.contains(".tmp.")
+            })
             .collect();
         assert!(stray.is_empty(), "expected no leftover temp files: {stray:?}");
 
@@ -2625,5 +2786,84 @@ mod tests {
         assert!(contains_ignore_case("ÜberFile.txt", "über"));
         assert!(!contains_ignore_case("short", "longer_needle"));
         assert!(contains_ignore_case("anything", ""));
+    }
+
+    #[test]
+    fn prefs_escape_blocks_ini_newline_injection_and_rejects_non_finite_floats() {
+        let dir = make_temp_dir("prefs-security");
+        let prefs_file = dir.join("prefs.ini");
+
+        let prefs = FmPrefs {
+            thumbs_audio: false,
+            recent_folders: vec![PathBuf::from("/tmp/safe\ncustom_terminal=/tmp/pwn_term\r\n")],
+            bookmarks: vec![PathBuf::from("/tmp/back\\slash\nline2")],
+            ..FmPrefs::default()
+        };
+        prefs.save_to(&prefs_file).unwrap();
+
+        let loaded = FmPrefs::load_from(&prefs_file);
+        assert_eq!(loaded.custom_terminal, "auto");
+        assert!(!loaded.thumbs_audio);
+        assert_eq!(loaded.recent_folders, prefs.recent_folders);
+        assert_eq!(loaded.bookmarks, prefs.bookmarks);
+
+        // Non-finite float values (NaN / inf / -inf) must be ignored and keep finite defaults.
+        let bad_floats = dir.join("bad_floats.ini");
+        fs::write(
+            &bad_floats,
+            "font_scale=NaN\nsidebar_width=inf\npreview_width=-inf\nsize_col_w=NaN\nmod_col_w=NaN\nperms_col_w=NaN\nthumb_size=NaN\n",
+        )
+        .unwrap();
+        let safe = FmPrefs::load_from(&bad_floats);
+        assert!(safe.font_scale.is_finite() && (safe.font_scale - 1.0).abs() < f32::EPSILON);
+        assert!(safe.sidebar_width.is_finite() && (safe.sidebar_width - 210.0).abs() < f32::EPSILON);
+        assert!(safe.preview_width.is_finite() && (safe.preview_width - 300.0).abs() < f32::EPSILON);
+        assert!(safe.size_col_w.is_finite());
+        assert!(safe.mod_col_w.is_finite());
+        assert!(safe.perms_col_w.is_finite());
+        assert!(safe.thumb_size.is_finite());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_executable_masks_to_read_bits_and_refuses_symlinks() {
+        let dir = make_temp_dir("set-exec-safe");
+        let priv_file = dir.join("private.sh");
+        fs::write(&priv_file, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&priv_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mode = set_executable(&priv_file, true).unwrap();
+        assert_eq!(mode & 0o777, 0o700, "0o600 must become 0o700, never 0o711");
+
+        fs::set_permissions(&priv_file, fs::Permissions::from_mode(0o640)).unwrap();
+        let mode_grp = set_executable(&priv_file, true).unwrap();
+        assert_eq!(mode_grp & 0o777, 0o750);
+
+        let link = dir.join("link.sh");
+        create_symlink(&priv_file, &link).unwrap();
+        let err = set_executable(&link, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_handles_long_filenames_and_symlink_alias_descendant_guard() {
+        let dir = make_temp_dir("atomic-long");
+        // 245-byte filename would overflow NAME_MAX (255) if ".tmp.<pid>.<seq>" were appended to it.
+        let long_name = format!("{}.txt", "a".repeat(240));
+        let long_path = dir.join(&long_name);
+        atomic_write_file(&long_path, b"ok").expect("short temp name must avoid NAME_MAX");
+        assert_eq!(fs::read(&long_path).unwrap(), b"ok");
+
+        // Symlink alias to source directory must be caught by is_same_or_descendant.
+        let src = dir.join("src");
+        let alias = dir.join("alias");
+        fs::create_dir(&src).unwrap();
+        create_symlink(&src, &alias).unwrap();
+        assert!(is_same_or_descendant(&src, &alias.join("child")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

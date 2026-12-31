@@ -28,51 +28,148 @@ mod transfer;
 mod trash_ops;
 mod watcher;
 
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
 fn print_usage() {
-    println!("Usage: rust-fm [DIRECTORY] [OPTIONS]");
+    println!("Usage: rust-fm [OPTIONS] [--] [DIRECTORY]");
     println!();
     println!("Lightweight native Linux GUI file manager written in Rust with egui/eframe.");
     println!();
     println!("Arguments:");
-    println!("  DIRECTORY        Start directory (default: $HOME)");
+    println!("  DIRECTORY        Start directory or file whose parent directory to open (default: $HOME)");
     println!();
     println!("Options:");
     println!("  -h, --help       Print this help and exit");
     println!("  -V, --version    Print version and exit");
 }
 
-fn main() -> eframe::Result {
-    let mut start_dir: Option<PathBuf> = None;
+enum CliOutcome {
+    Help,
+    Version,
+    Run(Option<PathBuf>),
+}
 
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                print_usage();
-                return Ok(());
+fn decode_file_uri_bytes(raw: &[u8]) -> Option<PathBuf> {
+    let rest = if let Some(r) = raw.strip_prefix(b"file://localhost") {
+        r
+    } else {
+        raw.strip_prefix(b"file://")?
+    };
+    if !rest.starts_with(b"/") {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(rest.len());
+    let mut i = 0usize;
+    while i < rest.len() {
+        if rest[i] == b'%'
+            && i + 2 < rest.len()
+            && let Ok(hex) = std::str::from_utf8(&rest[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(val);
+            i += 3;
+            continue;
+        }
+        decoded.push(rest[i]);
+        i += 1;
+    }
+    Some(PathBuf::from(OsString::from_vec(decoded)))
+}
+
+fn resolve_cli_path(arg: &OsStr, cwd: &Path) -> Option<PathBuf> {
+    let raw_bytes = arg.as_bytes();
+    let parsed = if raw_bytes.starts_with(b"file://") {
+        decode_file_uri_bytes(raw_bytes)?
+    } else {
+        PathBuf::from(arg)
+    };
+    if parsed.as_os_str().is_empty() {
+        return None;
+    }
+
+    let abs = if parsed.is_absolute() {
+        parsed
+    } else {
+        cwd.join(&parsed)
+    };
+    let canonical = std::fs::canonicalize(&abs).unwrap_or(abs);
+
+    if canonical.is_dir() {
+        Some(canonical)
+    } else if canonical.is_file() {
+        canonical
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+fn parse_cli_args<I>(args: I, cwd: &Path) -> (CliOutcome, Vec<String>)
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut start_dir: Option<PathBuf> = None;
+    let mut warnings = Vec::new();
+    let mut positional_only = false;
+
+    for arg in args {
+        if !positional_only {
+            if arg == "--" {
+                positional_only = true;
+                continue;
             }
-            "-V" | "--version" => {
-                println!("rust-fm {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
+            if arg == "-h" || arg == "--help" {
+                return (CliOutcome::Help, warnings);
             }
-            other => {
-                let cleaned = other.strip_prefix("file://").unwrap_or(other);
-                let p = PathBuf::from(cleaned);
-                if p.is_dir() {
-                    start_dir = Some(p);
-                } else if p.is_file()
-                    && let Some(parent) = p.parent()
-                {
-                    start_dir = Some(parent.to_path_buf());
-                }
+            if arg == "-V" || arg == "--version" {
+                return (CliOutcome::Version, warnings);
             }
+            if arg.as_bytes().starts_with(b"-") && arg.as_bytes().len() > 1 {
+                warnings.push(format!(
+                    "rust-fm: ignoring unknown option '{}'",
+                    arg.to_string_lossy()
+                ));
+                continue;
+            }
+        }
+
+        if let Some(resolved) = resolve_cli_path(&arg, cwd) {
+            start_dir = Some(resolved);
+        } else {
+            warnings.push(format!(
+                "rust-fm: path does not exist or is not accessible: {}",
+                arg.to_string_lossy()
+            ));
         }
     }
 
-    let explicit_start_dir = start_dir;
+    (CliOutcome::Run(start_dir), warnings)
+}
+
+fn main() -> eframe::Result {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let (outcome, warnings) = parse_cli_args(std::env::args_os().skip(1), &cwd);
+    for w in warnings {
+        eprintln!("{w}");
+    }
+
+    let explicit_start_dir = match outcome {
+        CliOutcome::Help => {
+            print_usage();
+            return Ok(());
+        }
+        CliOutcome::Version => {
+            println!("rust-fm {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliOutcome::Run(dir) => dir,
+    };
     let fallback_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
 
     let options = eframe::NativeOptions {
@@ -94,4 +191,58 @@ fn main() -> eframe::Result {
             )))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rust-fm-main-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cli_resolves_relative_files_dirs_file_uris_and_double_dash() {
+        let dir = unique_temp_dir("cli");
+        let canon_dir = std::fs::canonicalize(&dir).unwrap();
+        let file = dir.join("Cargo.toml");
+        std::fs::write(&file, "[package]\n").unwrap();
+        let spaced = dir.join("My Folder");
+        std::fs::create_dir(&spaced).unwrap();
+        let dash_dir = dir.join("-dash-dir");
+        std::fs::create_dir(&dash_dir).unwrap();
+
+        // Bare relative file arg opens canonical CWD, NEVER "".
+        let (outcome, warnings) = parse_cli_args([OsString::from("Cargo.toml")], &dir);
+        assert!(warnings.is_empty());
+        assert!(matches!(outcome, CliOutcome::Run(Some(p)) if p == canon_dir));
+
+        // Relative dir "." canonicalizes cleanly.
+        let (outcome, _) = parse_cli_args([OsString::from(".")], &dir);
+        assert!(matches!(outcome, CliOutcome::Run(Some(p)) if p == canon_dir));
+
+        // file://localhost/... with percent-encoded spaces decodes cleanly.
+        let uri = format!("file://localhost{}/My%20Folder", canon_dir.display());
+        let (outcome, warnings) = parse_cli_args([OsString::from(uri)], &dir);
+        assert!(warnings.is_empty());
+        assert!(matches!(outcome, CliOutcome::Run(Some(p)) if p == canon_dir.join("My Folder")));
+
+        // `--` allows opening a directory whose name starts with `-`.
+        let (outcome, warnings) =
+            parse_cli_args([OsString::from("--"), OsString::from("-dash-dir")], &dir);
+        assert!(warnings.is_empty());
+        assert!(matches!(outcome, CliOutcome::Run(Some(p)) if p == canon_dir.join("-dash-dir")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -68,15 +68,49 @@ pub enum UiIcon {
     Copy,
     Paste,
     Rename,
+    Desktop,
+    Documents,
+    Downloads,
+    Pictures,
+    Music,
+    Videos,
+    FolderNew,
+    Properties,
+}
+
+/// Maps an XDG Places icon hint (`home`, `desktop`, `documents`, `downloads`, `pictures`,
+/// `music`, `videos`, `bookmark`) to its corresponding vector `UiIcon`.
+pub fn xdg_place_icon(hint: &str) -> Option<UiIcon> {
+    match hint.trim().to_ascii_lowercase().as_str() {
+        "home" => Some(UiIcon::Home),
+        "desktop" => Some(UiIcon::Desktop),
+        "documents" => Some(UiIcon::Documents),
+        "downloads" => Some(UiIcon::Downloads),
+        "pictures" => Some(UiIcon::Pictures),
+        "music" => Some(UiIcon::Music),
+        "videos" => Some(UiIcon::Videos),
+        "bookmark" => Some(UiIcon::Bookmark),
+        _ => None,
+    }
 }
 
 pub fn classify_file(
     path: &Path,
     is_dir: bool,
     mode: u32,
+    is_light: bool,
 ) -> (FileCategory, egui::Color32, &'static str) {
+    let pick = |dark: (u8, u8, u8), light: (u8, u8, u8)| {
+        let (r, g, b) = if is_light { light } else { dark };
+        egui::Color32::from_rgb(r, g, b)
+    };
+
     if is_dir {
-        return (FileCategory::Folder, egui::Color32::from_rgb(112, 170, 255), "DIR");
+        return (
+            FileCategory::Folder,
+            pick((112, 170, 255), (20, 72, 196)),
+            "DIR",
+        );
     }
 
     let ext = path
@@ -87,41 +121,88 @@ pub fn classify_file(
 
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tiff" | "avif"
-        | "heic" => (FileCategory::Image, egui::Color32::from_rgb(174, 134, 255), "IMG"),
+        | "heic" => (
+            FileCategory::Image,
+            pick((174, 134, 255), (110, 44, 198)),
+            "IMG",
+        ),
         "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "flv" | "wmv" | "ogv" | "mts"
-        | "m2ts" | "3gp" | "mpg" | "mpeg" => {
-            (FileCategory::Video, egui::Color32::from_rgb(242, 108, 158), "VID")
-        }
-        "mp3" | "flac" | "ogg" | "opus" | "wav" | "aac" | "m4a" | "wma" | "mid" => {
-            (FileCategory::Audio, egui::Color32::from_rgb(58, 212, 178), "AUD")
-        }
-        "pdf" => (FileCategory::Pdf, egui::Color32::from_rgb(238, 92, 96), "PDF"),
+        | "m2ts" | "3gp" | "mpg" | "mpeg" => (
+            FileCategory::Video,
+            pick((242, 108, 158), (182, 22, 90)),
+            "VID",
+        ),
+        "mp3" | "flac" | "ogg" | "opus" | "wav" | "aac" | "m4a" | "wma" | "aiff" | "wv"
+        | "ape" | "alac" | "mid" => (
+            FileCategory::Audio,
+            pick((58, 212, 178), (8, 114, 92)),
+            "AUD",
+        ),
+        "pdf" => (
+            FileCategory::Pdf,
+            pick((244, 106, 110), (184, 26, 32)),
+            "PDF",
+        ),
         "zip" | "tar" | "gz" | "tgz" | "xz" | "zst" | "bz2" | "7z" | "rar" | "lz4" | "deb"
-        | "rpm" | "appimage" => {
-            (FileCategory::Archive, egui::Color32::from_rgb(240, 172, 74), "ARC")
-        }
-        "rs" => (FileCategory::Code, egui::Color32::from_rgb(244, 128, 80), "RS"),
-        "py" | "pyi" => (FileCategory::Code, egui::Color32::from_rgb(92, 174, 246), "PY"),
-        "js" | "mjs" | "cjs" => (FileCategory::Code, egui::Color32::from_rgb(244, 206, 78), "JS"),
-        "ts" | "tsx" | "jsx" => (FileCategory::Code, egui::Color32::from_rgb(84, 162, 246), "TS"),
+        | "rpm" | "appimage" => (
+            FileCategory::Archive,
+            pick((240, 172, 74), (150, 74, 4)),
+            "ARC",
+        ),
+        "rs" => (
+            FileCategory::Code,
+            pick((244, 128, 80), (172, 54, 14)),
+            "RS",
+        ),
+        "py" | "pyi" => (
+            FileCategory::Code,
+            pick((92, 174, 246), (18, 92, 174)),
+            "PY",
+        ),
+        "js" | "mjs" | "cjs" => (
+            FileCategory::Code,
+            pick((244, 206, 78), (138, 88, 0)),
+            "JS",
+        ),
+        "ts" | "tsx" | "jsx" => (
+            FileCategory::Code,
+            pick((84, 162, 246), (20, 84, 180)),
+            "TS",
+        ),
         "c" | "h" | "cpp" | "cc" | "hpp" | "go" | "java" | "kt" | "swift" | "zig" | "lua"
-        | "rb" | "php" | "cs" | "html" | "css" | "scss" | "sql" => {
-            (FileCategory::Code, egui::Color32::from_rgb(98, 190, 244), "CODE")
-        }
-        "sh" | "bash" | "zsh" | "fish" => {
-            (FileCategory::Code, egui::Color32::from_rgb(94, 216, 142), "SH")
-        }
-        "json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "cfg" | "xml" | "env" => {
-            (FileCategory::Code, egui::Color32::from_rgb(232, 184, 96), "CFG")
-        }
-        "md" | "txt" | "rst" | "org" | "doc" | "docx" | "odt" | "rtf" | "csv" | "log" => {
-            (FileCategory::Document, egui::Color32::from_rgb(150, 180, 224), "DOC")
-        }
+        | "rb" | "php" | "cs" | "html" | "css" | "scss" | "sql" => (
+            FileCategory::Code,
+            pick((98, 190, 244), (12, 98, 148)),
+            "CODE",
+        ),
+        "sh" | "bash" | "zsh" | "fish" => (
+            FileCategory::Code,
+            pick((94, 216, 142), (16, 114, 58)),
+            "SH",
+        ),
+        "json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "cfg" | "xml" | "env" => (
+            FileCategory::Code,
+            pick((232, 184, 96), (144, 82, 8)),
+            "CFG",
+        ),
+        "md" | "txt" | "rst" | "org" | "doc" | "docx" | "odt" | "rtf" | "csv" | "log" => (
+            FileCategory::Document,
+            pick((150, 180, 224), (52, 82, 142)),
+            "DOC",
+        ),
         _ => {
             if (mode & 0o111) != 0 {
-                (FileCategory::Executable, egui::Color32::from_rgb(94, 216, 142), "BIN")
+                (
+                    FileCategory::Executable,
+                    pick((94, 216, 142), (16, 114, 58)),
+                    "BIN",
+                )
             } else {
-                (FileCategory::Generic, egui::Color32::from_rgb(142, 156, 180), "FILE")
+                (
+                    FileCategory::Generic,
+                    pick((152, 166, 190), (68, 82, 106)),
+                    "FILE",
+                )
             }
         }
     }
@@ -137,7 +218,7 @@ pub fn paint_entry_icon(
     mode: u32,
     pal: &Palette,
 ) {
-    let (cat, color, _tag) = classify_file(path, is_dir, mode);
+    let (cat, color, _tag) = classify_file(path, is_dir, mode, pal.is_light);
     let draw_color = if is_dir { pal.folder_color } else { color };
 
     match cat {
@@ -169,15 +250,16 @@ pub fn paint_grid_vector_icon(
     mode: u32,
     pal: &Palette,
 ) {
-    let (cat, color, default_tag) = classify_file(path, is_dir, mode);
+    let (cat, color, default_tag) = classify_file(path, is_dir, mode, pal.is_light);
     let side = area.width().min(area.height()) * 0.74;
     let icon_rect = egui::Rect::from_center_size(area.center(), egui::vec2(side, side));
 
     if is_dir {
         paint_modern_folder(painter, icon_rect, pal.folder_color);
     } else {
-        // Material 3 soft tonal rounded card
-        let tint_alpha = if pal.is_light { 24 } else { 30 };
+        // Material 3 / Dolphin soft tonal rounded card with WCAG AA badge contrast
+        let tint_alpha = if pal.is_light { 18 } else { 30 };
+        let border_alpha = if pal.is_light { 74 } else { 86 };
         let tint = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), tint_alpha);
         let card = egui::Rect::from_center_size(
             area.center(),
@@ -189,7 +271,7 @@ pub fn paint_grid_vector_icon(
             12.0,
             egui::Stroke::new(
                 1.0,
-                egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 84),
+                egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), border_alpha),
             ),
             egui::StrokeKind::Inside,
         );
@@ -1218,6 +1300,141 @@ pub fn paint_ui_icon(
                 thin_stroke,
             );
         }
+        UiIcon::Desktop => {
+            // Clean monitor display with stand
+            let screen = egui::Rect::from_min_max(
+                r.min,
+                egui::pos2(r.max.x, r.max.y - r.height() * 0.26),
+            );
+            painter.rect_stroke(screen, rad_box, stroke, egui::StrokeKind::Inside);
+            painter.line_segment([egui::pos2(c.x, screen.max.y), egui::pos2(c.x, r.max.y)], stroke);
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - r.width() * 0.26, r.max.y),
+                    egui::pos2(c.x + r.width() * 0.26, r.max.y),
+                ],
+                stroke,
+            );
+        }
+        UiIcon::Documents => {
+            // Rounded document sheet with clean text lines
+            let doc = r.shrink2(egui::vec2(r.width() * 0.12, 0.0));
+            painter.rect_stroke(doc, rad_box, stroke, egui::StrokeKind::Inside);
+            let lx = doc.min.x + doc.width() * 0.24;
+            let rx = doc.max.x - doc.width() * 0.24;
+            for (idx, frac) in [0.34, 0.54, 0.74].iter().enumerate() {
+                let y = doc.min.y + doc.height() * frac;
+                let end_x = if idx == 2 { rx - doc.width() * 0.18 } else { rx };
+                painter.line_segment([egui::pos2(lx, y), egui::pos2(end_x, y)], thin_stroke);
+            }
+        }
+        UiIcon::Downloads => {
+            // Downward arrow into clean tray
+            let tray_y = r.max.y - r.height() * 0.24;
+            painter.line_segment(
+                [egui::pos2(c.x, r.min.y), egui::pos2(c.x, tray_y - r.height() * 0.08)],
+                stroke,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x - r.width() * 0.26, tray_y - r.height() * 0.30),
+                    egui::pos2(c.x, tray_y - r.height() * 0.06),
+                    egui::pos2(c.x + r.width() * 0.26, tray_y - r.height() * 0.30),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x, tray_y),
+                    egui::pos2(r.min.x, r.max.y),
+                    egui::pos2(r.max.x, r.max.y),
+                    egui::pos2(r.max.x, tray_y),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::Pictures => {
+            // Rounded image frame with sun dot and mountain ridge
+            painter.rect_stroke(r, rad_box, stroke, egui::StrokeKind::Inside);
+            painter.circle_filled(
+                egui::pos2(r.min.x + r.width() * 0.30, r.min.y + r.height() * 0.32),
+                (r.width() * 0.10).max(1.4),
+                color,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x + r.width() * 0.12, r.max.y - r.height() * 0.16),
+                    egui::pos2(r.min.x + r.width() * 0.44, r.min.y + r.height() * 0.50),
+                    egui::pos2(r.min.x + r.width() * 0.64, r.min.y + r.height() * 0.68),
+                    egui::pos2(r.min.x + r.width() * 0.80, r.min.y + r.height() * 0.46),
+                    egui::pos2(r.max.x - r.width() * 0.10, r.max.y - r.height() * 0.16),
+                ],
+                thin_stroke,
+            ));
+        }
+        UiIcon::Music => {
+            // Clean beamed eighth-note pair
+            let x1 = r.min.x + r.width() * 0.34;
+            let x2 = r.min.x + r.width() * 0.78;
+            let top1 = r.min.y + r.height() * 0.20;
+            let top2 = r.min.y + r.height() * 0.08;
+            let bot1 = r.max.y - r.height() * 0.18;
+            let bot2 = r.max.y - r.height() * 0.26;
+            painter.line_segment([egui::pos2(x1, bot1), egui::pos2(x1, top1)], stroke);
+            painter.line_segment([egui::pos2(x2, bot2), egui::pos2(x2, top2)], stroke);
+            painter.line_segment(
+                [egui::pos2(x1, top1), egui::pos2(x2, top2)],
+                egui::Stroke::new(2.1, color),
+            );
+            let head_r = (r.width() * 0.15).max(1.8);
+            painter.circle_filled(egui::pos2(x1 - head_r * 0.45, bot1), head_r, color);
+            painter.circle_filled(egui::pos2(x2 - head_r * 0.45, bot2), head_r, color);
+        }
+        UiIcon::Videos => {
+            // Rounded film/video frame with inner play triangle
+            painter.rect_stroke(r, rad_box, stroke, egui::StrokeKind::Inside);
+            let s = r.height() * 0.25;
+            let pts = vec![
+                egui::pos2(c.x - s * 0.55, c.y - s),
+                egui::pos2(c.x - s * 0.55, c.y + s),
+                egui::pos2(c.x + s * 1.05, c.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+        }
+        UiIcon::FolderNew => {
+            // Folder outline with centered '+'
+            let tab_y = r.min.y + r.height() * 0.24;
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x, r.max.y),
+                    egui::pos2(r.min.x, r.min.y + r.height() * 0.08),
+                    egui::pos2(r.min.x + r.width() * 0.42, r.min.y + r.height() * 0.08),
+                    egui::pos2(r.min.x + r.width() * 0.54, tab_y),
+                    egui::pos2(r.max.x, tab_y),
+                    egui::pos2(r.max.x, r.max.y),
+                    egui::pos2(r.min.x, r.max.y),
+                ],
+                stroke,
+            ));
+            let pc = egui::pos2(c.x, c.y + r.height() * 0.12);
+            let arm = (r.width() * 0.19).max(2.0);
+            painter.line_segment([egui::pos2(pc.x - arm, pc.y), egui::pos2(pc.x + arm, pc.y)], thin_stroke);
+            painter.line_segment([egui::pos2(pc.x, pc.y - arm), egui::pos2(pc.x, pc.y + arm)], thin_stroke);
+        }
+        UiIcon::Properties => {
+            // Info circle with dot and stem
+            let rad = r.width().min(r.height()) * 0.46;
+            painter.circle_stroke(c, rad, stroke);
+            painter.circle_filled(
+                egui::pos2(c.x, c.y - rad * 0.42),
+                (rad * 0.14).max(1.2),
+                color,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - rad * 0.10), egui::pos2(c.x, c.y + rad * 0.48)],
+                stroke,
+            );
+        }
     }
 }
 
@@ -1242,20 +1459,113 @@ fn lighten(c: egui::Color32, factor: f32) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{self, ThemeId};
+
+    fn relative_luminance(c: egui::Color32) -> f64 {
+        let chan = |v: u8| {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * chan(c.r()) + 0.7152 * chan(c.g()) + 0.0722 * chan(c.b())
+    }
+
+    fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+        let l1 = relative_luminance(a);
+        let l2 = relative_luminance(b);
+        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn blend_over(fg: egui::Color32, alpha: u8, bg: egui::Color32) -> egui::Color32 {
+        let a = f32::from(alpha) / 255.0;
+        let inv = 1.0 - a;
+        egui::Color32::from_rgb(
+            (f32::from(fg.r()) * a + f32::from(bg.r()) * inv).round() as u8,
+            (f32::from(fg.g()) * a + f32::from(bg.g()) * inv).round() as u8,
+            (f32::from(fg.b()) * a + f32::from(bg.b()) * inv).round() as u8,
+        )
+    }
 
     #[test]
     fn classify_file_maps_common_extensions_and_executables() {
-        assert_eq!(classify_file(Path::new("/tmp/dir"), true, 0o755).0, FileCategory::Folder);
-        assert_eq!(classify_file(Path::new("photo.png"), false, 0o644).0, FileCategory::Image);
-        assert_eq!(classify_file(Path::new("clip.mp4"), false, 0o644).0, FileCategory::Video);
-        assert_eq!(classify_file(Path::new("song.flac"), false, 0o644).0, FileCategory::Audio);
-        assert_eq!(classify_file(Path::new("main.rs"), false, 0o644).0, FileCategory::Code);
-        assert_eq!(classify_file(Path::new("paper.pdf"), false, 0o644).0, FileCategory::Pdf);
-        assert_eq!(classify_file(Path::new("backup.tar.gz"), false, 0o644).0, FileCategory::Archive);
-        assert_eq!(classify_file(Path::new("app.AppImage"), false, 0o755).0, FileCategory::Archive);
-        assert_eq!(classify_file(Path::new("readme.md"), false, 0o644).0, FileCategory::Document);
-        assert_eq!(classify_file(Path::new("mytool"), false, 0o755).0, FileCategory::Executable);
-        assert_eq!(classify_file(Path::new("data.unknown"), false, 0o644).0, FileCategory::Generic);
+        for is_light in [false, true] {
+            assert_eq!(classify_file(Path::new("/tmp/dir"), true, 0o755, is_light).0, FileCategory::Folder);
+            assert_eq!(classify_file(Path::new("photo.png"), false, 0o644, is_light).0, FileCategory::Image);
+            assert_eq!(classify_file(Path::new("clip.mp4"), false, 0o644, is_light).0, FileCategory::Video);
+            assert_eq!(classify_file(Path::new("song.flac"), false, 0o644, is_light).0, FileCategory::Audio);
+            assert_eq!(classify_file(Path::new("track.aiff"), false, 0o644, is_light).0, FileCategory::Audio);
+            assert_eq!(classify_file(Path::new("lossless.wv"), false, 0o644, is_light).0, FileCategory::Audio);
+            assert_eq!(classify_file(Path::new("main.rs"), false, 0o644, is_light).0, FileCategory::Code);
+            assert_eq!(classify_file(Path::new("paper.pdf"), false, 0o644, is_light).0, FileCategory::Pdf);
+            assert_eq!(classify_file(Path::new("backup.tar.gz"), false, 0o644, is_light).0, FileCategory::Archive);
+            assert_eq!(classify_file(Path::new("app.AppImage"), false, 0o755, is_light).0, FileCategory::Archive);
+            assert_eq!(classify_file(Path::new("readme.md"), false, 0o644, is_light).0, FileCategory::Document);
+            assert_eq!(classify_file(Path::new("mytool"), false, 0o755, is_light).0, FileCategory::Executable);
+            assert_eq!(classify_file(Path::new("data.unknown"), false, 0o644, is_light).0, FileCategory::Generic);
+        }
+    }
+
+    #[test]
+    fn all_category_colors_meet_wcag_aa_on_daylight_and_dark_themes() {
+        let samples: &[(&str, bool, u32)] = &[
+            ("/tmp/dir", true, 0o755),
+            ("photo.png", false, 0o644),
+            ("clip.mp4", false, 0o644),
+            ("song.mp3", false, 0o644),
+            ("paper.pdf", false, 0o644),
+            ("backup.zip", false, 0o644),
+            ("main.rs", false, 0o644),
+            ("script.py", false, 0o644),
+            ("app.js", false, 0o644),
+            ("index.ts", false, 0o644),
+            ("lib.cpp", false, 0o644),
+            ("run.sh", false, 0o644),
+            ("Cargo.toml", false, 0o644),
+            ("notes.md", false, 0o644),
+            ("mytool", false, 0o755),
+            ("data.unknown", false, 0o644),
+        ];
+
+        for tid in [
+            ThemeId::Obsidian,
+            ThemeId::Midnight,
+            ThemeId::Forest,
+            ThemeId::Daylight,
+        ] {
+            let pal = theme::palette(tid);
+            let tint_alpha = if pal.is_light { 18 } else { 30 };
+            for &(name, is_dir, mode) in samples {
+                let (_cat, color, _tag) = classify_file(Path::new(name), is_dir, mode, pal.is_light);
+                let cr_surface = contrast_ratio(color, pal.bg_surface);
+                assert!(
+                    cr_surface >= 4.5,
+                    "{tid:?} {name} icon color {color:?} vs bg_surface failed WCAG AA: {cr_surface:.2}"
+                );
+                let card_bg = blend_over(color, tint_alpha, pal.bg_surface);
+                let cr_card = contrast_ratio(color, card_bg);
+                assert!(
+                    cr_card >= 4.5,
+                    "{tid:?} {name} badge ink {color:?} vs tinted grid card failed WCAG AA: {cr_card:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn xdg_place_icon_maps_standard_places() {
+        assert_eq!(xdg_place_icon("home"), Some(UiIcon::Home));
+        assert_eq!(xdg_place_icon("desktop"), Some(UiIcon::Desktop));
+        assert_eq!(xdg_place_icon("documents"), Some(UiIcon::Documents));
+        assert_eq!(xdg_place_icon("downloads"), Some(UiIcon::Downloads));
+        assert_eq!(xdg_place_icon("pictures"), Some(UiIcon::Pictures));
+        assert_eq!(xdg_place_icon("music"), Some(UiIcon::Music));
+        assert_eq!(xdg_place_icon("videos"), Some(UiIcon::Videos));
+        assert_eq!(xdg_place_icon("bookmark"), Some(UiIcon::Bookmark));
+        assert_eq!(xdg_place_icon("custom"), None);
     }
 
     #[test]
@@ -1309,8 +1619,16 @@ mod tests {
             UiIcon::Copy,
             UiIcon::Paste,
             UiIcon::Rename,
+            UiIcon::Desktop,
+            UiIcon::Documents,
+            UiIcon::Downloads,
+            UiIcon::Pictures,
+            UiIcon::Music,
+            UiIcon::Videos,
+            UiIcon::FolderNew,
+            UiIcon::Properties,
         ];
-        assert_eq!(icons.len(), 48);
+        assert_eq!(icons.len(), 56);
         for i in 0..icons.len() {
             for j in (i + 1)..icons.len() {
                 assert_ne!(icons[i], icons[j]);

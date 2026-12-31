@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -48,48 +50,66 @@ pub struct GitDirStatus {
 }
 
 pub struct GitWorker {
-    req_tx: Sender<PathBuf>,
-    res_rx: Receiver<(PathBuf, Option<GitDirStatus>)>,
+    req_tx: Sender<(u64, PathBuf)>,
+    res_rx: Receiver<(u64, PathBuf, Option<GitDirStatus>)>,
+    latest_gen: Arc<AtomicU64>,
 }
 
 impl GitWorker {
     pub fn new(repaint_ctx: egui::Context) -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<PathBuf>();
-        let (res_tx, res_rx) = mpsc::channel::<(PathBuf, Option<GitDirStatus>)>();
+        let (req_tx, req_rx) = mpsc::channel::<(u64, PathBuf)>();
+        let (res_tx, res_rx) = mpsc::channel::<(u64, PathBuf, Option<GitDirStatus>)>();
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let worker_gen = Arc::clone(&latest_gen);
 
         let _ = thread::Builder::new()
             .name("rust-fm-git-status".to_owned())
             .spawn(move || {
-                while let Ok(mut dir) = req_rx.recv() {
+                while let Ok((mut generation, mut dir)) = req_rx.recv() {
                     // Coalesce bursty navigation requests and process only the latest directory.
-                    while let Ok(newer) = req_rx.try_recv() {
-                        dir = newer;
+                    while let Ok((newer_gen, newer_dir)) = req_rx.try_recv() {
+                        generation = newer_gen;
+                        dir = newer_dir;
+                    }
+                    if worker_gen.load(Ordering::SeqCst) != generation {
+                        continue;
                     }
                     let status = query_git_status(&dir);
-                    if res_tx.send((dir, status)).is_err() {
+                    if worker_gen.load(Ordering::SeqCst) != generation {
+                        continue;
+                    }
+                    if res_tx.send((generation, dir, status)).is_err() {
                         break;
                     }
                     repaint_ctx.request_repaint();
                 }
             });
 
-        Self { req_tx, res_rx }
+        Self {
+            req_tx,
+            res_rx,
+            latest_gen,
+        }
     }
 
     pub fn request(&self, dir: PathBuf) {
-        let _ = self.req_tx.send(dir);
+        let generation = self.latest_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.req_tx.send((generation, dir));
     }
 
     pub fn poll(&self) -> Option<(PathBuf, Option<GitDirStatus>)> {
+        let current = self.latest_gen.load(Ordering::SeqCst);
         let mut latest = None;
-        while let Ok(item) = self.res_rx.try_recv() {
-            latest = Some(item);
+        while let Ok((generation, dir, status)) = self.res_rx.try_recv() {
+            if generation == current {
+                latest = Some((dir, status));
+            }
         }
         latest
     }
 }
 
-/// Runs `git status --porcelain=v1 -b -uall` synchronously for `dir`.
+/// Runs `git status --porcelain=v1 -b -unormal` synchronously for `dir`.
 /// Returns `None` if `dir` is not inside a git repository or `git` cannot be executed.
 pub fn query_git_status(dir: &Path) -> Option<GitDirStatus> {
     if !dir.exists() {
@@ -97,6 +117,7 @@ pub fn query_git_status(dir: &Path) -> Option<GitDirStatus> {
     }
 
     let toplevel_out = Command::new("git")
+        .env("LC_ALL", "C")
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--show-toplevel"])
@@ -121,6 +142,7 @@ pub fn query_git_status(dir: &Path) -> Option<GitDirStatus> {
     let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
 
     let status_out = Command::new("git")
+        .env("LC_ALL", "C")
         .arg("-C")
         .arg(dir)
         .args([
@@ -129,7 +151,7 @@ pub fn query_git_status(dir: &Path) -> Option<GitDirStatus> {
             "status",
             "--porcelain=v1",
             "-b",
-            "-uall",
+            "-unormal",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -185,6 +207,7 @@ pub fn query_git_status(dir: &Path) -> Option<GitDirStatus> {
 
 fn short_head_commit(dir: &Path) -> Option<String> {
     let out = Command::new("git")
+        .env("LC_ALL", "C")
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--short", "HEAD"])
@@ -433,5 +456,28 @@ UU conflict.rs
         let dir = unique_temp_dir("nonrepo");
         assert!(query_git_status(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_generation_counter_discards_stale_results() {
+        let dir_a = unique_temp_dir("gen-a");
+        let dir_b = unique_temp_dir("gen-b");
+        let worker = GitWorker::new(egui::Context::default());
+        worker.request(dir_a.clone());
+        worker.request(dir_b.clone());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut received = None;
+        while std::time::Instant::now() < deadline && received.is_none() {
+            received = worker.poll();
+            if received.is_none() {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let (path, _) = received.expect("worker should return latest generation");
+        assert_eq!(path, dir_b, "stale dir_a result must be discarded");
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

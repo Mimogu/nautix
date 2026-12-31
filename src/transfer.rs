@@ -405,7 +405,7 @@ fn run_transfer_with_hooks(
         // Guard against copying/moving a directory into itself, a descendant, or a symlink
         // alias to self/descendant BEFORE any conflict prompting or replacement!
         if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir())
-            && is_same_or_descendant(src, &dst)
+            && fs_ops::is_same_or_descendant(src, &dst)
         {
             let verb = if op == TransferOp::Copy { "copy" } else { "move" };
             errors.push(format!("{file_name}: Cannot {verb} a folder into itself"));
@@ -416,7 +416,15 @@ fn run_transfer_with_hooks(
             let src_meta = fs::symlink_metadata(src).ok();
             let can_overwrite = dst_meta.is_file()
                 && src_meta.as_ref().is_some_and(|m| {
-                    m.is_file() && (m.dev(), m.ino()) != (dst_meta.dev(), dst_meta.ino())
+                    can_overwrite_metadata(
+                        op,
+                        m.is_file(),
+                        m.dev(),
+                        m.ino(),
+                        dst_meta.is_file(),
+                        dst_meta.dev(),
+                        dst_meta.ino(),
+                    )
                 });
             let action = if let Some(policy) = sticky_policy {
                 policy
@@ -567,6 +575,21 @@ fn run_transfer_with_hooks(
     repaint_ctx.request_repaint();
 }
 
+fn can_overwrite_metadata(
+    op: TransferOp,
+    src_is_file: bool,
+    src_dev: u64,
+    src_ino: u64,
+    dst_is_file: bool,
+    dst_dev: u64,
+    dst_ino: u64,
+) -> bool {
+    dst_is_file
+        && src_is_file
+        && (src_dev, src_ino) != (dst_dev, dst_ino)
+        && (op != TransferOp::Move || src_dev == dst_dev)
+}
+
 fn same_directory(src: &Path, target_dir: &Path) -> bool {
     let Some(parent) = src.parent() else {
         return false;
@@ -578,33 +601,6 @@ fn same_directory(src: &Path, target_dir: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
-}
-
-fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
-    let Ok(canon_src) = fs::canonicalize(src) else {
-        return false;
-    };
-    // 1. Check dst itself if it already exists/resolves (catches symlink aliases pointing to src
-    //    or a descendant of src).
-    if let Ok(canon_dst) = fs::canonicalize(dst)
-        && canon_dst.starts_with(&canon_src)
-    {
-        return true;
-    }
-    // 2. Check the nearest existing ancestor of dst's parent (catches target_dir being src,
-    //    a descendant of src, or a symlink alias to either, even when dst already exists as a
-    //    symlink pointing outside src).
-    if let Some(parent) = dst.parent() {
-        for ancestor in parent.ancestors() {
-            if let Ok(canon_anc) = fs::canonicalize(ancestor) {
-                if canon_anc.starts_with(&canon_src) {
-                    return true;
-                }
-                break;
-            }
-        }
-    }
-    false
 }
 
 // Exchange changes ctime, so only check it before the swap.
@@ -768,7 +764,7 @@ fn copy_chunked_recursive(
         return Ok(());
     }
     if meta.is_dir() {
-        if is_same_or_descendant(src, dst) {
+        if fs_ops::is_same_or_descendant(src, dst) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Cannot copy a folder into itself",
@@ -833,7 +829,7 @@ fn move_chunked_with(
     if src == dst {
         return Ok(MoveOutcome::Completed);
     }
-    if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir()) && is_same_or_descendant(src, dst) {
+    if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir()) && fs_ops::is_same_or_descendant(src, dst) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Cannot move a folder into itself",
@@ -914,6 +910,50 @@ mod tests {
             TransferHooks::real(),
         )
         .map(|_| ())
+    }
+
+    #[test]
+    fn cross_device_move_disables_can_overwrite() {
+        // Cross-device Move must NOT offer Overwrite (atomic exchange only works on same device).
+        assert!(!can_overwrite_metadata(
+            TransferOp::Move,
+            true,
+            1,
+            100,
+            true,
+            2,
+            200,
+        ));
+        // Same-device Move between distinct regular files allows Overwrite.
+        assert!(can_overwrite_metadata(
+            TransferOp::Move,
+            true,
+            1,
+            100,
+            true,
+            1,
+            200,
+        ));
+        // Cross-device Copy allows Overwrite (copies to sibling temp file on destination FS first).
+        assert!(can_overwrite_metadata(
+            TransferOp::Copy,
+            true,
+            1,
+            100,
+            true,
+            2,
+            200,
+        ));
+        // Same inode is never overwritable.
+        assert!(!can_overwrite_metadata(
+            TransferOp::Copy,
+            true,
+            1,
+            100,
+            true,
+            1,
+            100,
+        ));
     }
 
     #[test]

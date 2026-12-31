@@ -221,6 +221,16 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
         None
     };
 
+    // Precompile case-insensitive literal finder once per compute_plan instead of per file.
+    let compiled_ci_literal = if !cfg.find.is_empty() && !cfg.use_regex && !cfg.case_sensitive {
+        RegexBuilder::new(&regex::escape(&cfg.find))
+            .case_insensitive(true)
+            .build()
+            .ok()
+    } else {
+        None
+    };
+
     let src_set: HashSet<PathBuf> = targets.iter().cloned().collect();
     let mut rows = Vec::with_capacity(targets.len());
     let mut target_counts: HashMap<PathBuf, usize> = HashMap::new();
@@ -230,7 +240,8 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let is_dir = src.is_dir();
+        // Use symlink_metadata so a symlink pointing to a directory is NOT treated as a directory.
+        let is_dir = fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
 
         let (base_part, ext_part) = if cfg.include_extension {
             (old_name.as_str(), "")
@@ -246,8 +257,10 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
                 stem = re.replace_all(&stem, cfg.replace.as_str()).into_owned();
             } else if cfg.case_sensitive {
                 stem = stem.replace(&cfg.find, &cfg.replace);
-            } else {
-                stem = replace_case_insensitive(&stem, &cfg.find, &cfg.replace);
+            } else if let Some(re) = &compiled_ci_literal {
+                stem = re
+                    .replace_all(&stem, regex::NoExpand(cfg.replace.as_str()))
+                    .into_owned();
             }
         }
 
@@ -275,8 +288,10 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
         let mut conflict = None;
         if new_name.trim().is_empty() || new_name == "." || new_name == ".." {
             conflict = Some("Invalid filename".to_owned());
-        } else if new_name.contains('/') {
-            conflict = Some("Name cannot contain '/'".to_owned());
+        } else if new_name.contains('/') || new_name.contains('\0') {
+            conflict = Some("Name cannot contain '/' or NUL".to_owned());
+        } else if new_name.len() > 255 {
+            conflict = Some("Name exceeds 255 bytes".to_owned());
         } else if let Some(parent) = src.parent() {
             let dst = parent.join(&new_name);
             *target_counts.entry(dst.clone()).or_insert(0) += 1;
@@ -314,19 +329,6 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
         regex_error: None,
         has_conflicts,
         changed_count,
-    }
-}
-
-fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
-        return haystack.to_owned();
-    }
-    match RegexBuilder::new(&regex::escape(needle))
-        .case_insensitive(true)
-        .build()
-    {
-        Ok(re) => re.replace_all(haystack, regex::NoExpand(replacement)).into_owned(),
-        Err(_) => haystack.to_owned(),
     }
 }
 
@@ -741,6 +743,46 @@ mod tests {
         assert_eq!(fs::read(&a).unwrap(), b"external-intruder");
         assert_eq!(fs::read(&b).unwrap(), b"beta-bytes");
         assert_eq!(fs::read(&staged_a_temp).unwrap(), b"alpha-bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_plan_handles_symlinks_rejects_nul_and_overlong_names_and_ci_literal() {
+        let dir = temp_dir("validation");
+        let real_dir = dir.join("target_dir");
+        fs::create_dir(&real_dir).unwrap();
+        let sym = dir.join("alias.lnk");
+        std::os::unix::fs::symlink(&real_dir, &sym).unwrap();
+
+        // Symlink to directory must preserve `.lnk` extension when include_extension is false.
+        let ci_cfg = BulkRenameConfig {
+            find: "ALIAS".to_owned(),
+            replace: "renamed".to_owned(),
+            case_sensitive: false,
+            ..Default::default()
+        };
+        let plan = compute_plan(std::slice::from_ref(&sym), &ci_cfg);
+        assert!(!plan.has_conflicts);
+        assert_eq!(plan.rows[0].new_name, "renamed.lnk");
+
+        // NUL byte rejected.
+        let nul_cfg = BulkRenameConfig {
+            prefix: "bad\0".to_owned(),
+            ..Default::default()
+        };
+        let nul_plan = compute_plan(std::slice::from_ref(&sym), &nul_cfg);
+        assert!(nul_plan.has_conflicts);
+        assert!(nul_plan.rows[0].conflict.as_deref().unwrap().contains("NUL"));
+
+        // >255 bytes rejected.
+        let long_cfg = BulkRenameConfig {
+            prefix: "x".repeat(255),
+            ..Default::default()
+        };
+        let long_plan = compute_plan(std::slice::from_ref(&sym), &long_cfg);
+        assert!(long_plan.has_conflicts);
+        assert!(long_plan.rows[0].conflict.as_deref().unwrap().contains("255"));
 
         let _ = fs::remove_dir_all(&dir);
     }
