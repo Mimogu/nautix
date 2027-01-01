@@ -432,6 +432,10 @@ fn entry_id_from_disk(
     let is_dir = meta.is_dir();
     let is_symlink = meta.file_type().is_symlink();
     let size = if is_dir { 0 } else { meta.len() };
+    #[cfg(unix)]
+    let (dev, ino) = (meta.dev(), meta.ino());
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
     Ok(TrashEntryId {
         trash_root: trash_root.to_path_buf(),
         trash_name,
@@ -440,8 +444,8 @@ fn entry_id_from_disk(
         is_dir,
         is_symlink,
         size,
-        dev: meta.dev(),
-        ino: meta.ino(),
+        dev,
+        ino,
     })
 }
 
@@ -465,9 +469,12 @@ pub fn trash_item_in(path: &Path, trash_root: &Path) -> Result<TrashEntryId, Str
         .map_err(|e| format!("Cannot create {}: {e}", files_dir.display()))?;
     fs::create_dir_all(&info_dir)
         .map_err(|e| format!("Cannot create {}: {e}", info_dir.display()))?;
+    #[cfg(unix)]
     if created_root {
         let _ = fs::set_permissions(trash_root, fs::Permissions::from_mode(0o700));
     }
+    #[cfg(not(unix))]
+    let _ = created_root;
 
     let raw_date = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
     let deletion_date = raw_date.replace('T', " ");
@@ -619,11 +626,14 @@ pub fn restore_trash_entry(id: &TrashEntryId) -> Result<PathBuf, String> {
     let actual_is_dir = meta.is_dir();
     let actual_is_symlink = meta.file_type().is_symlink();
     let actual_size = if actual_is_dir { 0 } else { meta.len() };
+    #[cfg(unix)]
+    let identity_changed = meta.dev() != id.dev || meta.ino() != id.ino;
+    #[cfg(not(unix))]
+    let identity_changed = false;
     if actual_is_dir != id.is_dir
         || actual_is_symlink != id.is_symlink
         || actual_size != id.size
-        || meta.dev() != id.dev
-        || meta.ino() != id.ino
+        || identity_changed
     {
         return Err(format!(
             "Refused to restore {}: Trash entry contents or identity changed",
