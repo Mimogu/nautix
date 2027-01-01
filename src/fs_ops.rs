@@ -1884,15 +1884,60 @@ fn is_cross_device_os_err(e: &io::Error) -> bool {
     }
 }
 
+/// Strips the Win32 verbatim prefix (`\\?\` for drive paths shorter than `MAX_PATH` and
+/// `\\?\UNC\` for network shares) so paths returned by `std::fs::canonicalize()` display
+/// and interoperate cleanly with Windows Explorer, PowerShell, and Recycle Bin APIs.
+#[cfg(any(windows, test))]
+pub(crate) fn strip_windows_verbatim_str(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return std::borrow::Cow::Owned(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && rest.len() >= 2
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+        && (rest.len() == 2 || matches!(rest.as_bytes()[2], b'\\' | b'/'))
+        && rest.len() < 260
+    {
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
+#[cfg(windows)]
+pub(crate) fn strip_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    match strip_windows_verbatim_str(s) {
+        std::borrow::Cow::Borrowed(clean) if clean.len() == s.len() => path,
+        clean => PathBuf::from(clean.into_owned()),
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn strip_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    path
+}
+
 pub fn move_item(src: &Path, dst: &Path) -> io::Result<()> {
     move_item_with_rename(src, dst, rename_no_replace)
 }
 
 pub fn trash_item(path: &Path) -> Result<(), String> {
-    trash::delete(path).or_else(|direct_err| {
-        crate::portals::trash_via_portal(path)
-            .map_err(|portal_err| format!("Trash failed for {}: {direct_err} ({portal_err})", path.display()))
-    })
+    #[cfg(windows)]
+    {
+        let clean = strip_windows_verbatim_path(path.to_path_buf());
+        return trash::delete(&clean)
+            .map_err(|e| format!("Trash failed for {}: {e}", clean.display()));
+    }
+    #[cfg(not(windows))]
+    {
+        trash::delete(path).or_else(|direct_err| {
+            crate::portals::trash_via_portal(path)
+                .map_err(|portal_err| format!("Trash failed for {}: {direct_err} ({portal_err})", path.display()))
+        })
+    }
 }
 
 pub fn delete_permanently(path: &Path) -> io::Result<()> {
@@ -4477,7 +4522,10 @@ pub fn write_os_file_clipboard(paths: Vec<PathBuf>) {
             use std::os::windows::process::CommandExt;
             let quoted: Vec<String> = paths
                 .iter()
-                .map(|p| format!("'{}'", p.to_string_lossy().replace('\'', "''")))
+                .map(|p| {
+                    let clean = strip_windows_verbatim_path(p.clone());
+                    format!("'{}'", clean.to_string_lossy().replace('\'', "''"))
+                })
                 .collect();
             let script = format!("Set-Clipboard -Path @({})", quoted.join(","));
             let mut cmd = Command::new("powershell.exe");
@@ -4674,6 +4722,55 @@ fn decode_xsel_clipboard_bytes(bytes: &[u8]) -> Option<ClipboardPayload> {
         None
     } else {
         Some(ClipboardPayload::Text(text.into_owned()))
+    }
+}
+
+/// Fast native Win32 clipboard text reader (`CF_UNICODETEXT`) used by `raw_input_hook`
+/// when `clipboard_shortcuts` is disabled on Windows so `TextEdit` `Ctrl+V` stays instant
+/// while file-pane `Ctrl+V` (for `CF_HDROP` files) and `Shift+Delete` are never swallowed.
+#[cfg(windows)]
+pub(crate) fn read_win32_clipboard_text() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_U16S: usize = 8 * 1024 * 1024;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(u_format: u32) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn GlobalUnlock(h_mem: *mut std::ffi::c_void) -> i32;
+        fn GlobalSize(h_mem: *mut std::ffi::c_void) -> usize;
+    }
+    // SAFETY: Standard Win32 clipboard access paired with `CloseClipboard`/`GlobalUnlock`,
+    // bounded by `GlobalSize(handle)` and `MAX_U16S`.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                return None;
+            }
+            let max_len = (GlobalSize(handle) / 2).min(MAX_U16S);
+            if max_len == 0 {
+                return None;
+            }
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(ptr, max_len);
+            let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let text = String::from_utf16_lossy(&slice[..nul_pos]).replace("\r\n", "\n");
+            let _ = GlobalUnlock(handle);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
     }
 }
 
@@ -6703,5 +6800,28 @@ rootfs / rootfs rw 0 0\n\
             Some(ClipboardPayload::Files(vec![demo]))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_normalizes_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Users\Mimogu\AppData\Local\Temp"),
+            r"C:\Users\Mimogu\AppData\Local\Temp"
+        );
+        assert_eq!(strip_windows_verbatim_str(r"\\?\c:\"), r"c:\");
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str("/home/mimogu/Documents"),
+            "/home/mimogu/Documents"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\.\PhysicalDrive0"),
+            r"\\.\PhysicalDrive0"
+        );
+        let long = format!(r"\\?\C:\{}", "a".repeat(265));
+        assert_eq!(strip_windows_verbatim_str(&long), long.as_str());
     }
 }

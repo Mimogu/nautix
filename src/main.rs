@@ -157,7 +157,7 @@ fn resolve_cli_path(arg: &OsStr, cwd: &Path) -> Option<PathBuf> {
     } else {
         cwd.join(&parsed)
     };
-    let canonical = std::fs::canonicalize(&abs).unwrap_or(abs);
+    let canonical = fs_ops::strip_windows_verbatim_path(std::fs::canonicalize(&abs).unwrap_or(abs));
 
     if canonical.is_dir() {
         Some(canonical)
@@ -315,6 +315,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport,
+        clipboard_shortcuts: cfg!(not(windows)),
         ..Default::default()
     };
 

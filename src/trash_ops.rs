@@ -604,6 +604,13 @@ pub fn trash_item_with_id(path: &Path) -> Result<Option<TrashEntryId>, String> {
     if let Err(e) = fs::symlink_metadata(path) {
         return Err(format!("Cannot trash {}: {e}", path.display()));
     }
+    #[cfg(windows)]
+    {
+        fs_ops::trash_item(path)?;
+        return Ok(None);
+    }
+    #[cfg(not(windows))]
+    {
     let Some(root) = trash_root_dir() else {
         fs_ops::trash_item(path)?;
         return Ok(None);
@@ -645,6 +652,7 @@ pub fn trash_item_with_id(path: &Path) -> Result<Option<TrashEntryId>, String> {
                 Ok(None)
             }
         }
+    }
     }
 }
 
@@ -753,6 +761,39 @@ pub fn restore_trashed_record(
     id: Option<&TrashEntryId>,
     original_path: &Path,
 ) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let _ = id;
+        let clean_orig = fs_ops::strip_windows_verbatim_path(original_path.to_path_buf());
+        let list = trash::os_limited::list()
+            .map_err(|e| format!("Failed to read Recycle Bin: {e}"))?;
+        let mut matches: Vec<_> = list
+            .into_iter()
+            .filter(|ti| fs_ops::strip_windows_verbatim_path(ti.original_path()) == clean_orig)
+            .collect();
+        if matches.is_empty() {
+            return Err(format!("Cannot find {} in Recycle Bin", clean_orig.display()));
+        }
+        matches.sort_by_key(|ti| std::cmp::Reverse(ti.time_deleted));
+        let newest_time = matches[0].time_deleted;
+        let tied = matches
+            .iter()
+            .filter(|m| m.time_deleted == newest_time)
+            .count();
+        if tied > 1 {
+            return Err(format!(
+                "Ambiguous Recycle Bin restoration for {}: {tied} versions share deletion timestamp; restore the desired version directly from Trash",
+                clean_orig.display()
+            ));
+        }
+        let target = matches.remove(0);
+        let dst = fs_ops::strip_windows_verbatim_path(target.original_path());
+        trash::os_limited::restore_all([target])
+            .map_err(|e| format!("Restore failed for {}: {e}", clean_orig.display()))?;
+        return Ok(dst);
+    }
+    #[cfg(not(windows))]
+    {
     if let Some(entry_id) = id {
         return restore_trash_entry(entry_id);
     }
@@ -761,6 +802,7 @@ pub fn restore_trashed_record(
         return Err("Cannot locate Trash directory".to_owned());
     }
     restore_by_original_path_in_roots(&roots, original_path)
+    }
 }
 
 /// Restores a trashed item to its original path (recreating parent dirs and avoiding overwrites).

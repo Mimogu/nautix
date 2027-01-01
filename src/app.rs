@@ -2442,7 +2442,7 @@ impl NautixApp {
     }
 
     fn open_in_split_view(&mut self, dir: PathBuf) {
-        let canonical = fs::canonicalize(&dir).unwrap_or(dir);
+        let canonical = fs_ops::strip_windows_verbatim_path(fs::canonicalize(&dir).unwrap_or(dir));
         if !canonical.is_dir() {
             return;
         }
@@ -5934,7 +5934,8 @@ impl NautixApp {
     }
 
     fn navigate_to_inner(&mut self, target: PathBuf, push_history: bool, sync_terminal: bool) {
-        let canonical = fs::canonicalize(&target).unwrap_or(target);
+        let canonical =
+            fs_ops::strip_windows_verbatim_path(fs::canonicalize(&target).unwrap_or(target));
         if !canonical.is_dir() {
             self.status_msg = format!("Not a directory: {}", canonical.display());
             return;
@@ -28339,6 +28340,40 @@ fn fit_single_line_text(
 }
 
 impl eframe::App for NautixApp {
+    #[cfg(windows)]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if !ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let mut extra = Vec::new();
+        for ev in &raw_input.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+                && modifiers.ctrl
+                && !modifiers.alt
+                && !modifiers.shift
+            {
+                match key {
+                    egui::Key::C => extra.push(egui::Event::Copy),
+                    egui::Key::X => extra.push(egui::Event::Cut),
+                    egui::Key::V => {
+                        if let Some(text) = fs_ops::read_win32_clipboard_text()
+                            && !text.is_empty()
+                        {
+                            extra.push(egui::Event::Paste(text));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        raw_input.events.extend(extra);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_app_ui(ui);
     }
