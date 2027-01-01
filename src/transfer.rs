@@ -313,9 +313,12 @@ fn scan_source_bytes(
         return 0;
     }
     if !root_meta.is_dir() {
+        #[cfg(unix)]
         if root_meta.nlink() > 1 && !seen_hardlinks.insert((root_meta.dev(), root_meta.ino())) {
             return 0;
         }
+        #[cfg(not(unix))]
+        let _ = &seen_hardlinks;
         return root_meta.len();
     }
     if fs_ops::is_gvfs_path(src) {
@@ -323,7 +326,9 @@ fn scan_source_bytes(
     }
 
     let mut total = 0u64;
+    #[cfg(unix)]
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+    #[cfg(unix)]
     visited_dirs.insert((root_meta.dev(), root_meta.ino()));
     let mut stack = vec![src.to_path_buf()];
     let mut checked = 0usize;
@@ -354,10 +359,16 @@ fn scan_source_bytes(
                 continue;
             }
             if meta.is_dir() {
+                #[cfg(unix)]
                 if visited_dirs.insert((meta.dev(), meta.ino())) {
                     stack.push(p);
                 }
+                #[cfg(not(unix))]
+                {
+                    stack.push(p);
+                }
             } else {
+                #[cfg(unix)]
                 if meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino())) {
                     continue;
                 }
@@ -507,11 +518,21 @@ fn can_merge_metadata(
     dst: &Path,
     dst_meta: &fs::Metadata,
 ) -> bool {
+    let distinct = {
+        #[cfg(unix)]
+        {
+            (src_meta.dev(), src_meta.ino()) != (dst_meta.dev(), dst_meta.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            fs::canonicalize(src).ok() != fs::canonicalize(dst).ok()
+        }
+    };
     src_meta.is_dir()
         && !src_meta.file_type().is_symlink()
         && dst_meta.is_dir()
         && !dst_meta.file_type().is_symlink()
-        && (src_meta.dev(), src_meta.ino()) != (dst_meta.dev(), dst_meta.ino())
+        && distinct
         && !fs_ops::is_same_or_descendant(src, dst)
 }
 

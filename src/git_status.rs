@@ -187,7 +187,10 @@ fn query_git_status_with(dir: &Path, git_bin: &Path, timeout: Duration) -> Optio
     if root_bytes.is_empty() {
         return None;
     }
+    #[cfg(unix)]
     let repo_root = PathBuf::from(OsStr::from_bytes(root_bytes));
+    #[cfg(not(unix))]
+    let repo_root = PathBuf::from(String::from_utf8_lossy(root_bytes).into_owned());
     let canon_root = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
     let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
 
@@ -318,7 +321,11 @@ fn parse_porcelain_v1_z(output: &[u8]) -> (String, Vec<(PathBuf, GitFileState, b
         let is_dir_entry = raw_path.ends_with(b"/");
         let trimmed = strip_trailing_slashes(raw_path);
         if !trimmed.is_empty() {
-            entries.push((PathBuf::from(OsStr::from_bytes(trimmed)), state, is_dir_entry));
+            #[cfg(unix)]
+            let p = PathBuf::from(OsStr::from_bytes(trimmed));
+            #[cfg(not(unix))]
+            let p = PathBuf::from(String::from_utf8_lossy(trimmed).into_owned());
+            entries.push((p, state, is_dir_entry));
         }
     }
 

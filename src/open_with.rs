@@ -388,9 +388,12 @@ fn collect_desktop_files(
     let Ok(dir_meta) = fs::metadata(dir) else {
         return;
     };
+    #[cfg(unix)]
     if !visited_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
         return;
     }
+    #[cfg(not(unix))]
+    let _ = (&dir_meta, &visited_dirs);
 
     let Ok(entries) = fs::read_dir(dir) else {
         return;

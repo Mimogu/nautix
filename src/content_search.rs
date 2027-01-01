@@ -356,7 +356,10 @@ fn parse_rg_nul_line(raw: &[u8]) -> Option<ContentMatch> {
         return None;
     }
     let line_number = std::str::from_utf8(line_num_bytes).ok()?.parse::<usize>().ok()?;
+    #[cfg(unix)]
     let path = PathBuf::from(OsStr::from_bytes(path_bytes));
+    #[cfg(not(unix))]
+    let path = PathBuf::from(String::from_utf8_lossy(path_bytes).into_owned());
     let snippet_raw = String::from_utf8_lossy(&rest[colon_idx + 1..]);
     let snippet = clean_snippet(&snippet_raw);
     Some(ContentMatch {
@@ -422,13 +425,24 @@ fn search_file_contents_fallback_with_cancel(
                 break;
             }
             visited += 1;
-            let Some(name_bytes) = path.file_name().map(|n| n.as_bytes()) else {
-                continue;
+            #[cfg(unix)]
+            let (is_git, is_hidden) = {
+                let Some(name_bytes) = path.file_name().map(|n| n.as_bytes()) else {
+                    continue;
+                };
+                (name_bytes == b".git", name_bytes.starts_with(b"."))
             };
-            if name_bytes == b".git" {
+            #[cfg(not(unix))]
+            let (is_git, is_hidden) = {
+                let Some(name_s) = path.file_name().map(|n| n.to_string_lossy()) else {
+                    continue;
+                };
+                (name_s == ".git", name_s.starts_with('.'))
+            };
+            if is_git {
                 continue;
             }
-            if !include_hidden && name_bytes.starts_with(b".") {
+            if !include_hidden && is_hidden {
                 continue;
             }
             if crate::fs_ops::is_gvfs_path(&path) || is_pseudo_fs_path(&path) {
