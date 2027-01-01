@@ -747,6 +747,7 @@ impl LineAccumulator {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(unix)]
 fn drain_pipe_nonblocking<R: Read>(
     stream: &mut R,
     acc: &mut LineAccumulator,

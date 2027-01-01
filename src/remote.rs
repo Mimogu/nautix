@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;

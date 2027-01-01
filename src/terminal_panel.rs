@@ -33,6 +33,7 @@ pub const DEFAULT_SCROLLBACK_LIMIT: usize = 2000;
 /// Maximum queued VT query reply bytes retained per read cycle to prevent PTY reply floods.
 const MAX_PENDING_REPLIES_BYTES: usize = 4096;
 /// Bounded timeout for non-blocking PTY master writes so a stopped child cannot freeze the UI.
+#[cfg(unix)]
 const PTY_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// ANSI / truecolor terminal color specification.
@@ -1063,7 +1064,9 @@ pub fn parse_osc7_uri(uri: &str) -> Option<PathBuf> {
     if decoded.is_empty() || decoded.contains(&0) {
         return None;
     }
+    #[cfg(unix)]
     use std::ffi::OsString;
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
     #[cfg(unix)]
     {
@@ -1210,6 +1213,7 @@ pub fn translate_egui_key(key: egui::Key, mods: egui::Modifiers) -> Option<Vec<u
     }
 }
 
+#[cfg(unix)]
 fn set_cloexec(fd: RawFd) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
@@ -1219,6 +1223,7 @@ fn set_cloexec(fd: RawFd) {
     }
 }
 
+#[cfg(unix)]
 fn set_nonblock(fd: RawFd) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
