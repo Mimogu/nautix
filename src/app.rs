@@ -13938,49 +13938,60 @@ impl RustFmApp {
                         self.fmt_size(entry.size)
                     };
 
-                    let props_pos = egui::pos2(default_pos.x, (default_pos.y - 24.0).max(40.0));
+                    let props_section_frame = |pal: &theme::Palette| {
+                        egui::Frame::NONE
+                            .fill(pal.surface_low)
+                            .stroke(egui::Stroke::new(0.75, pal.outline_variant))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(12, 9))
+                    };
+                    let props_pos = egui::pos2(default_pos.x, (default_pos.y - 16.0).max(36.0));
                     clamped_mdi_window(
                         ctx,
-                        format!("Properties — {}", entry.name),
+                        "Properties",
                         win_id,
                         &mut is_open,
                         props_pos,
-                        520.0,
-                        700.0,
-                        380.0,
-                        320.0,
+                        424.0,
+                        492.0,
+                        340.0,
+                        300.0,
                     )
                     .frame(
                         egui::Frame::new()
                             .fill(pal.surface)
                             .stroke(egui::Stroke::new(1.0, pal.outline_variant))
                             .corner_radius(14.0)
-                            .inner_margin(12.0),
+                            .inner_margin(egui::Margin::symmetric(14, 12)),
                     )
                     .show(ctx, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
+                        let content_w = ui.available_width().max(260.0);
+                        let card_inner_w = (content_w - 28.0).max(200.0);
+                        let val_col_w = (card_inner_w - 92.0).max(110.0);
 
-                        // 1. Material 3 Hero Header Card
-                        theme::m3_card_frame(&pal).show(ui, |ui| {
-                            ui.set_width(ui.available_width().max(240.0));
-                            ui.horizontal(|ui| {
+                        // 1. Sleek Frameless Hero Header
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(content_w, 0.0),
+                            egui::Layout::left_to_right(egui::Align::TOP),
+                            |ui| {
+                                ui.set_max_width(content_w);
                                 ui.spacing_mut().item_spacing.x = 12.0;
-                                // 56x56 Rounded Thumbnail / Cover / Vector Icon
                                 let (thumb_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(56.0, 56.0),
+                                    egui::vec2(48.0, 48.0),
                                     egui::Sense::hover(),
                                 );
-                                ui.painter().rect_filled(thumb_rect, 10.0, pal.surface_high);
+                                ui.painter().rect_filled(thumb_rect, 11.0, pal.surface_high);
                                 ui.painter().rect_stroke(
                                     thumb_rect,
-                                    10.0,
+                                    11.0,
                                     egui::Stroke::new(0.75, pal.outline_variant),
                                     egui::StrokeKind::Inside,
                                 );
                                 if let Some(tex) = cover_tex.as_ref() {
                                     let inner = thumb_rect.shrink(2.0);
                                     egui::Image::new((tex.id(), inner.size()))
-                                        .corner_radius(8.0)
+                                        .corner_radius(9.0)
                                         .paint_at(ui, inner);
                                 } else if entry.is_dir {
                                     icons::paint_folder_icon(
@@ -13992,7 +14003,7 @@ impl RustFmApp {
                                 } else {
                                     icons::paint_entry_icon(
                                         ui.painter(),
-                                        thumb_rect.shrink(8.0),
+                                        thumb_rect.shrink(7.0),
                                         &entry.path,
                                         false,
                                         entry.is_symlink,
@@ -14001,73 +14012,88 @@ impl RustFmApp {
                                     );
                                 }
 
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 5.0;
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&entry.name)
-                                                .font(theme::semibold_font(15.0))
-                                                .color(pal.text_primary),
+                                let right_w = (content_w - 64.0).max(140.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(right_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.set_max_width(right_w);
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&entry.name)
+                                                    .font(theme::semibold_font(15.0))
+                                                    .color(pal.text_primary),
+                                            )
+                                            .truncate(),
                                         )
-                                        .wrap(),
-                                    );
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        theme::m3_chip(
-                                            ui,
-                                            type_pill,
-                                            pal.primary_container,
-                                            pal.on_primary_container,
-                                        );
-                                        if let Some(mime) = mime_type.as_deref() {
+                                        .on_hover_text(&entry.name);
+
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
                                             theme::m3_chip(
                                                 ui,
-                                                mime,
-                                                pal.surface_highest,
-                                                pal.text_muted,
+                                                type_pill,
+                                                pal.primary_container,
+                                                pal.on_primary_container,
                                             );
-                                        }
-                                        theme::m3_chip(
-                                            ui,
-                                            &size_pill,
-                                            pal.surface_highest,
-                                            pal.text_primary,
-                                        );
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new("Open")
-                                                        .size(12.0)
-                                                        .color(pal.on_primary_container),
+                                            let subtitle = if let Some(mime) = mime_type.as_deref()
+                                            {
+                                                format!("{size_pill}  ·  {mime}")
+                                            } else if let Some(st) = stats.as_ref() {
+                                                format!(
+                                                    "{size_pill}  ·  {} items",
+                                                    format_count_with_commas(
+                                                        (st.files + st.dirs) as u64
+                                                    )
                                                 )
-                                                .fill(pal.primary_container)
-                                                .corner_radius(10.0),
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(ModalAction::QuickLookOpen(entry.clone()));
-                                        }
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new("Copy Path").size(12.0),
+                                            } else {
+                                                size_pill.clone()
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&subtitle)
+                                                        .size(11.5)
+                                                        .color(pal.text_muted),
                                                 )
-                                                .fill(pal.surface_high)
-                                                .corner_radius(10.0),
+                                                .truncate(),
                                             )
-                                            .clicked()
-                                        {
-                                            ctx.copy_text(entry.path.display().to_string());
-                                        }
-                                    });
-                                });
-                            });
-                        });
+                                            .on_hover_text(&subtitle);
+                                        });
 
-                        // 2. Material 3 Segmented Tab Bar
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if icon_label_toggle_button(
+                                                ui,
+                                                true,
+                                                UiIcon::OpenFile,
+                                                "Open",
+                                                &pal,
+                                            )
+                                            .clicked()
+                                            {
+                                                actions.push(ModalAction::QuickLookOpen(
+                                                    entry.clone(),
+                                                ));
+                                            }
+                                            if icon_label_button(
+                                                ui,
+                                                true,
+                                                UiIcon::Copy,
+                                                "Copy Path",
+                                                &pal,
+                                            )
+                                            .clicked()
+                                            {
+                                                ctx.copy_text(entry.path.display().to_string());
+                                            }
+                                        });
+                                    },
+                                );
+                            },
+                        );
+
+                        // 2. Modern Pill Segmented Tab Bar (strictly bounded <= content_w)
                         let mut tabs_list: Vec<(PropertiesTab, UiIcon, &str)> = vec![
                             (PropertiesTab::General, UiIcon::Properties, "General"),
                         ];
@@ -14080,17 +14106,19 @@ impl RustFmApp {
                         }
                         egui::Frame::new()
                             .fill(pal.surface_low)
-                            .stroke(egui::Stroke::new(1.0, pal.outline_variant))
+                            .stroke(egui::Stroke::new(0.75, pal.outline_variant))
                             .corner_radius(10.0)
                             .inner_margin(egui::Margin::same(3))
                             .show(ui, |ui| {
-                                let bar_w = ui.available_width().max(200.0);
-                                let seg_w =
-                                    ((bar_w - 4.0 * (tabs_list.len().saturating_sub(1)) as f32)
-                                        / tabs_list.len() as f32)
-                                        .max(66.0);
+                                let bar_w = (content_w - 8.0).max(200.0);
+                                let gap = 3.0;
+                                let seg_w = ((bar_w
+                                    - gap * (tabs_list.len().saturating_sub(1)) as f32)
+                                    / tabs_list.len() as f32)
+                                    .max(48.0);
+                                let show_icon = seg_w >= 82.0;
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.spacing_mut().item_spacing.x = gap;
                                     for (t, icon, lbl) in &tabs_list {
                                         let active = *tab == *t;
                                         let (rect, resp) = ui.allocate_exact_size(
@@ -14100,13 +14128,13 @@ impl RustFmApp {
                                         if active {
                                             ui.painter().rect_filled(
                                                 rect,
-                                                8.0,
+                                                7.5,
                                                 pal.primary_container,
                                             );
                                         } else if resp.hovered() {
                                             ui.painter().rect_filled(
                                                 rect,
-                                                8.0,
+                                                7.5,
                                                 pal.surface_highest,
                                             );
                                         }
@@ -14127,20 +14155,30 @@ impl RustFmApp {
                                             .layout_no_wrap((*lbl).to_owned(), font.clone(), fg)
                                             .size()
                                             .x;
-                                        let total_w = 13.0 + 5.0 + tw;
-                                        let start_x = rect.center().x - total_w * 0.5;
-                                        let ir = egui::Rect::from_center_size(
-                                            egui::pos2(start_x + 6.5, rect.center().y),
-                                            egui::vec2(13.0, 13.0),
-                                        );
-                                        icons::paint_ui_icon(ui.painter(), ir, *icon, fg);
-                                        ui.painter().text(
-                                            egui::pos2(start_x + 18.0, rect.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            *lbl,
-                                            font,
-                                            fg,
-                                        );
+                                        if show_icon {
+                                            let total_w = 13.0 + 5.0 + tw;
+                                            let start_x = rect.center().x - total_w * 0.5;
+                                            let ir = egui::Rect::from_center_size(
+                                                egui::pos2(start_x + 6.5, rect.center().y),
+                                                egui::vec2(13.0, 13.0),
+                                            );
+                                            icons::paint_ui_icon(ui.painter(), ir, *icon, fg);
+                                            ui.painter().text(
+                                                egui::pos2(start_x + 18.0, rect.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                *lbl,
+                                                font,
+                                                fg,
+                                            );
+                                        } else {
+                                            ui.painter().text(
+                                                rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                *lbl,
+                                                font,
+                                                fg,
+                                            );
+                                        }
                                         if resp.clicked() {
                                             *tab = *t;
                                         }
@@ -14148,147 +14186,212 @@ impl RustFmApp {
                                 });
                             });
 
-                        // 3. Tab Body
-                        let scroll_h = (ctx.content_rect().height() - 185.0).clamp(220.0, 500.0);
+                        // 3. Scrollable Tab Body (exact top-down math: strictly < available_height so zero runaway!)
+                        const FOOTER_RESERVE: f32 = 48.0;
+                        let body_h = (ui.available_height() - FOOTER_RESERVE).max(80.0);
                         egui::ScrollArea::vertical()
                             .id_salt(("props_body_scroll", win.id, *tab as u8))
-                            .max_height(scroll_h)
+                            .max_height(body_h)
+                            .min_scrolled_height(80.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.set_max_width(content_w);
+                                ui.spacing_mut().item_spacing.y = 7.0;
                                 match *tab {
                                     PropertiesTab::General => {
-                                        // Overview & Location Card
-                                        theme::m3_card_frame(&pal).show(ui, |ui| {
-                                            ui.set_width(ui.available_width().max(220.0));
+                                        // Overview & Location Section
+                                        props_section_frame(&pal).show(ui, |ui| {
+                                            ui.set_width(card_inner_w);
+                                            ui.set_max_width(card_inner_w);
                                             egui::Grid::new(("props_gen_grid", win.id))
                                                 .num_columns(2)
-                                                .spacing([14.0, 4.0])
+                                                .spacing([12.0, 5.0])
+                                                .min_col_width(76.0)
                                                 .show(ui, |ui| {
-                                                    ui.weak("Location:");
-                                                    ui.horizontal(|ui| {
-                                                        let loc_parent = entry
-                                                            .path
-                                                            .parent()
-                                                            .map(|p| p.display().to_string())
-                                                            .unwrap_or_else(|| {
-                                                                entry.path.display().to_string()
-                                                            });
-                                                        let full_str =
-                                                            entry.path.display().to_string();
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&loc_parent)
-                                                                    .size(12.0)
-                                                                    .color(pal.text_muted),
+                                                    ui.weak("Location");
+                                                    let loc_parent = entry
+                                                        .path
+                                                        .parent()
+                                                        .map(|p| p.display().to_string())
+                                                        .unwrap_or_else(|| {
+                                                            entry.path.display().to_string()
+                                                        });
+                                                    let full_str =
+                                                        entry.path.display().to_string();
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(val_col_w, 22.0),
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.set_max_width(val_col_w);
+                                                            if compact_icon_button(
+                                                                ui,
+                                                                UiIcon::Copy,
+                                                                pal.text_primary,
+                                                                &pal,
                                                             )
-                                                            .truncate(),
-                                                        )
-                                                        .on_hover_text(&full_str);
-                                                        if ui.small_button("Copy").clicked() {
-                                                            ctx.copy_text(full_str);
-                                                        }
-                                                    });
+                                                            .on_hover_text("Copy full path")
+                                                            .clicked()
+                                                            {
+                                                                ctx.copy_text(full_str.clone());
+                                                            }
+                                                            ui.with_layout(
+                                                                egui::Layout::left_to_right(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(
+                                                                                &loc_parent,
+                                                                            )
+                                                                            .size(12.0)
+                                                                            .color(pal.text_muted),
+                                                                        )
+                                                                        .truncate(),
+                                                                    )
+                                                                    .on_hover_text(&full_str);
+                                                                },
+                                                            );
+                                                        },
+                                                    );
                                                     ui.end_row();
 
                                                     if let Some(target) = symlink_target {
-                                                        ui.weak("Link Target:");
+                                                        let t_str = target.display().to_string();
+                                                        ui.weak("Target");
                                                         ui.add(
                                                             egui::Label::new(
-                                                                egui::RichText::new(
-                                                                    target.display().to_string(),
-                                                                )
-                                                                .monospace()
-                                                                .size(11.5),
+                                                                egui::RichText::new(&t_str)
+                                                                    .monospace()
+                                                                    .size(11.5),
                                                             )
-                                                            .wrap(),
-                                                        );
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&t_str);
                                                         ui.end_row();
                                                     }
 
                                                     if mime_type.is_some() {
-                                                        ui.weak("Default App:");
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(
-                                                                    default_app
-                                                                        .as_deref()
-                                                                        .unwrap_or("System Default"),
-                                                                )
-                                                                .font(theme::semibold_font(12.5)),
-                                                            );
-                                                            if ui
-                                                                .add(
-                                                                    egui::Button::new(
-                                                                        egui::RichText::new("Change…")
-                                                                            .size(11.5),
-                                                                    )
-                                                                    .fill(pal.surface_high)
-                                                                    .corner_radius(10.0),
+                                                        ui.weak("Opens With");
+                                                        let app_name = default_app
+                                                            .as_deref()
+                                                            .unwrap_or("System Default");
+                                                        ui.allocate_ui_with_layout(
+                                                            egui::vec2(val_col_w, 24.0),
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.set_max_width(val_col_w);
+                                                                if icon_label_button(
+                                                                    ui,
+                                                                    true,
+                                                                    UiIcon::Edit,
+                                                                    "Change…",
+                                                                    &pal,
                                                                 )
                                                                 .clicked()
-                                                            {
-                                                                actions.push(
-                                                                    ModalAction::ChooseDefaultAppFor(
-                                                                        entry.clone(),
+                                                                {
+                                                                    actions.push(
+                                                                        ModalAction::ChooseDefaultAppFor(
+                                                                            entry.clone(),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                ui.with_layout(
+                                                                    egui::Layout::left_to_right(
+                                                                        egui::Align::Center,
                                                                     ),
+                                                                    |ui| {
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    app_name,
+                                                                                )
+                                                                                .font(
+                                                                                    theme::semibold_font(
+                                                                                        12.0,
+                                                                                    ),
+                                                                                ),
+                                                                            )
+                                                                            .truncate(),
+                                                                        )
+                                                                        .on_hover_text(app_name);
+                                                                    },
                                                                 );
-                                                            }
-                                                        });
+                                                            },
+                                                        );
                                                         ui.end_row();
                                                     }
 
-                                                    ui.weak("Size:");
-                                                    if let Some(st) = stats {
-                                                        ui.label(format!(
-                                                            "{} ({} bytes)",
-                                                            self.fmt_size(st.total_bytes),
-                                                            format_count_with_commas(st.total_bytes)
-                                                        ));
-                                                    } else {
-                                                        ui.label(format!(
-                                                            "{} ({} bytes)",
-                                                            self.fmt_size(entry.size),
-                                                            format_count_with_commas(entry.size)
-                                                        ));
-                                                    }
+                                                    ui.weak("Size");
+                                                    let bytes_val = stats
+                                                        .as_ref()
+                                                        .map(|st| st.total_bytes)
+                                                        .unwrap_or(entry.size);
+                                                    let sz_text = format!(
+                                                        "{} ({} B)",
+                                                        self.fmt_size(bytes_val),
+                                                        format_count_with_commas(bytes_val)
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&sz_text)
+                                                                .size(12.0),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&sz_text);
                                                     ui.end_row();
 
                                                     if let Some(ei) = ext_info.as_ref()
                                                         && ei.size_on_disk > 0
                                                     {
-                                                        ui.weak("Size on disk:");
-                                                        ui.label(format!(
-                                                            "{} ({} bytes)",
+                                                        ui.weak("On Disk");
+                                                        let disk_text = format!(
+                                                            "{} ({} B)",
                                                             self.fmt_size(ei.size_on_disk),
                                                             format_count_with_commas(
                                                                 ei.size_on_disk
                                                             )
-                                                        ));
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&disk_text)
+                                                                    .size(12.0)
+                                                                    .color(pal.text_muted),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&disk_text);
                                                         ui.end_row();
                                                     }
 
                                                     if let Some(st) = stats {
-                                                        ui.weak("Contents:");
-                                                        ui.label(format!(
-                                                            "{} files, {} folders",
-                                                            format_count_with_commas(st.files as u64),
-                                                            format_count_with_commas(st.dirs as u64)
-                                                        ));
+                                                        ui.weak("Contents");
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{} files, {} folders",
+                                                                format_count_with_commas(
+                                                                    st.files as u64
+                                                                ),
+                                                                format_count_with_commas(
+                                                                    st.dirs as u64
+                                                                )
+                                                            ))
+                                                            .size(12.0),
+                                                        );
                                                         ui.end_row();
                                                     }
                                                 });
                                         });
 
-                                        // Timestamps Card (compact 3-column Material 3 layout)
-                                        theme::m3_card_frame(&pal).show(ui, |ui| {
-                                            ui.set_width(ui.available_width().max(220.0));
-                                            ui.label(
-                                                egui::RichText::new("Timestamps")
-                                                    .font(theme::semibold_font(12.0))
-                                                    .color(pal.text_muted),
-                                            );
-                                            ui.add_space(4.0);
+                                        // Timestamps Strip (sleek 3-column uppercase micro-labels)
+                                        props_section_frame(&pal).show(ui, |ui| {
+                                            ui.set_width(card_inner_w);
+                                            ui.set_max_width(card_inner_w);
                                             let mod_t = ext_info
                                                 .as_ref()
                                                 .and_then(|e| e.modified)
@@ -14296,39 +14399,56 @@ impl RustFmApp {
                                             let acc_t = ext_info.as_ref().and_then(|e| e.accessed);
                                             let cre_t = ext_info.as_ref().and_then(|e| e.created);
                                             ui.columns(3, |cols| {
-                                                cols[0].weak("Modified");
-                                                cols[0].label(
-                                                    egui::RichText::new(self.fmt_modified(mod_t))
-                                                        .size(11.5),
-                                                );
-                                                cols[1].weak("Accessed");
-                                                cols[1].label(
-                                                    egui::RichText::new(if acc_t.is_some() {
-                                                        self.fmt_modified(acc_t)
-                                                    } else {
-                                                        "—".to_owned()
-                                                    })
-                                                    .size(11.5),
-                                                );
-                                                cols[2].weak("Created");
-                                                cols[2].label(
-                                                    egui::RichText::new(if cre_t.is_some() {
-                                                        self.fmt_modified(cre_t)
-                                                    } else {
-                                                        "—".to_owned()
-                                                    })
-                                                    .size(11.5),
-                                                );
+                                                for (idx, (lbl, val)) in [
+                                                    ("MODIFIED", self.fmt_modified(mod_t)),
+                                                    (
+                                                        "ACCESSED",
+                                                        if acc_t.is_some() {
+                                                            self.fmt_modified(acc_t)
+                                                        } else {
+                                                            "—".to_owned()
+                                                        },
+                                                    ),
+                                                    (
+                                                        "CREATED",
+                                                        if cre_t.is_some() {
+                                                            self.fmt_modified(cre_t)
+                                                        } else {
+                                                            "—".to_owned()
+                                                        },
+                                                    ),
+                                                ]
+                                                .into_iter()
+                                                .enumerate()
+                                                {
+                                                    cols[idx].spacing_mut().item_spacing.y = 2.0;
+                                                    cols[idx].label(
+                                                        egui::RichText::new(lbl)
+                                                            .font(theme::semibold_font(9.5))
+                                                            .color(pal.text_muted),
+                                                    );
+                                                    cols[idx]
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&val)
+                                                                    .size(11.0)
+                                                                    .color(pal.text_primary),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&val);
+                                                }
                                             });
                                         });
 
                                         // Storage & Filesystem Card
                                         if let Some(ei) = ext_info.as_ref() {
-                                            theme::m3_card_frame(&pal).show(ui, |ui| {
-                                                ui.set_width(ui.available_width().max(220.0));
-                                                ui.horizontal_wrapped(|ui| {
+                                            props_section_frame(&pal).show(ui, |ui| {
+                                                ui.set_width(card_inner_w);
+                                                ui.set_max_width(card_inner_w);
+                                                ui.horizontal(|ui| {
                                                     ui.label(
-                                                        egui::RichText::new("Storage & Filesystem")
+                                                        egui::RichText::new("Storage")
                                                             .font(theme::semibold_font(12.0))
                                                             .color(pal.text_muted),
                                                     );
@@ -14349,37 +14469,15 @@ impl RustFmApp {
                                                         }
                                                     }
                                                 });
-                                                ui.add_space(4.0);
                                                 if let Some(m) = &ei.mount {
-                                                    egui::Grid::new(("props_mount_grid", win.id))
-                                                        .num_columns(2)
-                                                        .spacing([14.0, 4.0])
-                                                        .show(ui, |ui| {
-                                                            ui.weak("Mount Point:");
-                                                            ui.monospace(
-                                                                m.mount_point.display().to_string(),
-                                                            );
-                                                            ui.end_row();
-
-                                                            ui.weak("Device:");
-                                                            ui.monospace(&m.device);
-                                                            ui.end_row();
-
-                                                            ui.weak("Inode / Links:");
-                                                            ui.label(format!(
-                                                                "#{}  ·  {} hard link(s)",
-                                                                ei.inode, ei.nlink
-                                                            ));
-                                                            ui.end_row();
-                                                        });
                                                     if m.total_bytes > 0 {
-                                                        ui.add_space(6.0);
+                                                        ui.add_space(4.0);
                                                         let ratio =
                                                             m.used_bytes as f32 / m.total_bytes as f32;
                                                         let pct = (ratio * 100.0).round() as u32;
-                                                        let bw = ui.available_width().max(120.0);
+                                                        let bw = ui.available_width().max(100.0);
                                                         let (brect, _) = ui.allocate_exact_size(
-                                                            egui::vec2(bw, 7.0),
+                                                            egui::vec2(bw, 6.0),
                                                             egui::Sense::hover(),
                                                         );
                                                         theme::paint_storage_bar(
@@ -14390,7 +14488,7 @@ impl RustFmApp {
                                                         );
                                                         ui.label(
                                                             egui::RichText::new(format!(
-                                                                "{} free · {} / {} ({pct}% used)",
+                                                                "{} free  ·  {} / {} ({pct}%)",
                                                                 self.fmt_size(m.avail_bytes),
                                                                 self.fmt_size(m.used_bytes),
                                                                 self.fmt_size(m.total_bytes)
@@ -14399,18 +14497,66 @@ impl RustFmApp {
                                                             .color(pal.text_muted),
                                                         );
                                                     }
+                                                    ui.add_space(4.0);
+                                                    let mp_str = m.mount_point.display().to_string();
+                                                    egui::Grid::new(("props_mount_grid", win.id))
+                                                        .num_columns(2)
+                                                        .spacing([12.0, 3.0])
+                                                        .min_col_width(76.0)
+                                                        .show(ui, |ui| {
+                                                            ui.weak("Mount");
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&mp_str)
+                                                                        .monospace()
+                                                                        .size(11.0),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(&mp_str);
+                                                            ui.end_row();
+
+                                                            ui.weak("Device");
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&m.device)
+                                                                        .monospace()
+                                                                        .size(11.0)
+                                                                        .color(pal.text_muted),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(&m.device);
+                                                            ui.end_row();
+
+                                                            ui.weak("Inode");
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "#{}  ·  {} link(s)",
+                                                                    ei.inode, ei.nlink
+                                                                ))
+                                                                .size(11.0)
+                                                                .color(pal.text_muted),
+                                                            );
+                                                            ui.end_row();
+                                                        });
                                                 } else {
-                                                    ui.label(format!(
-                                                        "Inode #{}  ·  {} hard link(s)",
-                                                        ei.inode, ei.nlink
-                                                    ));
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "Inode #{}  ·  {} link(s)",
+                                                            ei.inode, ei.nlink
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(pal.text_muted),
+                                                    );
                                                 }
                                             });
                                         }
 
                                         // Tags Card
-                                        theme::m3_card_frame(&pal).show(ui, |ui| {
-                                            ui.set_width(ui.available_width().max(220.0));
+                                        props_section_frame(&pal).show(ui, |ui| {
+                                            ui.set_width(card_inner_w);
+                                            ui.set_max_width(card_inner_w);
                                             let item_tags = self.tag_store.tags_for(&entry.path);
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label(
@@ -14445,16 +14591,14 @@ impl RustFmApp {
                                                         );
                                                     }
                                                 }
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new("+ Add Tag…")
-                                                                .size(11.5),
-                                                        )
-                                                        .fill(pal.surface_high)
-                                                        .corner_radius(10.0),
-                                                    )
-                                                    .clicked()
+                                                if icon_label_button(
+                                                    ui,
+                                                    true,
+                                                    UiIcon::Plus,
+                                                    "Add Tag",
+                                                    &pal,
+                                                )
+                                                .clicked()
                                                 {
                                                     actions.push(ModalAction::OpenCreateTagModal(
                                                         vec![entry.path.clone()],
@@ -14465,59 +14609,66 @@ impl RustFmApp {
                                     }
                                     PropertiesTab::Details => {
                                         if let Some(am) = audio_meta.as_ref() {
-                                            theme::m3_card_frame(&pal).show(ui, |ui| {
-                                                ui.set_width(ui.available_width().max(220.0));
+                                            props_section_frame(&pal).show(ui, |ui| {
+                                                ui.set_width(card_inner_w);
+                                                ui.set_max_width(card_inner_w);
                                                 ui.label(
                                                     egui::RichText::new("Audio Metadata")
-                                                        .font(theme::semibold_font(12.5))
+                                                        .font(theme::semibold_font(12.0))
                                                         .color(pal.text_muted),
                                                 );
-                                                ui.add_space(6.0);
+                                                ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
                                                     if let Some(tex) = cover_tex.as_ref() {
                                                         let (ar, _) = ui.allocate_exact_size(
-                                                            egui::vec2(84.0, 84.0),
+                                                            egui::vec2(72.0, 72.0),
                                                             egui::Sense::hover(),
                                                         );
                                                         egui::Image::new((tex.id(), ar.size()))
-                                                            .corner_radius(10.0)
+                                                            .corner_radius(9.0)
                                                             .paint_at(ui, ar);
-                                                        ui.add_space(8.0);
+                                                        ui.add_space(6.0);
                                                     }
                                                     egui::Grid::new(("props_audio_grid", win.id))
                                                         .num_columns(2)
-                                                        .spacing([12.0, 5.0])
+                                                        .spacing([10.0, 4.0])
                                                         .show(ui, |ui| {
                                                             if let Some(v) = &am.title {
-                                                                ui.weak("Title:");
-                                                                ui.label(
-                                                                    egui::RichText::new(v)
-                                                                        .font(theme::semibold_font(12.5)),
-                                                                );
+                                                                ui.weak("Title");
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(v)
+                                                                            .font(theme::semibold_font(12.0)),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                                .on_hover_text(v);
                                                                 ui.end_row();
                                                             }
                                                             if let Some(v) = &am.artist {
-                                                                ui.weak("Artist:");
-                                                                ui.label(v);
+                                                                ui.weak("Artist");
+                                                                ui.add(egui::Label::new(v).truncate())
+                                                                    .on_hover_text(v);
                                                                 ui.end_row();
                                                             }
                                                             if let Some(v) = &am.album {
-                                                                ui.weak("Album:");
-                                                                ui.label(v);
+                                                                ui.weak("Album");
+                                                                ui.add(egui::Label::new(v).truncate())
+                                                                    .on_hover_text(v);
                                                                 ui.end_row();
                                                             }
                                                             if let Some(v) = &am.track {
-                                                                ui.weak("Track:");
+                                                                ui.weak("Track");
                                                                 ui.label(v);
                                                                 ui.end_row();
                                                             }
                                                             if let Some(v) = &am.year {
-                                                                ui.weak("Year:");
+                                                                ui.weak("Year");
                                                                 ui.label(v);
                                                                 ui.end_row();
                                                             }
                                                             if let Some(v) = &am.genre {
-                                                                ui.weak("Genre:");
+                                                                ui.weak("Genre");
                                                                 ui.label(v);
                                                                 ui.end_row();
                                                             }
@@ -14525,7 +14676,7 @@ impl RustFmApp {
                                                 });
                                                 let chips = am.summary_chips();
                                                 if !chips.is_empty() {
-                                                    ui.add_space(8.0);
+                                                    ui.add_space(6.0);
                                                     ui.horizontal_wrapped(|ui| {
                                                         for c in chips {
                                                             theme::m3_chip(
@@ -14541,20 +14692,21 @@ impl RustFmApp {
                                         }
 
                                         if let Some(vm) = video_meta.as_ref() {
-                                            theme::m3_card_frame(&pal).show(ui, |ui| {
-                                                ui.set_width(ui.available_width().max(220.0));
+                                            props_section_frame(&pal).show(ui, |ui| {
+                                                ui.set_width(card_inner_w);
+                                                ui.set_max_width(card_inner_w);
                                                 ui.label(
-                                                    egui::RichText::new("Video Stream Details")
-                                                        .font(theme::semibold_font(12.5))
+                                                    egui::RichText::new("Video Stream")
+                                                        .font(theme::semibold_font(12.0))
                                                         .color(pal.text_muted),
                                                 );
-                                                ui.add_space(6.0);
+                                                ui.add_space(4.0);
                                                 egui::Grid::new(("props_video_grid", win.id))
                                                     .num_columns(2)
-                                                    .spacing([14.0, 5.0])
+                                                    .spacing([12.0, 4.0])
                                                     .show(ui, |ui| {
                                                         if let Some(res) = vm.formatted_resolution() {
-                                                            ui.weak("Resolution:");
+                                                            ui.weak("Resolution");
                                                             let fps_s = vm
                                                                 .fps
                                                                 .map(|f| format!(" @ {f:.2} fps"))
@@ -14563,22 +14715,22 @@ impl RustFmApp {
                                                             ui.end_row();
                                                         }
                                                         if let Some(dur) = vm.duration_secs {
-                                                            ui.weak("Duration:");
+                                                            ui.weak("Duration");
                                                             ui.label(format_duration(dur));
                                                             ui.end_row();
                                                         }
                                                         if let Some(vc) = &vm.video_codec {
-                                                            ui.weak("Video Codec:");
+                                                            ui.weak("Video Codec");
                                                             ui.label(vc.to_uppercase());
                                                             ui.end_row();
                                                         }
                                                         if let Some(ac) = &vm.audio_codec {
-                                                            ui.weak("Audio Codec:");
+                                                            ui.weak("Audio Codec");
                                                             ui.label(ac.to_uppercase());
                                                             ui.end_row();
                                                         }
                                                         if let Some(br) = vm.formatted_bitrate() {
-                                                            ui.weak("Bitrate:");
+                                                            ui.weak("Bitrate");
                                                             ui.label(br);
                                                             ui.end_row();
                                                         }
@@ -14587,42 +14739,43 @@ impl RustFmApp {
                                         }
 
                                         if let Some(im) = image_meta.as_ref() {
-                                            theme::m3_card_frame(&pal).show(ui, |ui| {
-                                                ui.set_width(ui.available_width().max(220.0));
+                                            props_section_frame(&pal).show(ui, |ui| {
+                                                ui.set_width(card_inner_w);
+                                                ui.set_max_width(card_inner_w);
                                                 ui.label(
                                                     egui::RichText::new("Image Details")
-                                                        .font(theme::semibold_font(12.5))
+                                                        .font(theme::semibold_font(12.0))
                                                         .color(pal.text_muted),
                                                 );
-                                                ui.add_space(6.0);
+                                                ui.add_space(4.0);
                                                 let mp = (im.width as f64 * im.height as f64)
                                                     / 1_000_000.0;
                                                 egui::Grid::new(("props_img_grid", win.id))
                                                     .num_columns(2)
-                                                    .spacing([14.0, 5.0])
+                                                    .spacing([12.0, 4.0])
                                                     .show(ui, |ui| {
-                                                        ui.weak("Dimensions:");
+                                                        ui.weak("Dimensions");
                                                         ui.label(format!(
                                                             "{} × {} px",
                                                             im.width, im.height
                                                         ));
                                                         ui.end_row();
 
-                                                        ui.weak("Aspect Ratio:");
+                                                        ui.weak("Aspect Ratio");
                                                         ui.label(format_aspect_ratio(
                                                             im.width, im.height,
                                                         ));
                                                         ui.end_row();
 
-                                                        ui.weak("Megapixels:");
+                                                        ui.weak("Megapixels");
                                                         ui.label(format!("{mp:.2} MP"));
                                                         ui.end_row();
 
-                                                        ui.weak("Format:");
+                                                        ui.weak("Format");
                                                         ui.label(&im.format);
                                                         ui.end_row();
 
-                                                        ui.weak("Color Type:");
+                                                        ui.weak("Color Type");
                                                         ui.label(&im.color_type);
                                                         ui.end_row();
                                                     });
@@ -14630,38 +14783,40 @@ impl RustFmApp {
                                         }
 
                                         if let Some(pages) = *pdf_pages {
-                                            theme::m3_card_frame(&pal).show(ui, |ui| {
-                                                ui.set_width(ui.available_width().max(220.0));
+                                            props_section_frame(&pal).show(ui, |ui| {
+                                                ui.set_width(card_inner_w);
+                                                ui.set_max_width(card_inner_w);
                                                 ui.label(
                                                     egui::RichText::new("PDF Document")
-                                                        .font(theme::semibold_font(12.5))
+                                                        .font(theme::semibold_font(12.0))
                                                         .color(pal.text_muted),
                                                 );
-                                                ui.add_space(4.0);
+                                                ui.add_space(3.0);
                                                 ui.label(format!("Page Count: {pages} page(s)"));
                                             });
                                         }
 
                                         if let Some(st) = stats.as_ref() {
-                                            theme::m3_card_frame(&pal).show(ui, |ui| {
-                                                ui.set_width(ui.available_width().max(220.0));
+                                            props_section_frame(&pal).show(ui, |ui| {
+                                                ui.set_width(card_inner_w);
+                                                ui.set_max_width(card_inner_w);
                                                 ui.label(
                                                     egui::RichText::new("Folder Contents")
-                                                        .font(theme::semibold_font(12.5))
+                                                        .font(theme::semibold_font(12.0))
                                                         .color(pal.text_muted),
                                                 );
                                                 ui.add_space(4.0);
                                                 egui::Grid::new(("props_dir_grid", win.id))
                                                     .num_columns(2)
-                                                    .spacing([14.0, 5.0])
+                                                    .spacing([12.0, 4.0])
                                                     .show(ui, |ui| {
-                                                        ui.weak("Total Size:");
+                                                        ui.weak("Total Size");
                                                         ui.label(self.fmt_size(st.total_bytes));
                                                         ui.end_row();
-                                                        ui.weak("Files:");
+                                                        ui.weak("Files");
                                                         ui.label(format_count_with_commas(st.files as u64));
                                                         ui.end_row();
-                                                        ui.weak("Subfolders:");
+                                                        ui.weak("Subfolders");
                                                         ui.label(format_count_with_commas(st.dirs as u64));
                                                         ui.end_row();
                                                     });
@@ -14669,11 +14824,12 @@ impl RustFmApp {
                                         }
 
                                         if let Some(cnt) = *archive_entries {
-                                            theme::m3_card_frame(&pal).show(ui, |ui| {
-                                                ui.set_width(ui.available_width().max(220.0));
+                                            props_section_frame(&pal).show(ui, |ui| {
+                                                ui.set_width(card_inner_w);
+                                                ui.set_max_width(card_inner_w);
                                                 ui.label(
                                                     egui::RichText::new("Archive Summary")
-                                                        .font(theme::semibold_font(12.5))
+                                                        .font(theme::semibold_font(12.0))
                                                         .color(pal.text_muted),
                                                 );
                                                 ui.add_space(4.0);
@@ -14682,7 +14838,15 @@ impl RustFmApp {
                                                         "{} archived item(s)",
                                                         format_count_with_commas(cnt as u64)
                                                     ));
-                                                    if ui.small_button("Peek Contents…").clicked() {
+                                                    if icon_label_button(
+                                                        ui,
+                                                        true,
+                                                        UiIcon::OpenFile,
+                                                        "Peek Contents…",
+                                                        &pal,
+                                                    )
+                                                    .clicked()
+                                                    {
                                                         actions.push(ModalAction::OpenArchivePeek(
                                                             entry.path.clone(),
                                                         ));
@@ -14693,28 +14857,23 @@ impl RustFmApp {
                                     }
                                     PropertiesTab::Permissions => {
                                         // Ownership & Mode Badges Card
-                                        theme::m3_card_frame(&pal).show(ui, |ui| {
-                                            ui.set_width(ui.available_width().max(220.0));
-                                            ui.label(
-                                                egui::RichText::new("Ownership & Unix Mode")
-                                                    .font(theme::semibold_font(12.5))
-                                                    .color(pal.text_muted),
-                                            );
-                                            ui.add_space(6.0);
-                                            if let Some(ei) = ext_info.as_ref() {
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.weak("Owner / Group:");
+                                        props_section_frame(&pal).show(ui, |ui| {
+                                            ui.set_width(card_inner_w);
+                                            ui.set_max_width(card_inner_w);
+                                            ui.horizontal_wrapped(|ui| {
+                                                if let Some(ei) = ext_info.as_ref() {
+                                                    ui.weak("Owner");
                                                     ui.label(
                                                         egui::RichText::new(format!(
-                                                            "{} : {}",
+                                                            "{}:{}",
                                                             ei.owner, ei.group
                                                         ))
-                                                        .font(theme::semibold_font(12.5)),
+                                                        .font(theme::semibold_font(12.0)),
                                                     );
-                                                    ui.weak(format!("(uid {}, gid {})", ei.uid, ei.gid));
-                                                });
-                                            }
-                                            ui.add_space(6.0);
+                                                    ui.weak(format!("({}:{})", ei.uid, ei.gid));
+                                                }
+                                            });
+                                            ui.add_space(4.0);
                                             ui.horizontal_wrapped(|ui| {
                                                 let sym = format_permissions(
                                                     entry.mode,
@@ -14738,14 +14897,15 @@ impl RustFmApp {
                                         });
 
                                         // Interactive Access Matrix Card
-                                        theme::m3_card_frame(&pal).show(ui, |ui| {
-                                            ui.set_width(ui.available_width().max(220.0));
+                                        props_section_frame(&pal).show(ui, |ui| {
+                                            ui.set_width(card_inner_w);
+                                            ui.set_max_width(card_inner_w);
                                             ui.label(
                                                 egui::RichText::new("Access Permissions")
-                                                    .font(theme::semibold_font(12.5))
+                                                    .font(theme::semibold_font(12.0))
                                                     .color(pal.text_muted),
                                             );
-                                            ui.add_space(6.0);
+                                            ui.add_space(5.0);
                                             if entry.is_symlink {
                                                 ui.weak(
                                                     "Symbolic link permissions follow the link target and cannot be modified directly.",
@@ -14755,12 +14915,12 @@ impl RustFmApp {
                                                 let mut mode_changed = false;
                                                 egui::Grid::new(("props_perm_matrix", win.id))
                                                     .num_columns(4)
-                                                    .spacing([22.0, 8.0])
+                                                    .spacing([18.0, 6.0])
                                                     .show(ui, |ui| {
                                                         ui.weak("Scope");
-                                                        ui.weak("Read (r)");
-                                                        ui.weak("Write (w)");
-                                                        ui.weak("Execute (x)");
+                                                        ui.weak("Read");
+                                                        ui.weak("Write");
+                                                        ui.weak("Execute");
                                                         ui.end_row();
 
                                                         for (scope_lbl, r_bit, w_bit, x_bit) in [
@@ -14770,7 +14930,7 @@ impl RustFmApp {
                                                         ] {
                                                             ui.label(
                                                                 egui::RichText::new(scope_lbl)
-                                                                    .font(theme::semibold_font(12.5)),
+                                                                    .font(theme::semibold_font(12.0)),
                                                             );
                                                             for bit in [r_bit, w_bit, x_bit] {
                                                                 let mut enabled =
@@ -14792,15 +14952,15 @@ impl RustFmApp {
                                                     });
 
                                                 if !entry.is_dir {
-                                                    ui.add_space(8.0);
-                                                    ui.separator();
                                                     ui.add_space(6.0);
+                                                    ui.separator();
+                                                    ui.add_space(5.0);
                                                     let mut exec = (next_mode & 0o111) != 0;
                                                     if m3_setting_switch_row(
                                                         ui,
                                                         &mut exec,
                                                         "Allow executing file as program (+x)",
-                                                        Some("Grants execute permission bits matching read bits"),
+                                                        Some("Grants execute bits matching read bits"),
                                                         &pal,
                                                     ) && let Ok(updated) =
                                                         fs_ops::set_executable(&entry.path, exec)
@@ -14830,8 +14990,9 @@ impl RustFmApp {
                                         });
                                     }
                                     PropertiesTab::Checksums => {
-                                        theme::m3_card_frame(&pal).show(ui, |ui| {
-                                            ui.set_width(ui.available_width().max(220.0));
+                                        props_section_frame(&pal).show(ui, |ui| {
+                                            ui.set_width(card_inner_w);
+                                            ui.set_max_width(card_inner_w);
                                             ui.horizontal(|ui| {
                                                 let (ir, _) = ui.allocate_exact_size(
                                                     egui::vec2(14.0, 14.0),
@@ -14844,10 +15005,8 @@ impl RustFmApp {
                                                     pal.accent,
                                                 );
                                                 ui.label(
-                                                    egui::RichText::new(
-                                                        "File Integrity Hashes (MD5 / SHA-1 / SHA-256 / SHA-512)",
-                                                    )
-                                                    .font(theme::semibold_font(12.5)),
+                                                    egui::RichText::new("Integrity Checksums")
+                                                        .font(theme::semibold_font(12.0)),
                                                 );
                                             });
                                             ui.add_space(6.0);
@@ -14855,9 +15014,14 @@ impl RustFmApp {
                                                 Sha256State::Idle => {
                                                     if ui
                                                         .add(
-                                                            egui::Button::new("Compute Checksums")
-                                                                .fill(pal.primary_container)
-                                                                .corner_radius(10.0),
+                                                            egui::Button::new(
+                                                                egui::RichText::new(
+                                                                    "Compute Checksums",
+                                                                )
+                                                                .color(pal.on_primary_container),
+                                                            )
+                                                            .fill(pal.primary_container)
+                                                            .corner_radius(9.0),
                                                         )
                                                         .clicked()
                                                     {
@@ -14884,7 +15048,7 @@ impl RustFmApp {
                                                 Sha256State::Ready(hashes) => {
                                                     egui::Grid::new(("props_hash_grid", win.id))
                                                         .num_columns(3)
-                                                        .spacing([8.0, 6.0])
+                                                        .spacing([8.0, 5.0])
                                                         .show(ui, |ui| {
                                                             for (algo, hex) in [
                                                                 ("MD5", hashes.md5.as_str()),
@@ -14892,12 +15056,12 @@ impl RustFmApp {
                                                                 ("SHA-256", hashes.sha256.as_str()),
                                                                 ("SHA-512", hashes.sha512.as_str()),
                                                             ] {
-                                                                ui.weak(format!("{algo}:"));
-                                                                let short = if hex.len() > 32 {
+                                                                ui.weak(algo);
+                                                                let short = if hex.len() > 26 {
                                                                     format!(
                                                                         "{}…{}",
-                                                                        &hex[..16],
-                                                                        &hex[hex.len() - 12..]
+                                                                        &hex[..12],
+                                                                        &hex[hex.len() - 10..]
                                                                     )
                                                                 } else {
                                                                     hex.to_owned()
@@ -14911,22 +15075,32 @@ impl RustFmApp {
                                                                     .selectable(true),
                                                                 )
                                                                 .on_hover_text(hex);
-                                                                if ui.small_button("Copy").clicked() {
+                                                                if compact_icon_button(
+                                                                    ui,
+                                                                    UiIcon::Copy,
+                                                                    pal.text_primary,
+                                                                    &pal,
+                                                                )
+                                                                .on_hover_text(format!("Copy {algo}"))
+                                                                .clicked()
+                                                                {
                                                                     ctx.copy_text(hex.to_owned());
                                                                 }
                                                                 ui.end_row();
                                                             }
                                                         });
-                                                    ui.add_space(8.0);
-                                                    ui.separator();
                                                     ui.add_space(6.0);
+                                                    ui.separator();
+                                                    ui.add_space(5.0);
                                                     ui.horizontal_wrapped(|ui| {
                                                         ui.weak("Verify:");
+                                                        let verify_w = (card_inner_w - 68.0)
+                                                            .clamp(110.0, 260.0);
                                                         ui.add(
                                                             egui::TextEdit::singleline(verify_hash)
-                                                                .desired_width(240.0)
+                                                                .desired_width(verify_w)
                                                                 .hint_text(
-                                                                    "Paste expected hash to verify…",
+                                                                    "Paste expected hash…",
                                                                 ),
                                                         );
                                                         let trimmed = verify_hash.trim();
@@ -14963,7 +15137,7 @@ impl RustFmApp {
                                                                 );
                                                                 theme::m3_chip(
                                                                     ui,
-                                                                    &format!("✓ Match ({m})"),
+                                                                    &format!("Match ({m})"),
                                                                     bg,
                                                                     pal.success,
                                                                 );
@@ -14976,7 +15150,7 @@ impl RustFmApp {
                                                                 );
                                                                 theme::m3_chip(
                                                                     ui,
-                                                                    "✗ Mismatch",
+                                                                    "Mismatch",
                                                                     bg,
                                                                     pal.danger,
                                                                 );
@@ -14993,47 +15167,72 @@ impl RustFmApp {
                                 }
                             });
 
-                        // Footer
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Close").clicked() {
-                                close_this = true;
-                            }
-                        });
+                        // 4. Pinned Clean Footer (fixed 34px height <= FOOTER_RESERVE)
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.separator();
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(content_w, 26.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new("Close").size(12.5))
+                                            .fill(pal.surface_high)
+                                            .corner_radius(9.0),
+                                    )
+                                    .clicked()
+                                {
+                                    close_this = true;
+                                }
+                            },
+                        );
                     });
                 }
                 FloatingKind::DriveProperties { drive } => {
-                    let drv_pos = egui::pos2(default_pos.x, (default_pos.y - 20.0).max(40.0));
+                    let drv_section_frame = |pal: &theme::Palette| {
+                        egui::Frame::NONE
+                            .fill(pal.surface_low)
+                            .stroke(egui::Stroke::new(0.75, pal.outline_variant))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(12, 9))
+                    };
+                    let drv_pos = egui::pos2(default_pos.x, (default_pos.y - 16.0).max(36.0));
                     clamped_mdi_window(
                         ctx,
-                        format!("Disk Info — {}", drive.label),
+                        "Disk Info",
                         win_id,
                         &mut is_open,
                         drv_pos,
-                        500.0,
-                        650.0,
-                        360.0,
-                        300.0,
+                        424.0,
+                        468.0,
+                        340.0,
+                        280.0,
                     )
                     .frame(
                         egui::Frame::new()
                             .fill(pal.surface)
                             .stroke(egui::Stroke::new(1.0, pal.outline_variant))
                             .corner_radius(14.0)
-                            .inner_margin(12.0),
+                            .inner_margin(egui::Margin::symmetric(14, 12)),
                     )
                     .show(ctx, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
+                        let content_w = ui.available_width().max(260.0);
+                        let card_inner_w = (content_w - 28.0).max(200.0);
+                        let val_col_w = (card_inner_w - 92.0).max(110.0);
 
-                        // 1. Hero Drive Card
-                        theme::m3_card_frame(&pal).show(ui, |ui| {
-                            ui.set_width(ui.available_width().max(240.0));
-                            ui.horizontal(|ui| {
+                        // 1. Sleek Frameless Hero Header
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(content_w, 0.0),
+                            egui::Layout::left_to_right(egui::Align::TOP),
+                            |ui| {
+                                ui.set_max_width(content_w);
                                 ui.spacing_mut().item_spacing.x = 12.0;
                                 let (icon_box, _) = ui.allocate_exact_size(
-                                    egui::vec2(48.0, 48.0),
+                                    egui::vec2(46.0, 46.0),
                                     egui::Sense::hover(),
                                 );
-                                ui.painter().rect_filled(icon_box, 12.0, pal.primary_container);
+                                ui.painter().rect_filled(icon_box, 11.0, pal.primary_container);
                                 icons::paint_ui_icon(
                                     ui.painter(),
                                     icon_box.shrink(11.0),
@@ -15046,82 +15245,85 @@ impl RustFmApp {
                                     },
                                     pal.on_primary_container,
                                 );
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    ui.label(
-                                        egui::RichText::new(&drive.label)
-                                            .font(theme::semibold_font(15.5))
-                                            .color(pal.text_primary),
-                                    );
-                                    if let Some(model) = &drive.model {
-                                        ui.label(
-                                            egui::RichText::new(model)
-                                                .size(12.0)
-                                                .color(pal.text_muted),
-                                        );
-                                    }
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        if !drive.fs_type.is_empty() {
-                                            theme::m3_chip(
-                                                ui,
-                                                &drive.fs_type,
-                                                pal.primary_container,
-                                                pal.on_primary_container,
-                                            );
+                                let right_w = (content_w - 62.0).max(140.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(right_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.set_max_width(right_w);
+                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&drive.label)
+                                                    .font(theme::semibold_font(15.0))
+                                                    .color(pal.text_primary),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&drive.label);
+                                        if let Some(model) = &drive.model {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(model)
+                                                        .size(11.5)
+                                                        .color(pal.text_muted),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(model);
                                         }
-                                        theme::m3_chip(
-                                            ui,
-                                            if drive.is_portable_device {
-                                                "Portable Device"
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            if !drive.fs_type.is_empty() {
+                                                theme::m3_chip(
+                                                    ui,
+                                                    &drive.fs_type,
+                                                    pal.primary_container,
+                                                    pal.on_primary_container,
+                                                );
+                                            }
+                                            let kind_lbl = if drive.is_portable_device {
+                                                "Portable"
                                             } else if drive.removable {
                                                 "Removable"
                                             } else {
                                                 "Internal"
-                                            },
-                                            pal.surface_highest,
-                                            pal.text_muted,
-                                        );
-                                        theme::m3_chip(
-                                            ui,
-                                            if drive.read_only {
-                                                "Read-Only"
-                                            } else {
-                                                "Read-Write"
-                                            },
-                                            pal.surface_highest,
-                                            if drive.read_only {
-                                                pal.warning
-                                            } else {
-                                                pal.text_muted
-                                            },
-                                        );
-                                        theme::m3_chip(
-                                            ui,
-                                            if drive.mount_point.is_some() {
+                                            };
+                                            let rw_lbl = if drive.read_only { "RO" } else { "RW" };
+                                            let mnt_lbl = if drive.mount_point.is_some() {
                                                 "Mounted"
                                             } else {
                                                 "Unmounted"
-                                            },
-                                            pal.surface_highest,
-                                            pal.text_muted,
-                                        );
-                                    });
-                                });
-                            });
-                        });
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{kind_lbl} · {rw_lbl} · {mnt_lbl}"
+                                                ))
+                                                .size(11.0)
+                                                .color(pal.text_muted),
+                                            );
+                                        });
+                                    },
+                                );
+                            },
+                        );
 
-                        let scroll_h = (ctx.content_rect().height() - 170.0).clamp(240.0, 490.0);
+                        // 2. Scrollable Body (exact top-down math: strictly < available_height so zero runaway!)
+                        const DRV_FOOTER_RESERVE: f32 = 48.0;
+                        let body_h = (ui.available_height() - DRV_FOOTER_RESERVE).max(80.0);
                         egui::ScrollArea::vertical()
                             .id_salt(("drive_props_scroll", win.id))
-                            .max_height(scroll_h)
+                            .max_height(body_h)
+                            .min_scrolled_height(80.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                ui.set_max_width(content_w);
                                 ui.spacing_mut().item_spacing.y = 7.0;
 
                                 // 2. Storage Breakdown & Inodes Card
-                                theme::m3_card_frame(&pal).show(ui, |ui| {
-                                    ui.set_width(ui.available_width().max(220.0));
+                                drv_section_frame(&pal).show(ui, |ui| {
+                                    ui.set_width(card_inner_w);
+                                    ui.set_max_width(card_inner_w);
                                     if let Some(ds) = drive.disk_space
                                         && ds.total_bytes > 0
                                     {
@@ -15132,7 +15334,7 @@ impl RustFmApp {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 egui::RichText::new("Storage Capacity")
-                                                    .font(theme::semibold_font(12.5))
+                                                    .font(theme::semibold_font(12.0))
                                                     .color(pal.text_muted),
                                             );
                                             ui.with_layout(
@@ -15173,44 +15375,56 @@ impl RustFmApp {
                                                 },
                                             );
                                         });
-                                        ui.add_space(6.0);
-                                        let bw = ui.available_width().max(120.0);
+                                        ui.add_space(5.0);
+                                        let bw = ui.available_width().max(100.0);
                                         let (brect, _) = ui.allocate_exact_size(
-                                            egui::vec2(bw, 10.0),
+                                            egui::vec2(bw, 8.0),
                                             egui::Sense::hover(),
                                         );
                                         theme::paint_storage_bar(ui.painter(), brect, ratio, &pal);
-                                        ui.add_space(8.0);
+                                        ui.add_space(6.0);
                                         ui.columns(3, |cols| {
-                                            cols[0].weak("Used");
+                                            cols[0].label(
+                                                egui::RichText::new("USED")
+                                                    .font(theme::semibold_font(9.5))
+                                                    .color(pal.text_muted),
+                                            );
                                             cols[0].label(
                                                 egui::RichText::new(self.fmt_size(used))
-                                                    .font(theme::semibold_font(13.0)),
+                                                    .font(theme::semibold_font(12.5)),
                                             );
-                                            cols[1].weak("Available");
+                                            cols[1].label(
+                                                egui::RichText::new("AVAILABLE")
+                                                    .font(theme::semibold_font(9.5))
+                                                    .color(pal.text_muted),
+                                            );
                                             cols[1].label(
                                                 egui::RichText::new(
                                                     self.fmt_size(ds.available_bytes),
                                                 )
-                                                .font(theme::semibold_font(13.0))
+                                                .font(theme::semibold_font(12.5))
                                                 .color(pal.accent),
                                             );
-                                            cols[2].weak("Total");
+                                            cols[2].label(
+                                                egui::RichText::new("TOTAL")
+                                                    .font(theme::semibold_font(9.5))
+                                                    .color(pal.text_muted),
+                                            );
                                             cols[2].label(
                                                 egui::RichText::new(self.fmt_size(ds.total_bytes))
-                                                    .font(theme::semibold_font(13.0)),
+                                                    .font(theme::semibold_font(12.5)),
                                             );
                                         });
                                     } else {
                                         ui.label(
                                             egui::RichText::new("Storage Capacity")
-                                                .font(theme::semibold_font(12.5))
+                                                .font(theme::semibold_font(12.0))
                                                 .color(pal.text_muted),
                                         );
-                                        ui.add_space(4.0);
+                                        ui.add_space(3.0);
                                         let sz = if drive.size > 0 {
                                             format!(
-                                                "{} ({} bytes) — mount to inspect free space",
+                                                "{} ({} B) — mount to inspect free space",
                                                 self.fmt_size(drive.size),
                                                 format_count_with_commas(drive.size)
                                             )
@@ -15224,30 +15438,33 @@ impl RustFmApp {
                                         } else {
                                             "Capacity unavailable while unmounted".to_owned()
                                         };
-                                        ui.label(sz);
+                                        ui.add(egui::Label::new(sz).wrap());
                                     }
 
                                     if let (Some(total_in), Some(free_in)) =
                                         (drive.inodes_total, drive.inodes_free)
                                         && total_in > 0
                                     {
-                                        ui.add_space(10.0);
+                                        ui.add_space(8.0);
                                         ui.separator();
-                                        ui.add_space(6.0);
+                                        ui.add_space(5.0);
                                         let used_in = total_in.saturating_sub(free_in);
                                         let iratio = used_in as f32 / total_in as f32;
                                         let ipct = (iratio * 100.0).round() as u32;
                                         ui.horizontal(|ui| {
-                                            ui.weak("Inode Usage:");
-                                            ui.label(format!(
-                                                "{} / {} ({ipct}%)",
-                                                format_count_with_commas(used_in),
-                                                format_count_with_commas(total_in)
-                                            ));
+                                            ui.weak("Inodes");
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} / {} ({ipct}%)",
+                                                    format_count_with_commas(used_in),
+                                                    format_count_with_commas(total_in)
+                                                ))
+                                                .size(11.5),
+                                            );
                                         });
-                                        let bw = ui.available_width().max(120.0);
+                                        let bw = ui.available_width().max(100.0);
                                         let (irect, _) = ui.allocate_exact_size(
-                                            egui::vec2(bw, 6.0),
+                                            egui::vec2(bw, 5.0),
                                             egui::Sense::hover(),
                                         );
                                         theme::paint_storage_bar(ui.painter(), irect, iratio, &pal);
@@ -15255,40 +15472,82 @@ impl RustFmApp {
                                 });
 
                                 // 3. Device & Mount Details Card
-                                theme::m3_card_frame(&pal).show(ui, |ui| {
-                                    ui.set_width(ui.available_width().max(220.0));
+                                drv_section_frame(&pal).show(ui, |ui| {
+                                    ui.set_width(card_inner_w);
+                                    ui.set_max_width(card_inner_w);
                                     ui.label(
-                                        egui::RichText::new("Device & Mount Details")
-                                            .font(theme::semibold_font(12.5))
+                                        egui::RichText::new("Device & Mount")
+                                            .font(theme::semibold_font(12.0))
                                             .color(pal.text_muted),
                                     );
-                                    ui.add_space(6.0);
+                                    ui.add_space(4.0);
                                     egui::Grid::new(("drive_details_grid", win.id))
                                         .num_columns(2)
-                                        .spacing([14.0, 6.0])
+                                        .spacing([12.0, 5.0])
+                                        .min_col_width(76.0)
                                         .show(ui, |ui| {
-                                            ui.weak("Device Node:");
-                                            ui.monospace(if drive.device.is_empty() {
+                                            ui.weak("Device");
+                                            let dev_s = if drive.device.is_empty() {
                                                 "—"
                                             } else {
                                                 drive.device.as_str()
-                                            });
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(dev_s)
+                                                        .monospace()
+                                                        .size(11.0),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(dev_s);
                                             ui.end_row();
 
-                                            ui.weak("Mount Point:");
+                                            ui.weak("Mount");
                                             if let Some(mp) = &drive.mount_point {
-                                                ui.horizontal(|ui| {
-                                                    ui.monospace(mp.display().to_string());
-                                                    if ui.small_button("Copy").clicked() {
-                                                        ctx.copy_text(mp.display().to_string());
-                                                    }
-                                                });
+                                                let mp_s = mp.display().to_string();
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(val_col_w, 22.0),
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.set_max_width(val_col_w);
+                                                        if compact_icon_button(
+                                                            ui,
+                                                            UiIcon::Copy,
+                                                            pal.text_primary,
+                                                            &pal,
+                                                        )
+                                                        .on_hover_text("Copy mount point")
+                                                        .clicked()
+                                                        {
+                                                            ctx.copy_text(mp_s.clone());
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(&mp_s)
+                                                                            .monospace()
+                                                                            .size(11.0),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                                .on_hover_text(&mp_s);
+                                                            },
+                                                        );
+                                                    },
+                                                );
                                             } else {
                                                 ui.weak("Not mounted");
                                             }
                                             ui.end_row();
 
-                                            ui.weak("Filesystem:");
+                                            ui.weak("Filesystem");
                                             ui.label(if drive.fs_type.is_empty() {
                                                 "Unknown"
                                             } else {
@@ -15297,40 +15556,101 @@ impl RustFmApp {
                                             ui.end_row();
 
                                             if let Some(uri) = &drive.gvfs_uri {
-                                                ui.weak("Device URI:");
-                                                ui.horizontal(|ui| {
-                                                    ui.monospace(uri);
-                                                    if ui.small_button("Copy").clicked() {
-                                                        ctx.copy_text(uri.clone());
-                                                    }
-                                                });
+                                                ui.weak("URI");
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(val_col_w, 22.0),
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.set_max_width(val_col_w);
+                                                        if compact_icon_button(
+                                                            ui,
+                                                            UiIcon::Copy,
+                                                            pal.text_primary,
+                                                            &pal,
+                                                        )
+                                                        .on_hover_text("Copy URI")
+                                                        .clicked()
+                                                        {
+                                                            ctx.copy_text(uri.clone());
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(uri)
+                                                                            .monospace()
+                                                                            .size(11.0),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                                .on_hover_text(uri);
+                                                            },
+                                                        );
+                                                    },
+                                                );
                                                 ui.end_row();
                                             }
 
                                             if let Some(model) = &drive.model {
-                                                ui.weak("Hardware Model:");
-                                                ui.label(model);
+                                                ui.weak("Model");
+                                                ui.add(egui::Label::new(model).truncate())
+                                                    .on_hover_text(model);
                                                 ui.end_row();
                                             }
 
                                             if let Some(uuid) = &drive.uuid {
-                                                ui.weak("UUID:");
-                                                ui.horizontal(|ui| {
-                                                    ui.monospace(uuid);
-                                                    if ui.small_button("Copy").clicked() {
-                                                        ctx.copy_text(uuid.clone());
-                                                    }
-                                                });
+                                                ui.weak("UUID");
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(val_col_w, 22.0),
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.set_max_width(val_col_w);
+                                                        if compact_icon_button(
+                                                            ui,
+                                                            UiIcon::Copy,
+                                                            pal.text_primary,
+                                                            &pal,
+                                                        )
+                                                        .on_hover_text("Copy UUID")
+                                                        .clicked()
+                                                        {
+                                                            ctx.copy_text(uuid.clone());
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(uuid)
+                                                                            .monospace()
+                                                                            .size(11.0),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                                .on_hover_text(uuid);
+                                                            },
+                                                        );
+                                                    },
+                                                );
                                                 ui.end_row();
                                             }
 
                                             if !drive.mount_options.is_empty() {
-                                                ui.weak("Mount Options:");
+                                                ui.weak("Options");
                                                 ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(&drive.mount_options)
                                                             .monospace()
-                                                            .size(11.0)
+                                                            .size(10.5)
                                                             .color(pal.text_muted),
                                                     )
                                                     .truncate(),
@@ -15342,29 +15662,45 @@ impl RustFmApp {
                                 });
                             });
 
-                        // Footer
-                        ui.horizontal(|ui| {
-                            if let Some(mp) = &drive.mount_point
-                                && ui
-                                    .add(
-                                        egui::Button::new("Open Mount")
-                                            .fill(pal.primary_container)
-                                            .corner_radius(10.0),
+                        // 3. Pinned Clean Footer
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.separator();
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(content_w, 26.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if let Some(mp) = &drive.mount_point
+                                    && icon_label_toggle_button(
+                                        ui,
+                                        true,
+                                        UiIcon::OpenFile,
+                                        "Open Mount",
+                                        &pal,
                                     )
                                     .clicked()
-                            {
-                                actions.push(ModalAction::JumpToSearchHit(mp.clone()));
-                                close_this = true;
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Close").clicked() {
-                                        close_this = true;
-                                    }
-                                },
-                            );
-                        });
+                                {
+                                    actions.push(ModalAction::JumpToSearchHit(mp.clone()));
+                                    close_this = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Close").size(12.5),
+                                                )
+                                                .fill(pal.surface_high)
+                                                .corner_radius(9.0),
+                                            )
+                                            .clicked()
+                                        {
+                                            close_this = true;
+                                        }
+                                    },
+                                );
+                            },
+                        );
                     });
                 }
                 FloatingKind::BulkRename {
@@ -27045,7 +27381,7 @@ mod tests {
         assert!(shapes_contain_substring(&gen_shapes, "Details"));
         assert!(shapes_contain_substring(&gen_shapes, "Permissions"));
         assert!(shapes_contain_substring(&gen_shapes, "Checksums"));
-        assert!(shapes_contain_substring(&gen_shapes, "Storage & Filesystem"));
+        assert!(shapes_contain_substring(&gen_shapes, "Storage"));
 
         // Switch to Details tab -> verify image dimensions, aspect ratio, format
         click_button_by_label(&ctx, &mut app, "Details", 1280.0, 800.0);
@@ -27100,11 +27436,12 @@ mod tests {
         });
         run_frame(&ctx, &mut app, 1280.0, 800.0);
         let drv_shapes = run_frame_shapes(&ctx, &mut app, 1280.0, 800.0);
-        assert!(shapes_contain_substring(&drv_shapes, "Disk Info — Root (/)"));
+        assert!(shapes_contain_substring(&drv_shapes, "Disk Info"));
+        assert!(shapes_contain_substring(&drv_shapes, "Root (/)"));
         assert!(shapes_contain_substring(&drv_shapes, "Samsung SSD 980 PRO"));
-        assert!(shapes_contain_substring(&drv_shapes, "Inode Usage:"));
-        assert!(shapes_contain_substring(&drv_shapes, "Mount Options:"));
-        assert!(shapes_contain_substring(&drv_shapes, "abcd-1234-ef56"));
+        assert!(shapes_contain_substring(&drv_shapes, "Inodes"));
+        assert!(shapes_contain_substring(&drv_shapes, "Device & Mount"));
+        assert!(shapes_contain_substring(&drv_shapes, "/dev/nvme0n1p2"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -28224,6 +28561,133 @@ mod tests {
         assert!(
             !last.contains("….") && !last.contains("..."),
             "Grid middle-ellipsis must never produce four-dot `….` or ASCII `...`, got {lines:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn properties_dialog_is_compact_and_resizes_smoothly_both_smaller_and_larger() {
+        let dir = std::env::temp_dir().join(format!(
+            "rfm_props_resize_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let deep = dir.join("nested_workspace_folder_with_very_long_directory_name_segment");
+        fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("very_long_modern_properties_test_document_2027_final_revision.txt");
+        fs::write(&file, "hello modern properties resize check\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, deep.clone());
+        let (w, h) = (1280.0, 800.0);
+        run_frame(&ctx, &mut app, w, h);
+
+        let entry = app
+            .tab()
+            .entries
+            .iter()
+            .find(|e| e.path == file)
+            .cloned()
+            .expect("test file should be listed");
+        app.open_properties_for(entry);
+        run_frame(&ctx, &mut app, w, h);
+        run_frame(&ctx, &mut app, w, h);
+
+        let win_id = egui::Id::NULL.with(("mdi_win", app.floating_windows[0].id));
+        let initial_rect = ctx
+            .memory(|m| m.area_rect(win_id))
+            .expect("Properties window area rect must exist");
+        assert!(
+            initial_rect.width() <= 470.0 && initial_rect.height() <= 560.0,
+            "Properties default size must stay compact (got {}x{})",
+            initial_rect.width(),
+            initial_rect.height()
+        );
+
+        // Verify zero runaway auto-expansion across idle frames.
+        for _ in 0..8 {
+            run_frame(&ctx, &mut app, w, h);
+        }
+        let settled_rect = ctx
+            .memory(|m| m.area_rect(win_id))
+            .expect("Properties rect after idle frames");
+        assert!(
+            (settled_rect.width() - initial_rect.width()).abs() < 1.0
+                && (settled_rect.height() - initial_rect.height()).abs() < 1.0,
+            "Properties must NOT runaway-expand on idle frames: initial={:?}, settled={:?}",
+            initial_rect.size(),
+            settled_rect.size()
+        );
+
+        // Simulate dragging the bottom-right resize corner inward to shrink smoothly.
+        let corner = settled_rect.right_bottom();
+        let target_small = egui::pos2(settled_rect.left() + 365.0, settled_rect.top() + 360.0);
+        let drag_to = |ctx: &egui::Context, app: &mut RustFmApp, from: egui::Pos2, to: egui::Pos2| {
+            let mut send_ev = |events: Vec<egui::Event>| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(w, h),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.render_app_ui(ui),
+                );
+                out.textures_delta.clear();
+            };
+            send_ev(vec![egui::Event::PointerMoved(from)]);
+            send_ev(vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            for step in 1..=4 {
+                let t = step as f32 / 4.0;
+                let p = egui::pos2(
+                    from.x + (to.x - from.x) * t,
+                    from.y + (to.y - from.y) * t,
+                );
+                send_ev(vec![egui::Event::PointerMoved(p)]);
+            }
+            send_ev(vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            run_frame(ctx, app, w, h);
+        };
+
+        drag_to(&ctx, &mut app, corner, target_small);
+        let shrunk_rect = ctx
+            .memory(|m| m.area_rect(win_id))
+            .expect("Properties rect after shrink");
+        assert!(
+            shrunk_rect.width() < initial_rect.width() - 20.0
+                && shrunk_rect.height() < initial_rect.height() - 60.0,
+            "Properties must shrink smoothly without fighting back: initial={:?}, shrunk={:?}",
+            initial_rect.size(),
+            shrunk_rect.size()
+        );
+
+        // Simulate dragging outward to expand smoothly.
+        let corner_small = shrunk_rect.right_bottom();
+        let target_large = egui::pos2(shrunk_rect.left() + 560.0, shrunk_rect.top() + 620.0);
+        drag_to(&ctx, &mut app, corner_small, target_large);
+        let grown_rect = ctx
+            .memory(|m| m.area_rect(win_id))
+            .expect("Properties rect after grow");
+        assert!(
+            grown_rect.width() > 520.0 && grown_rect.height() > 580.0,
+            "Properties must expand smoothly: grown={:?}",
+            grown_rect.size()
         );
 
         let _ = fs::remove_dir_all(&dir);
