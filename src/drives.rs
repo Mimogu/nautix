@@ -1093,6 +1093,37 @@ pub struct UsbDeviceHolder {
 }
 
 impl UsbDeviceHolder {
+    /// Returns true for GVFS mount helpers that may briefly hold the USB fd while
+    /// tearing down after a failed `gio mount` attempt (never a user app to close).
+    pub fn is_transient_gvfs_daemon(&self) -> bool {
+        let comm_lower = self.comm.to_ascii_lowercase();
+        let cmd_lower = self.cmdline.to_ascii_lowercase();
+        comm_lower.starts_with("gvfsd-mtp")
+            || comm_lower.starts_with("gvfsd-gphoto2")
+            || comm_lower.starts_with("gvfsd-afc")
+            || comm_lower.starts_with("gvfs-mtp-volume")
+            || comm_lower.starts_with("gvfs-gphoto2-vo")
+            || comm_lower.starts_with("gvfs-afc-volume")
+            || cmd_lower.contains("/gvfsd-mtp")
+            || cmd_lower.contains("/gvfsd-gphoto2")
+            || cmd_lower.contains("/gvfsd-afc")
+    }
+
+    /// Returns true for KDE's `kiod6` / `kiod5` daemon hosting `org.kde.kmtpd5`.
+    pub fn is_kde_kiod(&self) -> bool {
+        let comm_lower = self.comm.to_ascii_lowercase();
+        let cmd_lower = self.cmdline.to_ascii_lowercase();
+        comm_lower.starts_with("kiod") || cmd_lower.contains("/kiod")
+    }
+
+    /// Returns true for Wine's `winedevice.exe` (`winebus.sys`), which passively keeps
+    /// `/dev/bus/usb/*` fds open for HID/gamepad enumeration without claiming MTP interface 0.
+    pub fn is_passive_usb_scanner(&self) -> bool {
+        let comm_lower = self.comm.to_ascii_lowercase();
+        let cmd_lower = self.cmdline.to_ascii_lowercase();
+        comm_lower == "winedevice.exe" || cmd_lower.contains("winedevice.exe")
+    }
+
     pub fn display_label(&self) -> String {
         let comm_lower = self.comm.to_ascii_lowercase();
         let cmd_lower = self.cmdline.to_ascii_lowercase();
@@ -1112,6 +1143,61 @@ impl UsbDeviceHolder {
             format!("{} (PID {})", self.comm, self.pid)
         }
     }
+}
+
+/// Returns true if an active KDE KIO MTP worker (`kioworker ... mtp.so`) is currently running
+/// (indicating Dolphin or a KDE app is actively browsing/transferring files on the phone).
+fn has_active_kde_mtp_worker_in(proc_root: &Path) -> bool {
+    let Ok(proc_entries) = std::fs::read_dir(proc_root) else {
+        return false;
+    };
+    for entry in proc_entries.flatten() {
+        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name_str.parse::<u32>().is_err() {
+            continue;
+        }
+        let pid_dir = entry.path();
+        let comm = std::fs::read_to_string(pid_dir.join("comm"))
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if comm != "kioworker" && comm != "kioslave5" {
+            continue;
+        }
+        let cmdline = std::fs::read(pid_dir.join("cmdline"))
+            .ok()
+            .map(|bytes| {
+                String::from_utf8_lossy(&bytes)
+                    .replace('\0', " ")
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        if cmdline.contains("mtp") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Gracefully asks KDE's D-Bus-activated `org.kde.kmtpd5` daemon (`kiod6`) to quit so it
+/// releases its idle exclusive `libusb_claim_interface(0)` lock on MTP devices.
+/// D-Bus automatically reactivates `kiod6` on demand if Dolphin ever needs it again.
+fn release_idle_kde_kmtp(busctl_bin: &OsStr) -> bool {
+    let mut cmd = Command::new(busctl_bin);
+    cmd.env("LC_ALL", "C").args([
+        "--user",
+        "call",
+        "org.kde.kmtpd5",
+        "/MainApplication",
+        "org.qtproject.Qt.QCoreApplication",
+        "quit",
+    ]);
+    matches!(
+        run_command_with_timeout(cmd, Duration::from_secs(2)),
+        Ok(out) if out.status.success()
+    )
 }
 
 /// Scans `/proc/<pid>/fd` for processes holding an open file descriptor to `usb_device`
@@ -1198,12 +1284,15 @@ pub fn find_usb_device_holders_in(
             })
             .unwrap_or_default();
 
-        holders.push(UsbDeviceHolder {
+        let holder = UsbDeviceHolder {
             pid,
             comm,
             cmdline,
             device_path,
-        });
+        };
+        if !holder.is_transient_gvfs_daemon() {
+            holders.push(holder);
+        }
     }
 
     holders.sort_by_key(|h| h.pid);
@@ -1787,10 +1876,19 @@ pub fn translate_portable_mount_error_with_context(
         );
     }
 
-    if !holders.is_empty() {
-        let holder_list = holders
+    let non_gvfs: Vec<&UsbDeviceHolder> = holders
+        .iter()
+        .filter(|h| !h.is_transient_gvfs_daemon())
+        .collect();
+    let active_holders: Vec<&UsbDeviceHolder> = non_gvfs
+        .iter()
+        .copied()
+        .filter(|h| !h.is_passive_usb_scanner())
+        .collect();
+    if !active_holders.is_empty() {
+        let holder_list = active_holders
             .iter()
-            .map(UsbDeviceHolder::display_label)
+            .map(|h| h.display_label())
             .collect::<Vec<_>>()
             .join(", ");
         return format!(
@@ -1872,6 +1970,7 @@ fn mount_gvfs_portable(
     let env_warn = gvfs_environment_warning();
     mount_gvfs_portable_with(
         OsStr::new("gio"),
+        Some(OsStr::new("busctl")),
         uri,
         cached,
         gvfs_dir,
@@ -1887,6 +1986,7 @@ fn mount_gvfs_portable(
 #[allow(clippy::too_many_arguments)]
 fn mount_gvfs_portable_with(
     gio_bin: &OsStr,
+    busctl_bin: Option<&OsStr>,
     uri: &str,
     cached: Option<&DriveEntry>,
     gvfs_dir: Option<&Path>,
@@ -1940,42 +2040,108 @@ fn mount_gvfs_portable_with(
         ));
     }
 
-    let mut cmd = Command::new(gio_bin);
-    cmd.env("LC_ALL", "C").args(["mount", "--", uri]);
-    let output = run_command_with_timeout(cmd, Duration::from_secs(12)).map_err(|e| {
+    let run_gio_mount = || {
+        let mut cmd = Command::new(gio_bin);
+        cmd.env("LC_ALL", "C").args(["mount", "--", uri]);
+        run_command_with_timeout(cmd, Duration::from_secs(12))
+    };
+
+    let mut output = run_gio_mount().map_err(|e| {
         let holders = unix_device
             .map(|dev| find_usb_device_holders_in(proc_root, dev, false))
             .unwrap_or_default();
         translate_portable_mount_error_with_context(&label, uri, &e, &holders, None, None)
     })?;
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let combined = format!("{stderr} {stdout}");
+    let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut combined = format!("{stderr} {stdout}");
     if !output.status.success() && !combined.to_ascii_lowercase().contains("already mounted") {
         let detail = if !stderr.trim().is_empty() {
             stderr.trim()
         } else {
             stdout.trim()
         };
-        let lookup_usb = unix_device
-            .map(str::to_owned)
-            .or_else(|| {
-                parse_usb_bus_dev_from_str(detail)
-                    .map(|(b, d)| format!("/dev/bus/usb/{b}/{d}"))
-            });
-        let holders = lookup_usb
+        let lookup_usb = unix_device.map(str::to_owned).or_else(|| {
+            parse_usb_bus_dev_from_str(detail).map(|(b, d)| format!("/dev/bus/usb/{b}/{d}"))
+        });
+        let mut holders = lookup_usb
             .as_deref()
             .map(|dev| find_usb_device_holders_in(proc_root, dev, false))
             .unwrap_or_default();
-        return Err(translate_portable_mount_error_with_context(
-            &label,
-            uri,
-            detail,
-            &holders,
-            None,
-            None,
-        ));
+
+        // If the ONLY active USB claimant is KDE's idle `kiod6` (`org.kde.kmtpd5`) daemon
+        // and no `kioworker ... mtp` transfer is active, gracefully ask `org.kde.kmtpd5` to
+        // quit (D-Bus auto-reactivates it on demand for Dolphin) and retry `gio mount` once.
+        let active_holders: Vec<&UsbDeviceHolder> = holders
+            .iter()
+            .filter(|h| !h.is_passive_usb_scanner())
+            .collect();
+        let can_release_idle_kmtp = busctl_bin.is_some()
+            && (uri.to_ascii_lowercase().starts_with("mtp://")
+                || uri.to_ascii_lowercase().starts_with("gphoto2://"))
+            && !active_holders.is_empty()
+            && active_holders.iter().all(|h| h.is_kde_kiod())
+            && !has_active_kde_mtp_worker_in(proc_root);
+
+        if can_release_idle_kmtp
+            && let Some(busctl) = busctl_bin
+            && release_idle_kde_kmtp(busctl)
+        {
+            if let Some(dev) = lookup_usb.as_deref() {
+                let wait_steps = if poll_delay.is_zero() { 2 } else { 12 };
+                for _ in 0..wait_steps {
+                    let remaining = find_usb_device_holders_in(proc_root, dev, false);
+                    if !remaining.iter().any(UsbDeviceHolder::is_kde_kiod) {
+                        break;
+                    }
+                    if !poll_delay.is_zero() {
+                        thread::sleep(poll_delay);
+                    }
+                }
+            }
+            output = run_gio_mount().map_err(|e| {
+                let post_holders = lookup_usb
+                    .as_deref()
+                    .map(|dev| find_usb_device_holders_in(proc_root, dev, false))
+                    .unwrap_or_default();
+                translate_portable_mount_error_with_context(
+                    &label,
+                    uri,
+                    &e,
+                    &post_holders,
+                    None,
+                    None,
+                )
+            })?;
+            stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            combined = format!("{stderr} {stdout}");
+            if !output.status.success()
+                && !combined.to_ascii_lowercase().contains("already mounted")
+            {
+                holders = lookup_usb
+                    .as_deref()
+                    .map(|dev| find_usb_device_holders_in(proc_root, dev, false))
+                    .unwrap_or_default();
+            }
+        }
+
+        if !output.status.success() && !combined.to_ascii_lowercase().contains("already mounted") {
+            let final_detail = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            return Err(translate_portable_mount_error_with_context(
+                &label,
+                uri,
+                final_detail,
+                &holders,
+                None,
+                None,
+            ));
+        }
     }
 
     // Poll briefly while gvfsd-fuse exposes the newly mounted directory under $XDG_RUNTIME_DIR/gvfs.
@@ -3721,9 +3887,10 @@ Volume(1): iPhone
              exit 2\n",
         );
 
-        // With busy holders present -> reports kiod6 & Wine instead of misleading "unlock phone".
+        // With busy holders present -> reports active kiod6 holder (without falsely blaming passive winedevice.exe).
         let err_busy = mount_gvfs_portable_with(
             fake_gio.as_os_str(),
+            None,
             "mtp://SAMSUNG_M34/",
             None,
             Some(&fake_gvfs),
@@ -3738,8 +3905,8 @@ Volume(1): iPhone
         assert!(err_busy.contains("busy"), "expected busy error, got: {err_busy}");
         assert!(err_busy.contains("kiod6"), "expected kiod6 holder, got: {err_busy}");
         assert!(
-            err_busy.contains("winedevice.exe"),
-            "expected winedevice.exe holder, got: {err_busy}"
+            !err_busy.contains("winedevice.exe"),
+            "passive winedevice.exe should not be blamed when active kiod6 holds MTP, got: {err_busy}"
         );
         assert!(!err_busy.contains("unlock your phone"));
 
@@ -3748,6 +3915,7 @@ Volume(1): iPhone
         std::fs::create_dir_all(&empty_proc).unwrap();
         let err_locked = mount_gvfs_portable_with(
             fake_gio.as_os_str(),
+            None,
             "mtp://SAMSUNG_M34/",
             None,
             Some(&fake_gvfs),
@@ -3785,6 +3953,7 @@ Volume(1): iPhone
         // 1. Missing gvfs-afc backend check.
         let err_afc = mount_gvfs_portable_with(
             fake_gio_ok.as_os_str(),
+            None,
             "afc://00008110-1234/",
             None,
             Some(&fake_gvfs),
@@ -3810,6 +3979,7 @@ Volume(1): iPhone
 
         let err_env = mount_gvfs_portable_with(
             fake_gio_ok.as_os_str(),
+            None,
             "mtp://Pixel_8/",
             None,
             Some(&fake_gvfs),
@@ -3826,6 +3996,7 @@ Volume(1): iPhone
         // 3. `gio mount` succeeds but FUSE folder never appears -> cites actual gvfs path (not hardcoded `/run/user/gvfs`).
         let err_no_fuse = mount_gvfs_portable_with(
             fake_gio_ok.as_os_str(),
+            None,
             "mtp://Pixel_8/",
             None,
             Some(&fake_gvfs),
@@ -4112,5 +4283,156 @@ Volume(1): SAMSUNG Android
             MAX_CMD_OUTPUT_BYTES,
             "stdout capture must be capped at MAX_CMD_OUTPUT_BYTES"
         );
+    }
+
+    #[test]
+    fn auto_releases_idle_kde_kmtp_and_filters_transient_gvfsd_and_passive_wine() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_test_dir("auto-release-kmtp");
+        let fake_proc = root.join("proc");
+        let fake_gvfs = root.join("gvfs");
+        let fake_mounts = root.join("mounts");
+        std::fs::create_dir_all(&fake_proc).unwrap();
+        std::fs::create_dir_all(&fake_gvfs).unwrap();
+        std::fs::create_dir_all(&fake_mounts).unwrap();
+        std::fs::write(fake_mounts.join("mtp.mount"), "[Mount]\nType=mtp\n").unwrap();
+
+        let make_proc = |pid: &str, comm: &str, cmdline: &[u8], usb_fd: Option<&str>| {
+            let pdir = fake_proc.join(pid);
+            let fddir = pdir.join("fd");
+            std::fs::create_dir_all(&fddir).unwrap();
+            std::fs::write(pdir.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(pdir.join("cmdline"), cmdline).unwrap();
+            if let Some(target) = usb_fd {
+                symlink(target, fddir.join("31")).unwrap();
+            }
+        };
+
+        // Populate kiod6 (active lock), winedevice.exe (passive scanner), and transient gvfsd-mtp.
+        make_proc("2829038", "kiod6", b"/usr/lib/kf6/kiod6\0", Some("/dev/bus/usb/001/018"));
+        make_proc(
+            "3129216",
+            "winedevice.exe",
+            b"C:\\windows\\system32\\winedevice.exe\0",
+            Some("/dev/bus/usb/001/018"),
+        );
+        make_proc(
+            "3308680",
+            "gvfsd-mtp",
+            b"/usr/lib/gvfsd-mtp --spawner :1.5\0",
+            Some("/dev/bus/usb/001/018"),
+        );
+
+        // 1. Transient gvfsd-mtp must be excluded from holder detection.
+        let holders = find_usb_device_holders_in(&fake_proc, "/dev/bus/usb/001/018", true);
+        assert!(
+            !holders.iter().any(|h| h.comm == "gvfsd-mtp"),
+            "transient gvfsd-mtp must not be reported as a blocking user app"
+        );
+        assert!(holders.iter().any(|h| h.comm == "kiod6"));
+
+        let busctl_log = root.join("busctl.log");
+        let fake_busctl = root.join("fake-busctl");
+        write_executable_script(
+            &fake_busctl,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nrm -rf '{}'\nexit 0\n",
+                busctl_log.display(),
+                fake_proc.join("2829038").display()
+            ),
+        );
+
+        let fake_gio = root.join("fake-gio");
+        write_executable_script(
+            &fake_gio,
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"mount\" ] && [ \"$2\" = \"-li\" ]; then\n\
+                   printf 'Volume(0): SAMSUNG Android\\n  ids:\\n   unix-device: /dev/bus/usb/001/018\\n  activation_root=mtp://SAMSUNG_M34/\\n'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ -d '{}' ]; then\n\
+                   echo \"gio: mtp://SAMSUNG_M34/: Unable to open MTP device '001,018'\" >&2\n\
+                   exit 2\n\
+                 fi\n\
+                 mkdir -p '{}'\n\
+                 exit 0\n",
+                fake_proc.join("2829038").display(),
+                fake_gvfs.join("mtp:host=SAMSUNG_M34").display()
+            ),
+        );
+
+        // 2. When an active `kioworker ... mtp.so` transfer is running, do NOT quit kiod6!
+        make_proc(
+            "3309000",
+            "kioworker",
+            b"/usr/lib/kf6/kioworker /usr/lib/qt6/plugins/kf6/kio/mtp.so mtp\0",
+            None,
+        );
+        let err_active = mount_gvfs_portable_with(
+            fake_gio.as_os_str(),
+            Some(fake_busctl.as_os_str()),
+            "mtp://SAMSUNG_M34/",
+            None,
+            Some(&fake_gvfs),
+            &fake_gvfs,
+            &fake_proc,
+            &fake_mounts,
+            None,
+            2,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(err_active.contains("kiod6"), "expected kiod6 busy error, got: {err_active}");
+        assert!(
+            !busctl_log.exists(),
+            "must NOT quit kiod6 while an active kioworker mtp transfer is running"
+        );
+
+        // 3. Remove active kioworker -> idle kiod6 is gracefully released even with winedevice.exe still open, and retry mounts cleanly!
+        std::fs::remove_dir_all(fake_proc.join("3309000")).unwrap();
+        let (mp, label) = mount_gvfs_portable_with(
+            fake_gio.as_os_str(),
+            Some(fake_busctl.as_os_str()),
+            "mtp://SAMSUNG_M34/",
+            None,
+            Some(&fake_gvfs),
+            &fake_gvfs,
+            &fake_proc,
+            &fake_mounts,
+            None,
+            2,
+            Duration::ZERO,
+        )
+        .expect("idle kiod6 should be released gracefully and retry should mount cleanly");
+        assert_eq!(label, "SAMSUNG Android");
+        assert_eq!(mp, fake_gvfs.join("mtp:host=SAMSUNG_M34"));
+        let logged = std::fs::read_to_string(&busctl_log).unwrap();
+        assert!(
+            logged.contains("--user call org.kde.kmtpd5 /MainApplication org.qtproject.Qt.QCoreApplication quit"),
+            "expected graceful org.kde.kmtpd5 quit call, got: {logged}"
+        );
+
+        // 4. Only passive winedevice.exe holding fd with no kiod6 -> unlock/MTP guidance, not Wine blame.
+        let wine_only_err = translate_portable_mount_error_with_context(
+            "SAMSUNG Android",
+            "mtp://SAMSUNG_M34/",
+            "Unable to open MTP device '001,018'",
+            &[UsbDeviceHolder {
+                pid: 3129216,
+                comm: "winedevice.exe".to_owned(),
+                cmdline: "C:\\windows\\system32\\winedevice.exe".to_owned(),
+                device_path: "/dev/bus/usb/001/018".to_owned(),
+            }],
+            None,
+            None,
+        );
+        assert!(
+            wine_only_err.contains("unlock your phone"),
+            "passive winedevice.exe alone should not mask locked-phone guidance: {wine_only_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
