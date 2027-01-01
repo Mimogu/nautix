@@ -1,6 +1,6 @@
 [package]
 name = "nautix"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Nautix — fast native Linux GUI file manager written in Rust with egui/eframe"
 
