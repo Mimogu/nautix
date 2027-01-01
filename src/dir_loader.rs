@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -430,9 +430,9 @@ impl SearchFacets {
     }
 }
 
-/// Bounded recursive filename + facet search inside `root`.
+/// Bounded recursive filename + facet search inside `root`, returning `(matches, truncated)`.
 /// Allows empty `query` when at least one facet filter is active.
-pub fn search_recursive_faceted(
+pub(crate) fn search_recursive_faceted_with_truncated(
     root: &Path,
     query: &str,
     include_hidden: bool,
@@ -440,25 +440,34 @@ pub fn search_recursive_faceted(
     facets: &SearchFacets,
     metadata_store: Option<&MetadataStore>,
     tag_store: Option<&TagStore>,
-) -> Vec<FileEntry> {
+) -> (Vec<FileEntry>, bool) {
     let q = query.trim().to_lowercase();
-    if q.is_empty() && facets.is_default() {
-        return Vec::new();
-    }
-    if max_results == 0 {
-        return Vec::new();
+    if (q.is_empty() && facets.is_default()) || max_results == 0 || fs_ops::is_pseudo_fs_path(root)
+    {
+        return (Vec::new(), false);
     }
 
     let root_is_gvfs = fs_ops::is_gvfs_path(root);
     let now = SystemTime::now();
     let mut results = Vec::new();
+    let mut truncated = false;
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+    if let Ok(root_meta) = fs::symlink_metadata(root)
+        && let Some(key) = fs_ops::dir_cycle_key(root, &root_meta)
+    {
+        visited_dirs.insert(key);
+    }
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
     const MAX_VISITED: usize = 25_000;
 
     while let Some(dir) = stack.pop() {
         if results.len() >= max_results || visited >= MAX_VISITED {
+            truncated = true;
             break;
+        }
+        if fs_ops::is_pseudo_fs_path(&dir) {
+            continue;
         }
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
@@ -466,26 +475,34 @@ pub fn search_recursive_faceted(
         for entry in rd.flatten() {
             visited += 1;
             if visited > MAX_VISITED || results.len() >= max_results {
+                truncated = true;
                 break;
             }
             let path = entry.path();
-            if !root_is_gvfs && fs_ops::is_gvfs_path(&path) {
+            if (!root_is_gvfs && fs_ops::is_gvfs_path(&path)) || fs_ops::is_pseudo_fs_path(&path) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !include_hidden && name.starts_with('.') {
+            if !include_hidden && fs_ops::is_hidden_entry(&name, None) {
                 continue;
             }
             let sym_meta = fs::symlink_metadata(&path).ok();
+            #[cfg(windows)]
+            if !include_hidden && fs_ops::is_hidden_entry(&name, sym_meta.as_ref()) {
+                continue;
+            }
             let is_symlink = sym_meta
                 .as_ref()
                 .is_some_and(|m| m.file_type().is_symlink());
+            let is_link_or_junction = sym_meta
+                .as_ref()
+                .is_some_and(fs_ops::is_symlink_or_junction);
             let meta = if is_symlink {
                 fs::metadata(&path).ok().or(sym_meta)
             } else {
                 sym_meta
             };
-            let (is_dir, size, modified, mode) = match meta {
+            let (is_dir, size, modified, mode) = match meta.as_ref() {
                 Some(m) => {
                     #[cfg(unix)]
                     let mode = m.permissions().mode();
@@ -500,7 +517,13 @@ pub fn search_recursive_faceted(
                 }
                 None => (false, 0, None, 0),
             };
-            if is_dir && !is_symlink {
+            if is_dir
+                && !is_link_or_junction
+                && meta
+                    .as_ref()
+                    .and_then(|m| fs_ops::dir_cycle_key(&path, m))
+                    .is_none_or(|k| visited_dirs.insert(k))
+            {
                 stack.push(path.clone());
             }
             if !q.is_empty() && !name.to_lowercase().contains(&q) {
@@ -520,7 +543,31 @@ pub fn search_recursive_faceted(
             }
         }
     }
-    results
+    (results, truncated)
+}
+
+/// Bounded recursive filename + facet search inside `root`.
+/// Allows empty `query` when at least one facet filter is active.
+#[cfg(test)]
+pub fn search_recursive_faceted(
+    root: &Path,
+    query: &str,
+    include_hidden: bool,
+    max_results: usize,
+    facets: &SearchFacets,
+    metadata_store: Option<&MetadataStore>,
+    tag_store: Option<&TagStore>,
+) -> Vec<FileEntry> {
+    search_recursive_faceted_with_truncated(
+        root,
+        query,
+        include_hidden,
+        max_results,
+        facets,
+        metadata_store,
+        tag_store,
+    )
+    .0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,6 +587,7 @@ pub struct SearchResult {
     pub generation: u64,
     pub query: String,
     pub output: SearchOutput,
+    pub truncated: bool,
 }
 
 struct SearchJob {
@@ -670,18 +718,18 @@ fn search_worker_loop(
             }
         };
 
-        let output = match job.mode {
+        let (output, truncated) = match job.mode {
             SearchMode::Filename => {
                 let effective_root = job.facets.resolve_root(&job.root);
-                let matches = if job.facets.is_default() {
-                    fs_ops::search_recursive(
+                let (matches, trunc) = if job.facets.is_default() {
+                    fs_ops::search_recursive_with_truncated(
                         &effective_root,
                         &job.query,
                         job.include_hidden,
                         job.max_results,
                     )
                 } else {
-                    search_recursive_faceted(
+                    search_recursive_faceted_with_truncated(
                         &effective_root,
                         &job.query,
                         job.include_hidden,
@@ -691,7 +739,7 @@ fn search_worker_loop(
                         job.tag_store.as_ref(),
                     )
                 };
-                SearchOutput::Filenames(matches)
+                (SearchOutput::Filenames(matches), trunc)
             }
             SearchMode::Content => {
                 let effective_root = job.facets.resolve_root(&job.root);
@@ -701,7 +749,8 @@ fn search_worker_loop(
                     job.include_hidden,
                     job.max_results,
                 );
-                SearchOutput::Contents(matches)
+                let trunc = matches.len() >= job.max_results;
+                (SearchOutput::Contents(matches), trunc)
             }
         };
 
@@ -717,6 +766,7 @@ fn search_worker_loop(
             generation: job.generation,
             query: job.query,
             output,
+            truncated,
         };
 
         if tx.send(res).is_err() {
@@ -729,7 +779,7 @@ fn search_worker_loop(
 /// Fast, naturally sorted list of subdirectories under `parent` (capped at `limit`)
 /// for breadcrumb sibling-folder dropdown menus.
 pub fn list_sibling_subdirs(parent: &Path, show_hidden: bool, limit: usize) -> Vec<(String, PathBuf)> {
-    if limit == 0 {
+    if limit == 0 || fs_ops::is_gvfs_path(parent) {
         return Vec::new();
     }
 
@@ -740,11 +790,18 @@ pub fn list_sibling_subdirs(parent: &Path, show_hidden: bool, limit: usize) -> V
     let mut dirs = Vec::new();
     for entry in read_dir.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !show_hidden && name.starts_with('.') {
+        if !show_hidden && fs_ops::is_hidden_entry(&name, None) {
+            continue;
+        }
+        #[cfg(windows)]
+        if !show_hidden && fs_ops::is_hidden_entry(&name, entry.metadata().ok().as_ref()) {
             continue;
         }
 
         let path = entry.path();
+        if fs_ops::is_gvfs_path(&path) {
+            continue;
+        }
         let is_dir = match entry.file_type() {
             Ok(ft) if ft.is_dir() => true,
             Ok(ft) if ft.is_symlink() => fs::metadata(&path).is_ok_and(|m| m.is_dir()),
@@ -1046,6 +1103,91 @@ mod tests {
         miss_facets.tag = Some("NonExistent".to_owned());
         let miss = search_recursive_faceted(&dir, "", false, 50, &miss_facets, Some(&meta), Some(&tags));
         assert!(miss.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_sibling_subdirs_and_search_skip_gvfs_and_symlink_cycles() {
+        assert!(list_sibling_subdirs(Path::new("/run/user/1000/gvfs/mtp:host=x"), false, 10).is_empty());
+        let dir = unique_temp_dir("cycle_guard");
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("target_item.txt"), b"found").unwrap();
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&dir, sub.join("loop_back"));
+        let hits = search_recursive_faceted(
+            &dir,
+            "target_item",
+            false,
+            20,
+            &SearchFacets::default(),
+            None,
+            None,
+        );
+        assert_eq!(hits.len(), 1);
+        let fs_hits = fs_ops::search_recursive(&dir, "target_item", false, 20);
+        assert_eq!(fs_hits.len(), 1);
+        assert!(fs_ops::search_recursive(Path::new("/run/user/1000/gvfs/sftp:host=x"), "a", false, 10).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_faceted_and_worker_report_truncation_and_skip_pseudo_fs() {
+        #[cfg(unix)]
+        {
+            let (proc_hits, proc_trunc) = search_recursive_faceted_with_truncated(
+                Path::new("/proc"),
+                "stat",
+                false,
+                10,
+                &SearchFacets::default(),
+                None,
+                None,
+            );
+            assert!(proc_hits.is_empty());
+            assert!(!proc_trunc);
+        }
+
+        let dir = unique_temp_dir("faceted_trunc");
+        for i in 0..4 {
+            fs::write(dir.join(format!("item_{i}.txt")), b"data").unwrap();
+        }
+        let (capped, truncated) = search_recursive_faceted_with_truncated(
+            &dir,
+            "item_",
+            false,
+            2,
+            &SearchFacets::default(),
+            None,
+            None,
+        );
+        assert_eq!(capped.len(), 2);
+        assert!(truncated, "exceeding max_results must report truncated=true");
+
+        let worker = SearchWorker::spawn(egui::Context::default());
+        worker.search_faceted(
+            1,
+            dir.clone(),
+            "item_".to_owned(),
+            SearchMode::Filename,
+            false,
+            2,
+            SearchFacets::default(),
+            None,
+            None,
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut res = None;
+        while Instant::now() < deadline {
+            if let Some(r) = worker.poll() {
+                res = Some(r);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let res = res.expect("search worker did not return result");
+        assert!(res.truncated, "SearchResult.truncated must be true when capped");
 
         let _ = fs::remove_dir_all(&dir);
     }

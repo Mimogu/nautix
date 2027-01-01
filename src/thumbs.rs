@@ -62,7 +62,9 @@ fn decode_image_file_limited(path: &Path) -> Result<image::DynamicImage, image::
 /// Formats a filesystem path as a literal `file:<canonical_path>` argument for `ffmpeg`,
 /// `ffprobe`, and `ffmpegthumbnailer`, neutralizing `-`-prefixed and `proto:` filenames.
 pub(crate) fn ffmpeg_file_input(path: &Path) -> OsString {
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon = crate::fs_ops::strip_windows_verbatim_path(
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+    );
     let mut arg = OsString::from("file:");
     arg.push(canon.as_os_str());
     arg
@@ -799,7 +801,14 @@ pub fn extract_audio_cover(path: &Path, max_dim: u32) -> Option<image::RgbaImage
 
 fn extract_audio_cover_uncached(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-v", "error", "-nostdin", "-i"])
+    cmd.args([
+        "-v",
+        "error",
+        "-nostdin",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+    ])
         .arg(ffmpeg_file_input(path))
         .args([
             "-an",
@@ -876,10 +885,31 @@ pub fn extract_svg_image(path: &Path, max_dim: u32) -> Option<image::RgbaImage> 
     Some(resized.to_rgba8())
 }
 
+enum VideoFrameAttempt {
+    Frame(image::RgbaImage),
+    EmptyOutput,
+    FailedOrTimedOut,
+}
+
+fn resolve_video_frame_with_fallback(
+    primary: VideoFrameAttempt,
+    fallback: impl FnOnce() -> VideoFrameAttempt,
+) -> Option<image::RgbaImage> {
+    match primary {
+        VideoFrameAttempt::Frame(img) => Some(img),
+        VideoFrameAttempt::EmptyOutput => match fallback() {
+            VideoFrameAttempt::Frame(img) => Some(img),
+            VideoFrameAttempt::EmptyOutput | VideoFrameAttempt::FailedOrTimedOut => None,
+        },
+        VideoFrameAttempt::FailedOrTimedOut => None,
+    }
+}
+
 /// Extracts a single representative video frame scaled to fit within `max_dim x max_dim`.
 ///
 /// Uses `ffmpegthumbnailer` as the fast primary backend, falling back to `ffmpeg`
-/// (at 1s, then 0s for sub-second clips) if `ffmpegthumbnailer` is unavailable or fails.
+/// (at 1s, and only retrying at 0s if `ffmpeg` exited cleanly with empty output from
+/// seeking past EOF — never doubling a timeout or decode failure).
 pub fn extract_video_frame(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
     if !is_local_regular_file(path) {
         return None;
@@ -887,8 +917,10 @@ pub fn extract_video_frame(path: &Path, max_dim: u32) -> Option<image::RgbaImage
     if let Some(img) = extract_video_frame_ffmpegthumbnailer(path, max_dim) {
         return Some(img);
     }
-    extract_video_frame_ffmpeg(path, max_dim, "1")
-        .or_else(|| extract_video_frame_ffmpeg(path, max_dim, "0"))
+    resolve_video_frame_with_fallback(
+        extract_video_frame_ffmpeg(path, max_dim, "1"),
+        || extract_video_frame_ffmpeg(path, max_dim, "0"),
+    )
 }
 
 fn extract_video_frame_ffmpegthumbnailer(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
@@ -929,7 +961,7 @@ fn extract_video_frame_ffmpeg(
     path: &Path,
     max_dim: u32,
     seek_secs: &str,
-) -> Option<image::RgbaImage> {
+) -> VideoFrameAttempt {
     let scale_filter = format!(
         "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
     );
@@ -937,6 +969,8 @@ fn extract_video_frame_ffmpeg(
     cmd.arg("-nostdin")
         .arg("-v")
         .arg("error")
+        .arg("-protocol_whitelist")
+        .arg("file")
         .arg("-ss")
         .arg(seek_secs)
         .arg("-i")
@@ -951,17 +985,23 @@ fn extract_video_frame_ffmpeg(
         .arg("png")
         .arg("pipe:1");
 
-    let bytes = run_output_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT, MAX_SUBPROCESS_IMAGE_BYTES)?;
+    let Some(bytes) =
+        run_output_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT, MAX_SUBPROCESS_IMAGE_BYTES)
+    else {
+        return VideoFrameAttempt::FailedOrTimedOut;
+    };
     if bytes.is_empty() {
-        return None;
+        return VideoFrameAttempt::EmptyOutput;
     }
-    let img = decode_image_from_memory_limited(&bytes).ok()?;
+    let Ok(img) = decode_image_from_memory_limited(&bytes) else {
+        return VideoFrameAttempt::FailedOrTimedOut;
+    };
     let resized = if img.width() > max_dim || img.height() > max_dim {
         img.thumbnail(max_dim, max_dim)
     } else {
         img
     };
-    Some(resized.to_rgba8())
+    VideoFrameAttempt::Frame(resized.to_rgba8())
 }
 
 /// Signed distance to an axis-aligned rounded rectangle (negative inside, positive outside).
@@ -1169,8 +1209,10 @@ fn render_folder_collage_icon_with_mode(
 
     // Prioritize fast in-process raster images (tier 0) before external-subprocess media
     // (tier 1) so folders full of corrupt/slow videos never starve valid images or stall workers.
+    // Inspect up to 500 entries so leading non-media files do not hide media tiles.
+    const MAX_COLLAGE_DIR_INSPECT: usize = 500;
     let mut candidates: Vec<(u8, String, PathBuf)> = Vec::new();
-    for entry in read_dir.take(40).flatten() {
+    for entry in read_dir.take(MAX_COLLAGE_DIR_INSPECT).flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -1408,6 +1450,8 @@ pub fn probe_video_duration(path: &Path) -> Option<String> {
     cmd.args([
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file",
         "-show_entries",
         "format=duration",
         "-of",
@@ -1463,8 +1507,14 @@ pub fn canonical_file_uri(path: &Path) -> String {
         std::borrow::Cow::Borrowed(path.as_os_str().as_bytes())
     };
     #[cfg(not(unix))]
-    let raw_bytes: std::borrow::Cow<'_, [u8]> =
-        std::borrow::Cow::Owned(path.to_string_lossy().replace('\\', "/").into_bytes());
+    let raw_bytes: std::borrow::Cow<'_, [u8]> = {
+        let raw = path.to_string_lossy();
+        #[cfg(windows)]
+        let cleaned = crate::fs_ops::strip_windows_verbatim_str(&raw);
+        #[cfg(not(windows))]
+        let cleaned = raw;
+        std::borrow::Cow::Owned(cleaned.replace('\\', "/").into_bytes())
+    };
     let bytes = raw_bytes.as_ref();
     let mut uri = String::with_capacity(7 + bytes.len() * 2);
     uri.push_str("file://");
@@ -1487,7 +1537,28 @@ fn canonical_uri_and_filename(path: &Path) -> (String, String) {
 }
 
 fn ensure_dir_0700(dir: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to use symlink as thumbnail cache directory",
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "thumbnail cache path is not a directory",
+            ));
+        }
+    }
     fs::create_dir_all(dir)?;
+    let post_meta = fs::symlink_metadata(dir)?;
+    if post_meta.file_type().is_symlink() || !post_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to use symlink as thumbnail cache directory",
+        ));
+    }
     #[cfg(unix)]
     {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
@@ -1498,7 +1569,12 @@ fn ensure_dir_0700(dir: &Path) -> std::io::Result<()> {
                 break;
             };
             if name == "fail" || name == "thumbnails" || name == FAIL_APP_DIR {
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                if let Ok(pm) = fs::symlink_metadata(parent)
+                    && !pm.file_type().is_symlink()
+                    && pm.is_dir()
+                {
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
                 if name == "thumbnails" || name == FAIL_APP_DIR {
                     break;
                 }
@@ -1733,8 +1809,8 @@ fn is_cache_fresh_chunks(
     expected_folder_collage: Option<bool>,
     expected_folder_color: Option<&str>,
 ) -> bool {
-    if let (Some(thumb_uri), Some(expected)) = (png_text_value(chunks, "Thumb::URI"), expected_uri)
-        && thumb_uri != expected
+    if let Some(expected) = expected_uri
+        && png_text_value(chunks, "Thumb::URI") != Some(expected)
     {
         return false;
     }
@@ -1752,8 +1828,10 @@ fn is_cache_fresh_chunks(
         return false;
     }
 
-    if let (Some(size_str), Some(expected_size)) = (png_text_value(chunks, "Thumb::Size"), src_size)
-    {
+    if let Some(expected_size) = src_size {
+        let Some(size_str) = png_text_value(chunks, "Thumb::Size") else {
+            return false;
+        };
         let Ok(thumb_size) = size_str.trim().parse::<u64>() else {
             return false;
         };
@@ -1762,23 +1840,21 @@ fn is_cache_fresh_chunks(
         }
     }
 
+    let Some(src_m) = src_modified else {
+        return false;
+    };
+
     if let Some(mtime_str) = png_text_value(chunks, "Thumb::MTime") {
         let Ok(thumb_secs) = mtime_str.trim().parse::<i64>() else {
             return false;
         };
-        return match src_modified {
-            Some(src_m) => thumb_secs == system_time_to_unix_secs(src_m),
-            None => true,
-        };
+        return thumb_secs == system_time_to_unix_secs(src_m);
     }
 
     let Some(cm) = cache_mtime else {
         return false;
     };
-    match src_modified {
-        Some(src_m) => cm >= src_m,
-        None => true,
-    }
+    cm >= src_m
 }
 
 fn is_fail_marker_fresh(
@@ -1802,13 +1878,15 @@ fn is_fail_marker_fresh(
     let Some(chunks) = read_png_text_chunks(&bytes) else {
         return false;
     };
-    if let (Some(fail_uri), Some(expected)) = (png_text_value(&chunks, "Thumb::URI"), expected_uri)
-        && fail_uri != expected
+    if let Some(expected) = expected_uri
+        && png_text_value(&chunks, "Thumb::URI") != Some(expected)
     {
         return false;
     }
-    if let (Some(size_str), Some(expected_size)) = (png_text_value(&chunks, "Thumb::Size"), src_size)
-    {
+    if let Some(expected_size) = src_size {
+        let Some(size_str) = png_text_value(&chunks, "Thumb::Size") else {
+            return false;
+        };
         let Ok(fail_size) = size_str.trim().parse::<u64>() else {
             return false;
         };
@@ -2423,11 +2501,13 @@ mod tests {
             Some("1700000010")
         );
 
-        // Fallback when Thumb::MTime is absent: uses cache_mtime >= src_mtime.
+        // Fallback when Thumb::MTime is absent (and no expected size): uses cache_mtime >= src_mtime.
         let plain_png = make_solid_png_bytes(8, 8, [0, 0, 255, 255]);
-        assert!(is_cache_fresh_bytes(&plain_png, Some(t2), Some(t1), Some(42)));
-        assert!(is_cache_fresh_bytes(&plain_png, Some(t1), Some(t1), Some(42)));
-        assert!(!is_cache_fresh_bytes(&plain_png, Some(t1), Some(t2), Some(42)));
+        assert!(is_cache_fresh_bytes(&plain_png, Some(t2), Some(t1), None));
+        assert!(is_cache_fresh_bytes(&plain_png, Some(t1), Some(t1), None));
+        assert!(!is_cache_fresh_bytes(&plain_png, Some(t1), Some(t2), None));
+        assert!(!is_cache_fresh_bytes(&plain_png, Some(t2), Some(t1), Some(42)));
+        assert!(!is_cache_fresh_bytes(&plain_png, Some(t2), None, None));
     }
 
     #[test]
@@ -3907,6 +3987,127 @@ startxref\n261\n%%EOF\n";
         assert!(
             px[0] > 200 && px[1] < 60 && px[2] < 60,
             "valid image should be prioritized over corrupt videos; got {px:?}"
+        );
+    }
+
+    #[test]
+    fn cache_freshness_requires_expected_uri_size_mtime_and_rejects_symlink_dir() {
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_060_000);
+        let chunks_no_uri = vec![
+            ("Thumb::MTime".to_owned(), "1700060000".to_owned()),
+            ("Thumb::Size".to_owned(), "1234".to_owned()),
+        ];
+        assert!(!is_cache_fresh_chunks(
+            &chunks_no_uri,
+            Some(t1),
+            Some(t1),
+            Some(1234),
+            Some("file:///tmp/a.png"),
+            None,
+            None,
+        ));
+
+        let chunks_no_size = vec![
+            ("Thumb::URI".to_owned(), "file:///tmp/a.png".to_owned()),
+            ("Thumb::MTime".to_owned(), "1700060000".to_owned()),
+        ];
+        assert!(!is_cache_fresh_chunks(
+            &chunks_no_size,
+            Some(t1),
+            Some(t1),
+            Some(1234),
+            Some("file:///tmp/a.png"),
+            None,
+            None,
+        ));
+
+        let full_chunks = vec![
+            ("Thumb::URI".to_owned(), "file:///tmp/a.png".to_owned()),
+            ("Thumb::MTime".to_owned(), "1700060000".to_owned()),
+            ("Thumb::Size".to_owned(), "1234".to_owned()),
+        ];
+        assert!(!is_cache_fresh_chunks(
+            &full_chunks,
+            Some(t1),
+            None,
+            Some(1234),
+            Some("file:///tmp/a.png"),
+            None,
+            None,
+        ));
+
+        let scratch = ScratchDir::new("fail-missing-tags");
+        let fail_no_size = scratch.path.join("fail_no_size.png");
+        write_fail_marker(&fail_no_size, "file:///tmp/a.png", Some(1_700_060_000), None);
+        assert!(!is_fail_marker_fresh(
+            &fail_no_size,
+            Some(t1),
+            Some(1234),
+            Some("file:///tmp/a.png"),
+        ));
+        assert!(is_fail_marker_fresh(
+            &fail_no_size,
+            Some(t1),
+            None,
+            Some("file:///tmp/a.png"),
+        ));
+
+        // ensure_dir_0700 must refuse symlinked directories.
+        let real_dir = scratch.path.join("real_cache");
+        let link_dir = scratch.path.join("link_cache");
+        fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        assert!(ensure_dir_0700(&link_dir).is_err());
+    }
+
+    #[test]
+    fn video_frame_fallback_only_retries_on_empty_output_not_timeout_or_error() {
+        let mut fallback_calls = 0usize;
+        let failed = resolve_video_frame_with_fallback(VideoFrameAttempt::FailedOrTimedOut, || {
+            fallback_calls += 1;
+            VideoFrameAttempt::Frame(image::RgbaImage::new(2, 2))
+        });
+        assert!(failed.is_none());
+        assert_eq!(fallback_calls, 0);
+
+        let retried = resolve_video_frame_with_fallback(VideoFrameAttempt::EmptyOutput, || {
+            fallback_calls += 1;
+            VideoFrameAttempt::Frame(image::RgbaImage::new(2, 2))
+        });
+        assert!(retried.is_some());
+        assert_eq!(fallback_calls, 1);
+    }
+
+    #[test]
+    fn folder_collage_finds_media_after_more_than_forty_non_media_files() {
+        let _guard = FOLDER_PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_folder_previews_enabled(true);
+
+        let scratch = ScratchDir::new("folder-collage-many-txt");
+        let dir = scratch.path.join("docs_and_photo");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..80 {
+            fs::write(dir.join(format!("note_{i:03}.txt")), b"text").unwrap();
+        }
+        fs::write(
+            dir.join("zzz_photo.png"),
+            make_solid_png_bytes(64, 64, [20, 220, 40, 255]),
+        )
+        .unwrap();
+
+        let collage = render_folder_collage_icon_with_mode(
+            &dir,
+            256,
+            None,
+            None,
+            true,
+            [134, 186, 255],
+        );
+        assert!(
+            collage.is_some(),
+            "collage must inspect past the first 40 non-media entries"
         );
     }
 }

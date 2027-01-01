@@ -89,10 +89,9 @@ impl FolderTreeModel {
         }
         #[cfg(windows)]
         {
-            for letter in b'A'..=b'Z' {
-                let drive = PathBuf::from(format!("{}:\\", letter as char));
-                if drive.exists() && !roots.iter().any(|r| r.path == drive) {
-                    roots.push(FolderTreeNode::new(format!("{}:\\", letter as char), drive));
+            for (label, drive) in fs_ops::detect_mounts() {
+                if !roots.iter().any(|r| paths_equal(&r.path, &drive)) {
+                    roots.push(FolderTreeNode::new(label, drive));
                 }
             }
         }
@@ -142,7 +141,7 @@ impl FolderTreeModel {
             .roots
             .iter()
             .enumerate()
-            .filter(|(_, r)| target.starts_with(&r.path))
+            .filter(|(_, r)| path_starts_with(target, &r.path))
             .max_by_key(|(_, r)| r.path.as_os_str().len())
             .map(|(idx, _)| idx);
 
@@ -154,7 +153,7 @@ impl FolderTreeModel {
         let max_children = self.max_children;
         let root = &mut self.roots[root_idx];
 
-        if target == root.path {
+        if paths_equal(target, &root.path) {
             ensure_children_loaded(root, show_hidden, max_children);
             root.expanded = true;
             return true;
@@ -163,7 +162,7 @@ impl FolderTreeModel {
         // Build ancestor chain from root down to target (inclusive).
         let mut chain: Vec<PathBuf> = Vec::new();
         let mut cur = target;
-        while cur != root.path {
+        while !paths_equal(cur, &root.path) {
             chain.push(cur.to_path_buf());
             match cur.parent() {
                 Some(p) => cur = p,
@@ -184,7 +183,7 @@ impl FolderTreeModel {
             let Some(children) = current_node.children.as_mut() else {
                 return false;
             };
-            let pos = if let Some(idx) = children.iter().position(|c| c.path == *step_path) {
+            let pos = if let Some(idx) = children.iter().position(|c| paths_equal(&c.path, step_path)) {
                 idx
             } else if step_path.is_dir() {
                 // If target was beyond `max_children` cap or hidden while show_hidden=false,
@@ -247,11 +246,58 @@ impl FolderTreeModel {
     }
 }
 
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut ca = a.components();
+        let mut cb = b.components();
+        loop {
+            match (ca.next(), cb.next()) {
+                (Some(xa), Some(xb)) => {
+                    if xa.as_os_str().to_string_lossy().to_lowercase()
+                        != xb.as_os_str().to_string_lossy().to_lowercase()
+                    {
+                        return false;
+                    }
+                }
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn path_starts_with(child: &Path, parent: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut cc = child.components();
+        for pc in parent.components() {
+            let Some(xc) = cc.next() else {
+                return false;
+            };
+            if xc.as_os_str().to_string_lossy().to_lowercase()
+                != pc.as_os_str().to_string_lossy().to_lowercase()
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        child.starts_with(parent)
+    }
+}
+
 fn find_node_mut<'a>(node: &'a mut FolderTreeNode, target: &Path) -> Option<&'a mut FolderTreeNode> {
-    if node.path == target {
+    if paths_equal(&node.path, target) {
         return Some(node);
     }
-    if !target.starts_with(&node.path) {
+    if !path_starts_with(target, &node.path) {
         return None;
     }
     if let Some(children) = node.children.as_mut() {
@@ -346,7 +392,11 @@ fn read_child_dirs(
     let mut dirs = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !show_hidden && name.starts_with('.') {
+        if !show_hidden && fs_ops::is_hidden_entry(&name, None) {
+            continue;
+        }
+        #[cfg(windows)]
+        if !show_hidden && fs_ops::is_hidden_entry(&name, entry.metadata().ok().as_ref()) {
             continue;
         }
         let path = entry.path();
@@ -523,5 +573,23 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&many);
+    }
+
+    #[test]
+    fn hidden_entry_helper_checks_dotfiles_and_gvfs_skipped_in_tree() {
+        let root = unique_temp_dir("hidden-check");
+        fs::create_dir(root.join(".dotdir")).unwrap();
+        fs::create_dir(root.join("visible")).unwrap();
+        assert!(fs_ops::is_hidden_entry(".dotdir", None));
+        assert!(!fs_ops::is_hidden_entry("visible", None));
+
+        let mut tree = FolderTreeModel::with_roots(vec![("Root".to_owned(), root.clone())], 50);
+        assert!(tree.toggle_expand(&root));
+        let names: Vec<String> = tree.visible_rows().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["Root", "visible"]);
+        tree.set_show_hidden(true);
+        let names_all: Vec<String> = tree.visible_rows().into_iter().map(|r| r.name).collect();
+        assert!(names_all.iter().any(|n| n == ".dotdir"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

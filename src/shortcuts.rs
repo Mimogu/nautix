@@ -777,6 +777,9 @@ impl KeyChord {
 pub struct ShortcutStore {
     overrides: HashMap<ShortcutAction, KeyChord>,
     formatted_cache: [String; ShortcutAction::ALL.len()],
+    /// Populated when an existing shortcuts file could not be loaded (unreadable / invalid UTF-8)
+    /// so subsequent `save_to` calls to the same path refuse to silently wipe the file.
+    load_error: Option<(PathBuf, String)>,
 }
 
 impl Default for ShortcutStore {
@@ -787,6 +790,7 @@ impl Default for ShortcutStore {
         Self {
             overrides: HashMap::new(),
             formatted_cache,
+            load_error: None,
         }
     }
 }
@@ -813,10 +817,42 @@ impl ShortcutStore {
         crate::fs_ops::app_config_dir().map(|dir| dir.join("shortcuts.ini"))
     }
 
-    pub fn load_from(path: &Path) -> Self {
-        let Ok(content) = fs::read_to_string(path) else {
-            return Self::default();
+    #[cfg(test)]
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_ref().map(|(_, msg)| msg.as_str())
+    }
+
+    pub fn try_load_from(path: &Path) -> Result<Self, String> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read shortcuts file {}: {e}",
+                    path.display()
+                ));
+            }
         };
+        let content = std::str::from_utf8(&bytes).map_err(|e| {
+            format!(
+                "Shortcuts file {} contains invalid UTF-8: {e}",
+                path.display()
+            )
+        })?;
+        Ok(Self::parse_ini(content))
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        match Self::try_load_from(path) {
+            Ok(store) => store,
+            Err(err) => Self {
+                load_error: Some((path.to_path_buf(), err)),
+                ..Self::default()
+            },
+        }
+    }
+
+    fn parse_ini(content: &str) -> Self {
 
         // Parse overrides first (last value per action wins), rejecting fixed-chord collisions.
         let mut parsed: Vec<(ShortcutAction, KeyChord)> = Vec::new();
@@ -879,6 +915,14 @@ impl ShortcutStore {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some((ref failed_path, ref reason)) = self.load_error
+            && failed_path == path
+        {
+            return Err(format!(
+                "Refusing to overwrite {}: previous load failed ({reason})",
+                path.display()
+            ));
+        }
         let mut out = String::from("# nautix custom keyboard shortcuts\n[shortcuts]\n");
         for action in ShortcutAction::ALL {
             if let Some(chord) = self.overrides.get(&action) {
@@ -1534,5 +1578,41 @@ mod tests {
                 "expected fixed chord {chord:?} to be blocked"
             );
         }
+    }
+
+    #[test]
+    fn load_error_blocks_overwriting_corrupt_or_unreadable_shortcuts() {
+        let path = unique_temp_path("corrupt_shortcuts.ini");
+        let base = path.parent().unwrap();
+        fs::create_dir_all(base).unwrap();
+        let invalid = b"[shortcuts]\nquick_look=Ctrl+\xff\n";
+        fs::write(&path, invalid).unwrap();
+
+        let mut loaded = ShortcutStore::load_from(&path);
+        assert!(loaded.load_error().is_some());
+        loaded.set(
+            ShortcutAction::QuickLook,
+            KeyChord::new(true, false, true, egui::Key::Q),
+        );
+        assert!(loaded.save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), invalid);
+
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_path = base.join("unreadable_shortcuts.ini");
+            let orig = b"[shortcuts]\nnew_tab=Ctrl+Alt+N\n";
+            fs::write(&perm_path, orig).unwrap();
+            fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let loaded_ro = ShortcutStore::load_from(&perm_path);
+            assert!(loaded_ro.load_error().is_some());
+            assert!(loaded_ro.save_to(&perm_path).is_err());
+
+            fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(fs::read(&perm_path).unwrap(), orig);
+        }
+
+        let _ = fs::remove_dir_all(base);
     }
 }

@@ -11,7 +11,7 @@
     <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/Platform-Linux%20(X11%20%26%20Wayland)%20%7C%20Windows-blue?style=flat-square" alt="Linux X11 & Wayland and Windows" />
     <img src="https://img.shields.io/badge/GUI-egui%20%2F%20eframe-6366f1?style=flat-square" alt="egui / eframe" />
-    <img src="https://img.shields.io/badge/Tests-438%20passing-10b981?style=flat-square" alt="438 tests passing" />
+    <img src="https://img.shields.io/badge/Tests-503%20passing-10b981?style=flat-square" alt="503 tests passing" />
   </p>
 
   <p>
@@ -235,12 +235,12 @@ See [docs/CONTROLS.md](docs/CONTROLS.md) for the complete shortcuts and interact
 
 Nautix enforces strict filesystem safety invariants (`SAFE-01` through `SAFE-10`), documented in [docs/SAFETY.md](docs/SAFETY.md):
 
-- **Atomic file exchange & `fsync` durability**: Uses `File::sync_all()` on atomic config saves, `.trashinfo` records, clipboard pastes, and file copies/overwrites (`SAFE-01`), with no-replace rename history (`SAFE-02`).
+- **Atomic file exchange & `fsync` durability**: Uses `File::sync_all()` + parent-directory `fsync` on atomic config saves (preserving `0600` permissions and symlinked dotfiles), `.trashinfo` records, clipboard pastes, and file copies/overwrites (`SAFE-01`), with no-replace rename history (`SAFE-02`).
 - **Zero listening ports & local-only execution**: Nautix never binds a network server socket and makes zero background network calls; turning off a firewall does not expose Nautix. The embedded terminal (`F4`) and command drawer run strictly locally as your own user.
 - **Destructive folder replacement refused (`SAFE-04`)**: Non-empty folders are never silently overwritten — use non-destructive recursive **Merge**, **Skip**, or **Auto-Rename**.
 - **Exact FreeDesktop Trash restore (`SAFE-06`)**: Tracks exact `TrashEntryId` records and refuses ambiguous restores.
 - **Two-phase bulk-rename rollback (`SAFE-10`)** and **snapshot-verified undo** with Cancel-default confirmation (`SAFE-03`).
-- **Hardened external boundaries**: Decompression-bomb limits on image decoding, pre-extraction path-traversal checks on archives, credential redaction on remote URIs, and private `0700` temporary directories.
+- **Hardened external boundaries**: Decompression-bomb limits on image decoding, single-open `0700` private-snapshot archive validation (blocking multi-hop symlink chains, Windows drive-prefix/ADS traversal, control chars, and TOCTOU archive swaps), `-protocol_whitelist file` on FFmpeg/ffprobe, bracketed PTY paste (`?2004`), credential redaction on remote URIs, and native Win32 APIs (zero PowerShell clipboard interpolation) on Windows.
 
 ---
 

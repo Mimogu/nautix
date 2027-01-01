@@ -165,6 +165,40 @@ fn strip_trailing_slashes(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+#[cfg(any(windows, test))]
+fn normalize_windows_verbatim_str(raw: &str) -> String {
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && rest.len() >= 2
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+    {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    stripped.replace('/', "\\")
+}
+
+#[cfg(any(windows, test))]
+fn join_windows_git_path(base: &str, rel_posix: &str) -> String {
+    let mut out = normalize_windows_verbatim_str(base);
+    while out.ends_with('\\') && out.len() > 3 {
+        out.pop();
+    }
+    for seg in rel_posix.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(seg);
+    }
+    out
+}
+
 /// Runs `git status --porcelain=v1 -z -b -unormal` synchronously for `dir`.
 /// Returns `None` if `dir` is on a GVFS FUSE mount, is not inside a git repository,
 /// or `git` cannot be executed within the timeout.
@@ -189,10 +223,18 @@ fn query_git_status_with(dir: &Path, git_bin: &Path, timeout: Duration) -> Optio
     }
     #[cfg(unix)]
     let repo_root = PathBuf::from(OsStr::from_bytes(root_bytes));
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let repo_root = PathBuf::from(normalize_windows_verbatim_str(&String::from_utf8_lossy(
+        root_bytes,
+    )));
+    #[cfg(not(any(unix, windows)))]
     let repo_root = PathBuf::from(String::from_utf8_lossy(root_bytes).into_owned());
     let canon_root = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
     let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    #[cfg(windows)]
+    let canon_root = PathBuf::from(normalize_windows_verbatim_str(&canon_root.to_string_lossy()));
+    #[cfg(windows)]
+    let canon_dir = PathBuf::from(normalize_windows_verbatim_str(&canon_dir.to_string_lossy()));
 
     let status_stdout = run_git_output_with_timeout(
         git_bin,
@@ -216,6 +258,12 @@ fn query_git_status_with(dir: &Path, git_bin: &Path, timeout: Duration) -> Optio
     let mut dir_inside_untracked = false;
 
     for (rel_path, state, is_dir_entry) in parsed_entries {
+        #[cfg(windows)]
+        let full_canon = PathBuf::from(join_windows_git_path(
+            &canon_root.to_string_lossy(),
+            &rel_path.to_string_lossy(),
+        ));
+        #[cfg(not(windows))]
         let full_canon = canon_root.join(&rel_path);
 
         // If the user navigated inside an untracked directory reported as `?? subdir/`
@@ -323,7 +371,9 @@ fn parse_porcelain_v1_z(output: &[u8]) -> (String, Vec<(PathBuf, GitFileState, b
         if !trimmed.is_empty() {
             #[cfg(unix)]
             let p = PathBuf::from(OsStr::from_bytes(trimmed));
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            let p = PathBuf::from(String::from_utf8_lossy(trimmed).replace('/', "\\"));
+            #[cfg(not(any(unix, windows)))]
             let p = PathBuf::from(String::from_utf8_lossy(trimmed).into_owned());
             entries.push((p, state, is_dir_entry));
         }
@@ -682,5 +732,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_verbatim_paths_and_forward_slash_git_entries_normalize_cleanly() {
+        let root = normalize_windows_verbatim_str(r"\\?\C:\Users\dev\repo");
+        let dir = normalize_windows_verbatim_str(r"\\?\C:\Users\dev\repo\src");
+        let joined = join_windows_git_path(r"\\?\C:\Users\dev\repo", "src/app.rs");
+        assert_eq!(root, r"C:\Users\dev\repo");
+        assert_eq!(dir, r"C:\Users\dev\repo\src");
+        assert_eq!(joined, r"C:\Users\dev\repo\src\app.rs");
+        assert_eq!(joined.strip_prefix(&dir), Some(r"\app.rs"));
+
+        let root_slash = normalize_windows_verbatim_str("C:/Users/dev/repo");
+        assert_eq!(root_slash, r"C:\Users\dev\repo");
+
+        let unc = join_windows_git_path(r"\\?\UNC\server\share\repo\", "nested/file.txt");
+        assert_eq!(unc, r"\\server\share\repo\nested\file.txt");
+
+        // Long path (>260 chars) must stay consistent between root and subdir normalization.
+        let long_tail = "a".repeat(270);
+        let long_root = format!(r"\\?\C:\{long_tail}");
+        let long_joined = join_windows_git_path(&long_root, "src/main.rs");
+        let long_dir = normalize_windows_verbatim_str(&format!(r"\\?\C:\{long_tail}\src"));
+        assert_eq!(long_joined.strip_prefix(&long_dir), Some(r"\main.rs"));
     }
 }

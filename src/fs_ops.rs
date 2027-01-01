@@ -180,24 +180,358 @@ pub fn migrate_legacy_config_if_needed() -> io::Result<ConfigMigrationReport> {
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 static RENAME_EXCHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Validates a single file/folder entry name (no path separators, no NUL, not `.`/`..`, <=255 bytes).
+/// Validates a single file/folder entry name (no path separators, no NUL, not `.`/`..`,
+/// platform length limits, and on Windows no forbidden characters, trailing dot/space, or DOS device names).
 pub fn validate_entry_name(name: &str) -> Result<(), &'static str> {
+    #[cfg(windows)]
+    {
+        validate_entry_name_windows(name)
+    }
+    #[cfg(not(windows))]
+    {
+        if name.is_empty() || name.trim().is_empty() {
+            return Err("Name cannot be empty");
+        }
+        if name == "." || name == ".." {
+            return Err("Name cannot be '.' or '..'");
+        }
+        if name.contains('/') {
+            return Err("Name cannot contain '/'");
+        }
+        if name.contains('\0') {
+            return Err("Name cannot contain NUL characters");
+        }
+        if name.len() > 255 {
+            return Err("Name exceeds maximum length (255 bytes)");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+fn validate_entry_name_windows(name: &str) -> Result<(), &'static str> {
     if name.is_empty() || name.trim().is_empty() {
         return Err("Name cannot be empty");
     }
     if name == "." || name == ".." {
         return Err("Name cannot be '.' or '..'");
     }
-    if name.contains('/') {
-        return Err("Name cannot contain '/'");
+    if name.contains('/') || name.contains('\\') {
+        return Err("Name cannot contain '/' or '\\'");
     }
     if name.contains('\0') {
         return Err("Name cannot contain NUL characters");
     }
-    if name.len() > 255 {
-        return Err("Name exceeds maximum length (255 bytes)");
+    if name
+        .chars()
+        .any(|c| (c as u32) <= 0x1F || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err("Name contains characters forbidden on Windows");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("Name cannot end with a dot or space on Windows");
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err("Name is reserved by Windows");
+    }
+    if name.encode_utf16().count() > 255 {
+        return Err("Name exceeds maximum length (255 UTF-16 code units)");
     }
     Ok(())
+}
+
+/// Returns `true` for dotfiles on all platforms and entries with `FILE_ATTRIBUTE_HIDDEN` on Windows.
+pub(crate) fn is_hidden_entry(name: &str, meta: Option<&fs::Metadata>) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+        if let Some(m) = meta {
+            return (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = meta;
+    false
+}
+
+/// Returns `true` for symbolic links on all platforms and NTFS reparse points (junctions,
+/// mount points, symlinks) on Windows.
+pub(crate) fn is_symlink_or_junction(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinFileTime {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+/// Exact Win32 `BY_HANDLE_FILE_INFORMATION` layout (52 bytes on x86 and x64).
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ByHandleFileInformation {
+    dw_file_attributes: u32,
+    ft_creation_time: WinFileTime,
+    ft_last_access_time: WinFileTime,
+    ft_last_write_time: WinFileTime,
+    dw_volume_serial_number: u32,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    n_number_of_links: u32,
+    n_file_index_high: u32,
+    n_file_index_low: u32,
+}
+
+#[cfg(windows)]
+impl ByHandleFileInformation {
+    fn file_id(&self) -> (u64, u64) {
+        let vol = self.dw_volume_serial_number as u64;
+        let idx = ((self.n_file_index_high as u64) << 32) | (self.n_file_index_low as u64);
+        (vol, idx)
+    }
+
+    fn file_size(&self) -> u64 {
+        ((self.n_file_size_high as u64) << 32) | (self.n_file_size_low as u64)
+    }
+
+    fn last_write_time_u64(&self) -> u64 {
+        ((self.ft_last_write_time.dw_high_date_time as u64) << 32)
+            | (self.ft_last_write_time.dw_low_date_time as u64)
+    }
+}
+
+#[cfg(windows)]
+fn system_time_to_filetime_u64(t: SystemTime) -> Option<u64> {
+    const EPOCH_DIFF_100NS: i128 = 116_444_736_000_000_000;
+    let unix_100ns: i128 = match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i128) * 10_000_000 + (d.subsec_nanos() / 100) as i128,
+        Err(e) => {
+            let d = e.duration();
+            -((d.as_secs() as i128) * 10_000_000 + (d.subsec_nanos() / 100) as i128)
+        }
+    };
+    let ft = EPOCH_DIFF_100NS.checked_add(unix_100ns)?;
+    u64::try_from(ft).ok()
+}
+
+#[cfg(windows)]
+fn win_file_info_for_handle(handle: *mut std::ffi::c_void) -> io::Result<ByHandleFileInformation> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut std::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: `info` is a valid, properly aligned `BY_HANDLE_FILE_INFORMATION` (52 bytes).
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok != 0 {
+        Ok(info)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn win_open_attr_handle(path: &Path, follow_symlinks: bool) -> io::Result<*mut std::ffi::c_void> {
+    use std::os::windows::ffi::OsStrExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
+    const FILE_SHARE_DELETE: u32 = 0x0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow_symlinks {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    // SAFETY: `wide` is NUL-terminated UTF-16 and lives across the call.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle as isize == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(handle)
+    }
+}
+
+#[cfg(windows)]
+fn win_close_raw_handle(handle: *mut std::ffi::c_void) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+    if !handle.is_null() && handle as isize != -1 {
+        // SAFETY: caller transfers ownership of a valid Win32 handle.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+/// Returns a stable `(device/volume_serial, inode/file_index)` identity for `path`.
+pub(crate) fn file_id_for_path(path: &Path, follow_symlinks: bool) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let meta = if follow_symlinks {
+            fs::metadata(path).ok()?
+        } else {
+            fs::symlink_metadata(path).ok()?
+        };
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let handle = win_open_attr_handle(path, follow_symlinks).ok()?;
+        let info = win_file_info_for_handle(handle);
+        win_close_raw_handle(handle);
+        info.ok().map(|i| i.file_id())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, follow_symlinks);
+        None
+    }
+}
+
+/// Returns a stable `(device/volume_serial, inode/file_index)` identity for an open `File`.
+pub(crate) fn file_id_for_file(file: &fs::File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let meta = file.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        win_file_info_for_handle(file.as_raw_handle() as *mut std::ffi::c_void)
+            .ok()
+            .map(|i| i.file_id())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// Returns a directory cycle-guard key matching `file_id_for_path(path, false)`.
+pub(crate) fn dir_cycle_key(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        file_id_for_path(path, false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        None
+    }
+}
+
+/// Fsyncs the parent directory of `path` on Unix so renames, creates, and deletes are durable.
+/// Tolerates non-POSIX filesystem errors and skips GVFS FUSE paths immediately.
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    if is_gvfs_path(path) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match fs::File::open(parent) {
+            Ok(dir) => match dir.sync_all() {
+                Ok(()) => Ok(()),
+                Err(err) if is_nonfatal_fs_attr_error(&err) => Ok(()),
+                Err(err) => Err(err),
+            },
+            Err(err) if is_nonfatal_fs_attr_error(&err) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
 }
 
 /// Applies modification time `mtime` to `path` without following symlinks (`utimensat` + `AT_SYMLINK_NOFOLLOW`).
@@ -481,6 +815,117 @@ pub(crate) fn run_command_output_with_timeout(
     }
 }
 
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinIoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+/// Exact Win32 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` layout (144 bytes on x64, 112 on x86).
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: WinIoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[cfg(windows)]
+struct WinJob(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl WinJob {
+    fn for_child(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+        const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: i32 = 9;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(
+                lp_job_attributes: *mut std::ffi::c_void,
+                lp_name: *const u16,
+            ) -> *mut std::ffi::c_void;
+            fn SetInformationJobObject(
+                h_job: *mut std::ffi::c_void,
+                job_object_information_class: i32,
+                lp_job_object_information: *const std::ffi::c_void,
+                cb_job_object_information_length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(
+                h_job: *mut std::ffi::c_void,
+                h_process: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        // SAFETY: anonymous job object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+        // and assigned to our direct child handle.
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if handle.is_null() {
+                return None;
+            }
+            let job = Self(handle);
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job.0,
+                JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            ) == 0
+            {
+                return None;
+            }
+            if AssignProcessToJobObject(job.0, child.as_raw_handle() as *mut std::ffi::c_void) == 0 {
+                return None;
+            }
+            Some(job)
+        }
+    }
+
+    fn terminate(&self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn TerminateJobObject(h_job: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+        }
+        // SAFETY: `self.0` is a valid job object handle owned by `self`.
+        unsafe {
+            let _ = TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJob {
+    fn drop(&mut self) {
+        win_close_raw_handle(self.0);
+    }
+}
+
 #[cfg(not(unix))]
 pub(crate) fn run_command_output_with_timeout(
     cmd: &mut Command,
@@ -500,6 +945,8 @@ pub(crate) fn run_command_output_with_timeout(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    #[cfg(windows)]
+    let job = WinJob::for_child(&child);
     let mut stdout = child.stdout.take()?;
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
     let _reader = std::thread::spawn(move || {
@@ -512,16 +959,34 @@ pub(crate) fn run_command_output_with_timeout(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let bytes = out_rx.recv_timeout(Duration::from_millis(100)).ok()?;
-                if !status.success() || bytes.len() > max_stdout_bytes {
-                    return None;
+                let wait_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(25));
+                match out_rx.recv_timeout(wait_budget) {
+                    Ok(bytes) => {
+                        if !status.success() || bytes.len() > max_stdout_bytes {
+                            return None;
+                        }
+                        return Some(bytes);
+                    }
+                    Err(_) => {
+                        #[cfg(windows)]
+                        if let Some(ref j) = job {
+                            j.terminate();
+                        }
+                        return None;
+                    }
                 }
-                return Some(bytes);
             }
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(10).min(remaining));
             }
             _ => {
+                #[cfg(windows)]
+                if let Some(ref j) = job {
+                    j.terminate();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -589,14 +1054,21 @@ pub(crate) fn run_command_status_with_timeout(cmd: &mut Command, timeout: Durati
     else {
         return false;
     };
+    #[cfg(windows)]
+    let job = WinJob::for_child(&child);
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(s)) => return s.success(),
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(10).min(remaining));
             }
             _ => {
+                #[cfg(windows)]
+                if let Some(ref j) = job {
+                    j.terminate();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return false;
@@ -647,33 +1119,124 @@ pub(crate) fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-/// Atomically writes `content` to `path` via a unique sibling temp file + `rename(2)`.
-/// Fails cleanly if `path` is a directory or if the parent directory is not writable,
-/// leaving no stray temp files behind.
-pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-        return Err(io::Error::new(
-            io::ErrorKind::IsADirectory,
-            "destination is a directory",
-        ));
+#[cfg(unix)]
+fn resolve_atomic_write_target(path: &Path) -> io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..16 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link_target = fs::read_link(&current)?;
+                current = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    current
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link_target)
+                };
+            }
+            Ok(meta) if meta.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    "destination is a directory",
+                ));
+            }
+            Ok(_) => return Ok(current),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if current != path {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "cannot atomically write through broken symlink '{}' (target '{}' does not exist)",
+                            path.display(),
+                            current.display()
+                        ),
+                    ));
+                }
+                return Ok(current);
+            }
+            Err(e) => return Err(e),
+        }
     }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "too many levels of symbolic links resolving '{}'",
+            path.display()
+        ),
+    ))
+}
 
-    let parent = path
+/// Atomically writes `content` to `path` via a unique sibling temp file + `rename(2)`.
+/// On Unix, preserves symlinked targets (e.g. GNU Stow dotfiles) by writing atomically to
+/// the resolved target path, and preserves existing file permissions (e.g. `0600`).
+/// Fails cleanly if `path` is a directory, a broken symlink, or if the parent directory is
+/// not writable, leaving no stray temp files behind.
+pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    let target_path = resolve_atomic_write_target(path)?;
+    #[cfg(not(unix))]
+    let target_path = {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "destination is a directory",
+            ));
+        }
+        path.to_path_buf()
+    };
+
+    #[cfg(unix)]
+    let existing_mode: Option<u32> = fs::symlink_metadata(&target_path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o7777);
+
+    let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let tmp_path = parent.join(format!(".nautix.{}.{seq}.tmp", std::process::id()));
+    let (tmp_path, mut f) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = ATOMIC_WRITE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            let cand = parent.join(format!(".nautix.{}.{seq}.tmp", std::process::id()));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            if existing_mode.is_some() {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&cand) {
+                Ok(file) => {
+                    created = Some((cand, file));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        created.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate unique temporary file",
+            )
+        })?
+    };
 
     let write_res = (|| -> io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
         f.write_all(content)?;
         f.flush()?;
+        #[cfg(unix)]
+        if let Some(mode) = existing_mode
+            && let Err(e) = f.set_permissions(fs::Permissions::from_mode(mode))
+            && !is_nonfatal_fs_attr_error(&e)
+        {
+            return Err(e);
+        }
         f.sync_all()?;
         Ok(())
     })();
@@ -683,12 +1246,12 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
         return Err(e);
     }
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
+    if let Err(e) = fs::rename(&tmp_path, &target_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
 
-    Ok(())
+    sync_parent_dir(&target_path)
 }
 
 /// Case-insensitive substring check where `needle_lower` is already lowercased.
@@ -933,7 +1496,7 @@ pub fn read_directory_with_options(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
 
-        if !show_hidden && name.starts_with('.') {
+        if !show_hidden && is_hidden_entry(&name, None) {
             continue;
         }
         if !filter_lower.is_empty() && !contains_ignore_case(&name, &filter_lower) {
@@ -942,6 +1505,10 @@ pub fn read_directory_with_options(
 
         // DirEntry::metadata uses lstat (does not follow symlinks), so broken symlinks still appear safely.
         let sym_meta = entry.metadata().ok();
+        #[cfg(windows)]
+        if !show_hidden && is_hidden_entry(&name, sym_meta.as_ref()) {
+            continue;
+        }
         let is_symlink = sym_meta
             .as_ref()
             .is_some_and(|m| m.file_type().is_symlink());
@@ -1423,14 +1990,51 @@ pub fn split_stem_and_ext(file_name: &str) -> (&str, Option<&str>) {
     (stem, ext)
 }
 
-/// Returns a non-colliding destination path inside `target_dir` for `file_name`.
+#[cfg(not(windows))]
+fn name_unit_len(s: &str) -> usize {
+    s.len()
+}
+
+#[cfg(windows)]
+fn name_unit_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn truncate_to_unit_limit(s: &str, max_units: usize) -> &str {
+    if name_unit_len(s) <= max_units {
+        return s;
+    }
+    let mut end = 0usize;
+    let mut used = 0usize;
+    for ch in s.chars() {
+        #[cfg(windows)]
+        let ch_units = ch.len_utf16();
+        #[cfg(not(windows))]
+        let ch_units = ch.len_utf8();
+        if used + ch_units > max_units {
+            break;
+        }
+        used += ch_units;
+        end += ch.len_utf8();
+    }
+    &s[..end]
+}
+
+fn is_path_free(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Returns a non-colliding destination path inside `target_dir` for `file_name`,
+/// clamping the stem so the resulting name never exceeds filesystem limits (255 bytes on
+/// Unix, 255 UTF-16 code units on Windows).
 pub fn unique_destination(target_dir: &Path, file_name: &str) -> PathBuf {
     let candidate = target_dir.join(file_name);
-    if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
+    if is_path_free(&candidate) {
         return candidate;
     }
 
     let (stem, ext) = split_stem_and_ext(file_name);
+    let max_units: usize = 255;
 
     for n in 1u32..10_000 {
         let suffix = if n == 1 {
@@ -1438,16 +2042,77 @@ pub fn unique_destination(target_dir: &Path, file_name: &str) -> PathBuf {
         } else {
             format!(" (copy {n})")
         };
+        let suffix_units = name_unit_len(&suffix);
         let new_name = match ext {
-            Some(e) if !stem.is_empty() => format!("{stem}{suffix}.{e}"),
-            _ => format!("{file_name}{suffix}"),
+            Some(e) if !stem.is_empty() => {
+                let tail_units = 1 + name_unit_len(e) + suffix_units;
+                if tail_units < max_units {
+                    let clamped_stem = truncate_to_unit_limit(stem, max_units - tail_units);
+                    format!("{clamped_stem}{suffix}.{e}")
+                } else {
+                    let clamped_full =
+                        truncate_to_unit_limit(file_name, max_units.saturating_sub(suffix_units));
+                    format!("{clamped_full}{suffix}")
+                }
+            }
+            _ => {
+                let clamped =
+                    truncate_to_unit_limit(file_name, max_units.saturating_sub(suffix_units));
+                format!("{clamped}{suffix}")
+            }
         };
         let next = target_dir.join(new_name);
-        if !next.exists() && fs::symlink_metadata(&next).is_err() {
+        if is_path_free(&next) {
             return next;
         }
     }
-    target_dir.join(format!("{file_name}.copy"))
+    let fallback_suffix = ".copy";
+    let clamped = truncate_to_unit_limit(file_name, max_units.saturating_sub(fallback_suffix.len()));
+    target_dir.join(format!("{clamped}{fallback_suffix}"))
+}
+
+/// Byte-preserving variant of [`unique_destination`] for arbitrary Unix `OsStr` filenames.
+pub(crate) fn unique_destination_os(target_dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+    if let Some(s) = file_name.to_str() {
+        return unique_destination(target_dir, s);
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let candidate = target_dir.join(file_name);
+        if is_path_free(&candidate) {
+            return candidate;
+        }
+        let raw = file_name.as_bytes();
+        for n in 1u32..10_000 {
+            let suffix = if n == 1 {
+                " (copy)".to_owned()
+            } else {
+                format!(" (copy {n})")
+            };
+            let suffix_bytes = suffix.as_bytes();
+            let max_stem = 255usize.saturating_sub(suffix_bytes.len());
+            let mut out = Vec::with_capacity(raw.len().min(max_stem) + suffix_bytes.len());
+            out.extend_from_slice(&raw[..raw.len().min(max_stem)]);
+            out.extend_from_slice(suffix_bytes);
+            let next = target_dir.join(OsString::from_vec(out));
+            if is_path_free(&next) {
+                return next;
+            }
+        }
+        let suffix = b".copy";
+        let max_stem = 255usize.saturating_sub(suffix.len());
+        let mut out = Vec::with_capacity(raw.len().min(max_stem) + suffix.len());
+        out.extend_from_slice(&raw[..raw.len().min(max_stem)]);
+        out.extend_from_slice(suffix);
+        target_dir.join(OsString::from_vec(out))
+    }
+    #[cfg(not(unix))]
+    {
+        let lossy = file_name.to_string_lossy();
+        unique_destination(target_dir, &lossy)
+    }
 }
 
 pub(crate) fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
@@ -1523,12 +2188,11 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
             .write(true)
             .create_new(true)
             .open(dst)?;
-        let copy_res = (|| -> io::Result<()> {
-            io::copy(&mut reader, &mut writer)?;
-            if let Err(err) = writer.set_permissions(meta.permissions())
-                && !is_nonfatal_fs_attr_error(&err)
-            {
-                return Err(err);
+        let owned_id = file_id_for_file(&writer);
+        let write_res = (|| -> io::Result<u64> {
+            let bytes_written = io::copy(&mut reader, &mut writer)?;
+            if bytes_written != meta.len() || reader.metadata()?.len() != meta.len() {
+                return Err(io::Error::other("Source size changed during copy"));
             }
             if let Ok(mtime) = meta.modified()
                 && let Err(err) = writer.set_modified(mtime)
@@ -1537,11 +2201,53 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
                 return Err(err);
             }
             writer.flush()?;
+            if let Err(err) = writer.sync_all()
+                && !is_nonfatal_fs_attr_error(&err)
+            {
+                return Err(err);
+            }
+            if let Err(err) = writer.set_permissions(meta.permissions())
+                && !is_nonfatal_fs_attr_error(&err)
+            {
+                return Err(err);
+            }
+            Ok(bytes_written)
+        })();
+        #[cfg(unix)]
+        let close_res = {
+            use std::os::fd::IntoRawFd;
+            let fd = writer.into_raw_fd();
+            // SAFETY: `fd` is uniquely owned after `into_raw_fd()` and closed exactly once.
+            if unsafe { libc::close(fd) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        #[cfg(not(unix))]
+        let close_res = {
+            drop(writer);
+            Ok(())
+        };
+        let result = (|| -> io::Result<()> {
+            let bytes_written = write_res?;
+            close_res?;
+            let reported_len = fs::symlink_metadata(dst).map(|m| m.len())?;
+            if bytes_written != meta.len() {
+                return Err(io::Error::other("Source size changed during copy"));
+            }
+            if reported_len != meta.len() && !(reported_len == 0 && is_gvfs_path(dst)) {
+                return Err(io::Error::other("Copied file size did not match source"));
+            }
+            sync_parent_dir(dst)?;
             Ok(())
         })();
-        if let Err(err) = copy_res {
-            drop(writer);
-            let _ = fs::remove_file(dst);
+        if let Err(err) = result {
+            if let Some(owned) = owned_id
+                && file_id_for_path(dst, false) == Some(owned)
+            {
+                let _ = fs::remove_file(dst);
+            }
             return Err(err);
         }
         Ok(())
@@ -1568,7 +2274,28 @@ pub fn open_nosymlink(path: &Path) -> io::Result<std::os::raw::c_int> {
     Ok(fd)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn open_nosymlink(path: &Path) -> io::Result<isize> {
+    let handle = win_open_attr_handle(path, false)?;
+    match win_file_info_for_handle(handle) {
+        Ok(info) => {
+            if (info.dw_file_attributes & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                win_close_raw_handle(handle);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing symlink or reparse point",
+                ));
+            }
+            Ok(handle as isize)
+        }
+        Err(err) => {
+            win_close_raw_handle(handle);
+            Err(err)
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn open_nosymlink(path: &Path) -> io::Result<std::os::raw::c_int> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
@@ -1594,7 +2321,29 @@ pub fn fd_matches_expected(fd: std::os::raw::c_int, expected: &fs::Metadata) -> 
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn fd_matches_expected(fd: isize, expected: &fs::Metadata) -> io::Result<bool> {
+    let info = win_file_info_for_handle(fd as *mut std::ffi::c_void)?;
+    if (info.dw_file_attributes & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Ok(false);
+    }
+    let Some(expected_mtime) = expected.modified().ok().and_then(system_time_to_filetime_u64)
+    else {
+        return Ok(false);
+    };
+    Ok(info.file_size() == expected.len() && info.last_write_time_u64() == expected_mtime)
+}
+
+#[cfg(windows)]
+pub(crate) fn fd_matches_file_id(fd: isize, expected_id: (u64, u64)) -> io::Result<bool> {
+    let info = win_file_info_for_handle(fd as *mut std::ffi::c_void)?;
+    if (info.dw_file_attributes & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Ok(false);
+    }
+    Ok(info.file_id() == expected_id)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn fd_matches_expected(_fd: std::os::raw::c_int, _expected: &fs::Metadata) -> io::Result<bool> {
     Ok(true)
 }
@@ -1671,12 +2420,26 @@ fn rename_exchange_with(
             let backup = unique_exchange_backup_path(b)?;
             step_rename(b, &backup)?;
             if let Err(step2_err) = step_rename(a, b) {
-                let _ = step_rename(&backup, b);
+                if let Err(rb_err) = step_rename(&backup, b) {
+                    return Err(io::Error::other(format!(
+                        "Swap failed moving {} to {} ({step2_err}) and rollback failed ({rb_err}); original preserved at {}",
+                        a.display(),
+                        b.display(),
+                        backup.display()
+                    )));
+                }
                 return Err(step2_err);
             }
             if let Err(step3_err) = step_rename(&backup, a) {
                 if step_rename(b, a).is_ok() {
-                    let _ = step_rename(&backup, b);
+                    if let Err(rb_err) = step_rename(&backup, b) {
+                        return Err(io::Error::other(format!(
+                            "Swap failed moving backup to {} ({step3_err}) and rollback to {} failed ({rb_err}); original preserved at {}",
+                            a.display(),
+                            b.display(),
+                            backup.display()
+                        )));
+                    }
                     return Err(step3_err);
                 }
                 return Err(io::Error::other(format!(
@@ -1714,15 +2477,45 @@ pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
         fs::symlink_metadata(a)?;
         return Ok(());
     }
+    let a_meta = fs::symlink_metadata(a)?;
+    let b_meta = fs::symlink_metadata(b)?;
+    #[cfg(windows)]
+    if let (Some((va, _)), Some((vb, _))) = (file_id_for_path(a, false), file_id_for_path(b, false))
+        && va != vb
+    {
+        return Err(io::Error::from_raw_os_error(17)); // ERROR_NOT_SAME_DEVICE
+    }
+    if (a_meta.is_dir() && is_same_or_descendant(a, b))
+        || (b_meta.is_dir() && is_same_or_descendant(b, a))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Cannot swap a folder with itself or its descendant",
+        ));
+    }
     let backup = unique_exchange_backup_path(b)?;
     rename_no_replace(b, &backup)?;
     if let Err(step2_err) = rename_no_replace(a, b) {
-        let _ = rename_no_replace(&backup, b);
+        if let Err(rb_err) = rename_no_replace(&backup, b) {
+            return Err(io::Error::other(format!(
+                "Swap failed moving {} to {} ({step2_err}) and rollback failed ({rb_err}); original preserved at {}",
+                a.display(),
+                b.display(),
+                backup.display()
+            )));
+        }
         return Err(step2_err);
     }
     if let Err(step3_err) = rename_no_replace(&backup, a) {
         if rename_no_replace(b, a).is_ok() {
-            let _ = rename_no_replace(&backup, b);
+            if let Err(rb_err) = rename_no_replace(&backup, b) {
+                return Err(io::Error::other(format!(
+                    "Swap failed moving backup to {} ({step3_err}) and rollback to {} failed ({rb_err}); original preserved at {}",
+                    a.display(),
+                    b.display(),
+                    backup.display()
+                )));
+            }
             return Err(step3_err);
         }
         return Err(io::Error::other(format!(
@@ -1734,12 +2527,53 @@ pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Closes an fd safely, ignoring errors.
+/// Closes an fd or Win32 handle safely, ignoring errors.
+#[cfg(unix)]
 pub fn close_fd(fd: std::os::raw::c_int) {
-    #[cfg(unix)]
     let _ = unsafe { libc::close(fd) };
-    #[cfg(not(unix))]
+}
+
+#[cfg(windows)]
+pub fn close_fd(fd: isize) {
+    if fd != 0 && fd != -1 {
+        win_close_raw_handle(fd as *mut std::ffi::c_void);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn close_fd(fd: std::os::raw::c_int) {
     let _ = fd;
+}
+
+fn is_case_only_rename(src: &Path, dst: &Path) -> bool {
+    if src == dst {
+        return false;
+    }
+    let (Some(sp), Some(dp), Some(sn), Some(dn)) =
+        (src.parent(), dst.parent(), src.file_name(), dst.file_name())
+    else {
+        return false;
+    };
+    #[cfg(windows)]
+    let same_parent = sp.to_string_lossy().to_lowercase() == dp.to_string_lossy().to_lowercase();
+    #[cfg(not(windows))]
+    let same_parent = sp == dp;
+    if !same_parent || sn == dn {
+        return false;
+    }
+    match (sn.to_str(), dn.to_str()) {
+        (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+        _ => {
+            #[cfg(unix)]
+            {
+                sn.as_bytes().eq_ignore_ascii_case(dn.as_bytes())
+            }
+            #[cfg(not(unix))]
+            {
+                sn.to_string_lossy().to_lowercase() == dn.to_string_lossy().to_lowercase()
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1752,11 +2586,17 @@ fn rename_no_replace_with(
         Ok(()) => Ok(()),
         Err(err) if is_renameat2_unsupported(&err) => {
             // Ensure source exists before checking destination so missing source reports ENOENT.
-            fs::symlink_metadata(src)?;
+            let src_meta = fs::symlink_metadata(src)?;
             // Fail closed if destination already exists (file, symlink, or directory — never
-            // silently overwrite an existing file or non-empty directory).
+            // silently overwrite an existing file or non-empty directory), except for a
+            // same-inode case-only rename on case-insensitive filesystems.
             match fs::symlink_metadata(dst) {
-                Ok(_) => return Err(io::Error::from_raw_os_error(libc::EEXIST)),
+                Ok(dst_meta) => {
+                    let same_file = (src_meta.dev(), src_meta.ino()) == (dst_meta.dev(), dst_meta.ino());
+                    if !(same_file && is_case_only_rename(src, dst)) {
+                        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
@@ -1770,14 +2610,52 @@ fn rename_no_replace_with(
 ///
 /// Uses atomic `renameat2(RENAME_NOREPLACE)` first; on filesystems that return
 /// `EINVAL`/`ENOSYS`/`EOPNOTSUPP` (e.g. `gvfsd-fuse`/MTP/SMB/VFAT), verifies via
-/// `symlink_metadata` that `dst` does not exist (returning `AlreadyExists` if it does)
-/// before calling `std::fs::rename`.
+/// `symlink_metadata` that `dst` does not exist (returning `AlreadyExists` if it does,
+/// while allowing same-inode case-only renames) before calling `std::fs::rename`.
 #[cfg(unix)]
 pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     rename_no_replace_with(src, dst, |s, d| renameat2_raw(s, d, libc::RENAME_NOREPLACE))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const ERROR_FILE_EXISTS: i32 = 80;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    if src == dst {
+        fs::symlink_metadata(src)?;
+        return Ok(());
+    }
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: both NUL-terminated UTF-16 paths live for the duration of the call.
+    if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) } != 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS))
+        && is_case_only_rename(src, dst)
+        && let (Some(sid), Some(did)) = (file_id_for_path(src, false), file_id_for_path(dst, false))
+        && sid == did
+    {
+        if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) } != 0 {
+            return Ok(());
+        }
+        return Err(io::Error::last_os_error());
+    }
+    Err(err)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     fs::symlink_metadata(src)?;
     if fs::symlink_metadata(dst).is_ok() {
@@ -1965,7 +2843,8 @@ pub fn open_with_default_app(path: &Path) -> Result<(), String> {
             ) -> isize;
         }
         let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let file: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let clean = strip_windows_verbatim_path(path.to_path_buf());
+        let file: Vec<u16> = clean.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         // SW_SHOWNORMAL = 1; ShellExecuteW returns > 32 on success.
         let rc = unsafe {
             ShellExecuteW(
@@ -2019,21 +2898,29 @@ fn safe_dash_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Detect user-relevant mounted filesystems (`/proc/mounts` on Linux, drive letters on Windows).
+/// Detect user-relevant mounted filesystems (`/proc/mounts` on Linux, `GetLogicalDrives` on Windows).
 pub fn detect_mounts() -> Vec<(String, PathBuf)> {
     #[cfg(windows)]
     {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLogicalDrives() -> u32;
+        }
+        // SAFETY: `GetLogicalDrives` takes no arguments and returns a 26-bit drive bitmask.
+        let mask = unsafe { GetLogicalDrives() };
         let mut mounts = Vec::new();
-        for letter in b'A'..=b'Z' {
-            let root = PathBuf::from(format!("{}:\\", letter as char));
-            if root.exists() {
-                let label = if letter == b'C' {
-                    "Local Disk (C:)".to_owned()
-                } else {
-                    format!("Drive ({}:)", letter as char)
-                };
-                mounts.push((label, root));
+        for i in 0u32..26 {
+            if (mask & (1u32 << i)) == 0 {
+                continue;
             }
+            let letter = (b'A' + i as u8) as char;
+            let root = PathBuf::from(format!("{letter}:\\"));
+            let label = if letter == 'C' {
+                "Local Disk (C:)".to_owned()
+            } else {
+                format!("Drive ({letter}:)")
+            };
+            mounts.push((label, root));
         }
         return mounts;
     }
@@ -2051,7 +2938,8 @@ pub fn detect_mounts() -> Vec<(String, PathBuf)> {
             continue;
         };
 
-        if !dev.starts_with("/dev/") && fs_type != "fuse.sshfs" && fs_type != "cifs" && fs_type != "nfs"
+        if !dev.starts_with("/dev/")
+            && !matches!(fs_type, "fuse.sshfs" | "cifs" | "smb3" | "nfs" | "nfs4")
         {
             continue;
         }
@@ -2112,9 +3000,8 @@ pub fn duplicate_item(src: &Path) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Item has no parent folder"))?;
     let name = src
         .file_name()
-        .and_then(|n| n.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid file name"))?;
-    let dst = unique_destination(parent, name);
+    let dst = unique_destination_os(parent, name);
     copy_recursive(src, &dst)?;
     Ok(dst)
 }
@@ -2195,7 +3082,9 @@ pub(crate) fn build_terminal_argv(spec: &str, dir: &Path) -> Option<(String, Vec
                 || (base == "tilix" && (a == "-w" || a.starts_with("-w=")))
         })
     {
-        argv.push(format!("--working-directory={}", dir.display()).into());
+        let mut arg = std::ffi::OsString::from("--working-directory=");
+        arg.push(dir.as_os_str());
+        argv.push(arg);
     }
     Some((prog, argv))
 }
@@ -2205,6 +3094,7 @@ pub(crate) fn build_terminal_argv(spec: &str, dir: &Path) -> Option<(String, Vec
 pub fn open_terminal_in_with_override(dir: &Path, custom_term: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
+        let clean_dir = strip_windows_verbatim_path(dir.to_path_buf());
         let mut candidates: Vec<String> = Vec::new();
         let custom = custom_term.trim();
         if !custom.is_empty() && !custom.eq_ignore_ascii_case("auto") {
@@ -2215,18 +3105,30 @@ pub fn open_terminal_in_with_override(dir: &Path, custom_term: &str) -> Result<S
                 candidates.push(term.to_owned());
             }
         }
-        for prog in candidates {
-            let mut cmd = Command::new(&prog);
-            if prog.eq_ignore_ascii_case("wt.exe") {
-                cmd.args(["-d"]).arg(dir);
+        for spec in candidates {
+            let tokens = split_terminal_command(&spec);
+            let Some(prog) = tokens.first() else {
+                continue;
+            };
+            let extra_args = &tokens[1..];
+            let base = Path::new(prog)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(prog.as_str());
+            let mut cmd = Command::new(prog);
+            cmd.args(extra_args);
+            if base.eq_ignore_ascii_case("wt.exe") {
+                if !extra_args.iter().any(|a| a == "-d" || a == "--startingDirectory") {
+                    cmd.arg("-d").arg(&clean_dir);
+                }
             } else {
-                cmd.current_dir(dir);
+                cmd.current_dir(&clean_dir);
             }
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             if spawn_detached(&mut cmd).is_ok() {
-                return Ok(prog);
+                return Ok(spec);
             }
         }
         return Err("No Windows terminal found (tried wt.exe, pwsh.exe, powershell.exe, cmd.exe)".to_owned());
@@ -2392,10 +3294,10 @@ fn walk_folder_stats_with_cancel(
     // Include root directory's own allocated blocks in `size_on_disk` (matching `du`).
     stats.size_on_disk = meta_blocks(&root_meta);
 
-    #[cfg(unix)]
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
-    #[cfg(unix)]
-    visited_dirs.insert((root_meta.dev(), root_meta.ino()));
+    if let Some(root_key) = dir_cycle_key(root, &root_meta) {
+        visited_dirs.insert(root_key);
+    }
     #[cfg(unix)]
     let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
     let mut stack = vec![root.to_path_buf()];
@@ -2464,7 +3366,7 @@ fn walk_folder_stats_with_cancel(
                 continue;
             }
 
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_junction(&meta) {
                 stats.symlinks += 1;
                 #[cfg(unix)]
                 let duplicate_hardlink =
@@ -2475,8 +3377,9 @@ fn walk_folder_stats_with_cancel(
                     stats.size_on_disk = stats.size_on_disk.saturating_add(meta_blocks(&meta));
                 }
             } else if meta.is_dir() {
-                #[cfg(unix)]
-                if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                if let Some(key) = dir_cycle_key(&p, &meta)
+                    && !visited_dirs.insert(key)
+                {
                     continue;
                 }
                 stats.dirs += 1;
@@ -2619,47 +3522,87 @@ pub fn set_unix_mode(path: &Path, mode: u32) -> io::Result<()> {
     }
 }
 
-/// Bounded recursive filename search inside `root`.
-pub fn search_recursive(
+/// Returns `true` for Unix virtual pseudo-filesystems (`/proc`, `/sys`, `/dev`) that
+/// should be skipped during recursive filename searches.
+#[cfg(unix)]
+pub(crate) fn is_pseudo_fs_path(path: &Path) -> bool {
+    let normalized = normalize_lexical(path);
+    if !normalized.is_absolute() {
+        return false;
+    }
+    matches!(
+        normalized.components().nth(1),
+        Some(std::path::Component::Normal(seg))
+            if seg == "proc" || seg == "sys" || seg == "dev"
+    )
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_pseudo_fs_path(_path: &Path) -> bool {
+    false
+}
+
+/// Bounded recursive filename search inside `root`, returning `(matches, truncated)`.
+pub(crate) fn search_recursive_with_truncated(
     root: &Path,
     query: &str,
     show_hidden: bool,
     max_results: usize,
-) -> Vec<FileEntry> {
+) -> (Vec<FileEntry>, bool) {
     let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
+    if q.is_empty() || max_results == 0 || is_gvfs_path(root) || is_pseudo_fs_path(root) {
+        return (Vec::new(), false);
     }
     let mut results = Vec::new();
+    let mut truncated = false;
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+    if let Ok(root_meta) = fs::symlink_metadata(root)
+        && let Some(key) = dir_cycle_key(root, &root_meta)
+    {
+        visited_dirs.insert(key);
+    }
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
     const MAX_VISITED: usize = 20_000;
 
     while let Some(dir) = stack.pop() {
         if results.len() >= max_results || visited >= MAX_VISITED {
+            truncated = true;
             break;
+        }
+        if is_gvfs_path(&dir) || is_pseudo_fs_path(&dir) {
+            continue;
         }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
             visited += 1;
             if visited > MAX_VISITED || results.len() >= max_results {
+                truncated = true;
                 break;
             }
             let path = entry.path();
+            if is_gvfs_path(&path) || is_pseudo_fs_path(&path) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !show_hidden && name.starts_with('.') {
+            if !show_hidden && is_hidden_entry(&name, None) {
                 continue;
             }
             let sym_meta = fs::symlink_metadata(&path).ok();
+            #[cfg(windows)]
+            if !show_hidden && is_hidden_entry(&name, sym_meta.as_ref()) {
+                continue;
+            }
             let is_symlink = sym_meta
                 .as_ref()
                 .is_some_and(|m| m.file_type().is_symlink());
+            let is_link_or_junction = sym_meta.as_ref().is_some_and(is_symlink_or_junction);
             let meta = if is_symlink {
                 fs::metadata(&path).ok().or(sym_meta)
             } else {
                 sym_meta
             };
-            let (is_dir, size, modified, mode) = match meta {
+            let (is_dir, size, modified, mode) = match meta.as_ref() {
                 Some(m) => {
                     #[cfg(unix)]
                     let mode = m.permissions().mode();
@@ -2674,7 +3617,13 @@ pub fn search_recursive(
                 }
                 None => (false, 0, None, 0),
             };
-            if is_dir && !is_symlink {
+            if is_dir
+                && !is_link_or_junction
+                && meta
+                    .as_ref()
+                    .and_then(|m| dir_cycle_key(&path, m))
+                    .is_none_or(|k| visited_dirs.insert(k))
+            {
                 stack.push(path.clone());
             }
             if contains_ignore_case(&name, &q) {
@@ -2690,7 +3639,18 @@ pub fn search_recursive(
             }
         }
     }
-    results
+    (results, truncated)
+}
+
+/// Bounded recursive filename search inside `root`.
+#[cfg(test)]
+pub fn search_recursive(
+    root: &Path,
+    query: &str,
+    show_hidden: bool,
+    max_results: usize,
+) -> Vec<FileEntry> {
+    search_recursive_with_truncated(root, query, show_hidden, max_results).0
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2783,16 +3743,17 @@ pub fn disk_space_info_for_path(path: &Path) -> Option<DiskSpaceInfo> {
                 lp_total_number_of_free_bytes: *mut u64,
             ) -> i32;
         }
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let mut avail = 0u64;
-        let mut total = 0u64;
-        let mut free = 0u64;
-        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
-        if ok != 0 {
-            Some(DiskSpaceInfo::from_counts(total, free, avail))
-        } else {
-            None
-        }
+        let try_query = |p: &Path| -> Option<DiskSpaceInfo> {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let mut avail = 0u64;
+            let mut total = 0u64;
+            let mut free = 0u64;
+            // SAFETY: `wide` is NUL-terminated UTF-16 and output pointers are valid locals.
+            let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+            (ok != 0).then(|| DiskSpaceInfo::from_counts(total, free, avail))
+        };
+        let clean = strip_windows_verbatim_path(path.to_path_buf());
+        try_query(&clean).or_else(|| clean.parent().and_then(try_query))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -3190,7 +4151,7 @@ pub fn list_location_suggestions(
             if results.len() >= limit {
                 break;
             }
-            if cand.is_dir() && seen.insert(cand.clone()) {
+            if !is_gvfs_path(cand) && cand.is_dir() && seen.insert(cand.clone()) {
                 results.push(cand.clone());
             }
         }
@@ -3227,6 +4188,7 @@ pub fn list_location_suggestions(
     let include_hidden = show_hidden || name_prefix.starts_with('.');
 
     if let Some(ref pdir) = parent_dir
+        && !is_gvfs_path(pdir)
         && pdir.is_dir()
         && let Ok(read_dir) = fs::read_dir(pdir)
     {
@@ -3235,6 +4197,9 @@ pub fn list_location_suggestions(
 
         for entry in read_dir.take(MAX_SCAN_ENTRIES).flatten() {
             let path = entry.path();
+            if is_gvfs_path(&path) {
+                continue;
+            }
             let is_dir = match entry.file_type() {
                 Ok(ft) if ft.is_dir() => true,
                 Ok(ft) if ft.is_symlink() => fs::metadata(&path).is_ok_and(|m| m.is_dir()),
@@ -3244,7 +4209,11 @@ pub fn list_location_suggestions(
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !include_hidden && name.starts_with('.') {
+            if !include_hidden && is_hidden_entry(&name, None) {
+                continue;
+            }
+            #[cfg(windows)]
+            if !include_hidden && is_hidden_entry(&name, entry.metadata().ok().as_ref()) {
                 continue;
             }
             if prefix_lower.is_empty() || starts_with_ignore_case(&name, &prefix_lower) {
@@ -3273,7 +4242,11 @@ pub fn list_location_suggestions(
         let mut extra_seen: HashSet<PathBuf> = HashSet::new();
 
         for (idx, cand) in places.iter().chain(recent.iter()).enumerate() {
-            if seen.contains(cand) || !extra_seen.insert(cand.clone()) || !cand.is_dir() {
+            if seen.contains(cand)
+                || !extra_seen.insert(cand.clone())
+                || is_gvfs_path(cand)
+                || !cand.is_dir()
+            {
                 continue;
             }
             let path_str = cand.to_string_lossy();
@@ -4405,7 +5378,8 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> String {
         };
         #[cfg(not(unix))]
         let raw_bytes: std::borrow::Cow<'_, [u8]> = {
-            let s = p.to_string_lossy().replace('\\', "/");
+            let clean = strip_windows_verbatim_path(p.clone());
+            let s = clean.to_string_lossy().replace('\\', "/");
             if s.starts_with('/') {
                 std::borrow::Cow::Owned(s.into_bytes())
             } else {
@@ -4487,6 +5461,7 @@ pub fn parse_uri_list_paths(raw: &str) -> Vec<PathBuf> {
     out
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardBackend {
     WlClipboard,
@@ -4494,10 +5469,12 @@ enum ClipboardBackend {
     Xsel,
 }
 
+#[cfg(not(windows))]
 fn has_nonempty_env(var: &str) -> bool {
     std::env::var_os(var).is_some_and(|v| !v.is_empty())
 }
 
+#[cfg(not(windows))]
 fn clipboard_backend_order(has_wayland: bool, has_x11: bool) -> Vec<ClipboardBackend> {
     let mut order = Vec::with_capacity(3);
     if has_wayland {
@@ -4510,8 +5487,101 @@ fn clipboard_backend_order(has_wayland: bool, has_x11: bool) -> Vec<ClipboardBac
     order
 }
 
-/// Writes `text/uri-list` to the Linux OS clipboard (`wl-copy` on Wayland, with `xclip` / `xsel`
-/// fallback on XWayland and X11) on a detached background thread.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinDropFiles {
+    p_files: u32,
+    pt_x: i32,
+    pt_y: i32,
+    f_nc: i32,
+    f_wide: i32,
+}
+
+#[cfg(windows)]
+fn write_win32_clipboard_files(paths: &[PathBuf]) {
+    use std::os::windows::ffi::OsStrExt;
+    const CF_HDROP: u32 = 15;
+    const GHND: u32 = 0x0042; // GMEM_MOVEABLE | GMEM_ZEROINIT
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(u_format: u32, h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut std::ffi::c_void;
+        fn GlobalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn GlobalLock(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn GlobalUnlock(h_mem: *mut std::ffi::c_void) -> i32;
+    }
+
+    let mut utf16: Vec<u16> = Vec::new();
+    for p in paths {
+        let clean = strip_windows_verbatim_path(p.clone());
+        utf16.extend(clean.as_os_str().encode_wide());
+        utf16.push(0);
+    }
+    utf16.push(0);
+
+    let header_size = std::mem::size_of::<WinDropFiles>();
+    let Some(list_bytes) = utf16.len().checked_mul(std::mem::size_of::<u16>()) else {
+        return;
+    };
+    let Some(total_bytes) = header_size.checked_add(list_bytes) else {
+        return;
+    };
+
+    // SAFETY: allocates a `DROPFILES` header (20 bytes) followed by double-NUL-terminated UTF-16
+    // paths and transfers ownership to the clipboard only when `SetClipboardData` succeeds.
+    unsafe {
+        let hmem = GlobalAlloc(GHND, total_bytes);
+        if hmem.is_null() {
+            return;
+        }
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            return;
+        }
+        let header = WinDropFiles {
+            p_files: header_size as u32,
+            pt_x: 0,
+            pt_y: 0,
+            f_nc: 0,
+            f_wide: 1,
+        };
+        std::ptr::write_unaligned(ptr.cast::<WinDropFiles>(), header);
+        std::ptr::copy_nonoverlapping(
+            utf16.as_ptr(),
+            ptr.add(header_size).cast::<u16>(),
+            utf16.len(),
+        );
+        let _ = GlobalUnlock(hmem);
+
+        let mut opened = false;
+        for _ in 0..3 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
+            let _ = GlobalFree(hmem);
+            return;
+        }
+        if EmptyClipboard() == 0 || SetClipboardData(CF_HDROP, hmem).is_null() {
+            let _ = GlobalFree(hmem);
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+/// Writes copied file paths to the OS clipboard (`CF_HDROP` on Windows, `text/uri-list` via
+/// `wl-copy` / `xclip` / `xsel` on Linux) on a detached background thread.
 pub fn write_os_file_clipboard(paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
@@ -4519,22 +5589,7 @@ pub fn write_os_file_clipboard(paths: Vec<PathBuf>) {
     #[cfg(windows)]
     {
         std::thread::spawn(move || {
-            use std::os::windows::process::CommandExt;
-            let quoted: Vec<String> = paths
-                .iter()
-                .map(|p| {
-                    let clean = strip_windows_verbatim_path(p.clone());
-                    format!("'{}'", clean.to_string_lossy().replace('\'', "''"))
-                })
-                .collect();
-            let script = format!("Set-Clipboard -Path @({})", quoted.join(","));
-            let mut cmd = Command::new("powershell.exe");
-            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000);
-            let _ = cmd.status();
+            write_win32_clipboard_files(&paths);
         });
         return;
     }
@@ -4588,9 +5643,13 @@ pub fn write_os_file_clipboard(paths: Vec<PathBuf>) {
     }
 }
 
+#[cfg(not(windows))]
 const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(750);
+#[cfg(not(windows))]
 const CLIPBOARD_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(not(windows))]
 const MAX_CLIPBOARD_URI_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(windows))]
 const MAX_CLIPBOARD_TARGETS_BYTES: usize = 64 * 1024;
 const MAX_CLIPBOARD_PAYLOAD_BYTES: usize = 20 * 1024 * 1024;
 
@@ -4601,6 +5660,7 @@ pub enum ClipboardPayload {
     Text(String),
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClipboardMimeChoice {
     UriList(String),
@@ -4609,6 +5669,7 @@ enum ClipboardMimeChoice {
     Text(String),
 }
 
+#[cfg(not(windows))]
 fn choose_clipboard_mime_order(targets_output: &str) -> Vec<ClipboardMimeChoice> {
     let targets: Vec<String> = targets_output
         .lines()
@@ -4646,6 +5707,7 @@ fn choose_clipboard_mime_order(targets_output: &str) -> Vec<ClipboardMimeChoice>
     choices
 }
 
+#[cfg(not(windows))]
 fn read_os_clipboard_payload_with(
     list_targets: impl FnOnce() -> Option<Vec<u8>>,
     mut read_mime: impl FnMut(&str, usize) -> Option<Vec<u8>>,
@@ -4709,6 +5771,7 @@ fn read_os_clipboard_payload_with(
     None
 }
 
+#[cfg(not(windows))]
 fn decode_xsel_clipboard_bytes(bytes: &[u8]) -> Option<ClipboardPayload> {
     if bytes.is_empty() {
         return None;
@@ -4774,44 +5837,121 @@ pub(crate) fn read_win32_clipboard_text() -> Option<String> {
     }
 }
 
-/// Reads the Linux OS clipboard (`Files`, `ImagePng`, or `Text`) via `wl-paste --list-types`
-/// (Wayland), falling back to `xclip -t TARGETS` and `xsel --clipboard --output` (XWayland/X11),
-/// bounded by a wall-clock timeout and a 20 MiB cap.
+#[cfg(windows)]
+fn read_win32_clipboard_files() -> Option<Vec<PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    const CF_HDROP: u32 = 15;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(u_format: u32) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn DragQueryFileW(
+            h_drop: *mut std::ffi::c_void,
+            i_file: u32,
+            lpsz_file: *mut u16,
+            cch: u32,
+        ) -> u32;
+    }
+    // SAFETY: reads clipboard-owned `HDROP` via `DragQueryFileW` without calling `DragFinish`.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let result = (|| {
+            let hdrop = GetClipboardData(CF_HDROP);
+            if hdrop.is_null() {
+                return None;
+            }
+            let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0).min(100_000);
+            if count == 0 {
+                return None;
+            }
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len as usize).saturating_add(1)];
+                let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+                if copied == 0 {
+                    continue;
+                }
+                let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..copied as usize]));
+                if path.symlink_metadata().is_ok() {
+                    paths.push(strip_windows_verbatim_path(path));
+                }
+            }
+            (!paths.is_empty()).then_some(paths)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(windows)]
+fn read_win32_clipboard_png() -> Option<Vec<u8>> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(u_format: u32) -> *mut std::ffi::c_void;
+        fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn GlobalUnlock(h_mem: *mut std::ffi::c_void) -> i32;
+        fn GlobalSize(h_mem: *mut std::ffi::c_void) -> usize;
+    }
+    let fmt_name: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+    // SAFETY: reads registered `"PNG"` clipboard format bounded by `MAX_CLIPBOARD_PAYLOAD_BYTES`.
+    unsafe {
+        let png_fmt = RegisterClipboardFormatW(fmt_name.as_ptr());
+        if png_fmt == 0 || OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(png_fmt);
+            if handle.is_null() {
+                return None;
+            }
+            let size = GlobalSize(handle);
+            if size == 0 || size > MAX_CLIPBOARD_PAYLOAD_BYTES {
+                return None;
+            }
+            let ptr = GlobalLock(handle) as *const u8;
+            if ptr.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+            let _ = GlobalUnlock(handle);
+            Some(bytes)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// Reads the OS clipboard (`Files`, `ImagePng`, or `Text`) via native Win32 APIs on Windows
+/// (`CF_HDROP`, registered `"PNG"`, `CF_UNICODETEXT`), or `wl-paste` / `xclip` / `xsel` on Linux.
 pub fn read_os_clipboard_payload() -> Option<ClipboardPayload> {
     #[cfg(windows)]
     {
-        // 1. Check for copied files (FileDropList) first.
-        let mut drop_cmd = Command::new("powershell.exe");
-        drop_cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName }",
-        ]);
-        if let Some(bytes) =
-            run_command_output_with_timeout(&mut drop_cmd, CLIPBOARD_PAYLOAD_TIMEOUT, MAX_CLIPBOARD_URI_BYTES)
-        {
-            let paths: Vec<PathBuf> = String::from_utf8_lossy(&bytes)
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.symlink_metadata().is_ok())
-                .collect();
-            if !paths.is_empty() {
-                return Some(ClipboardPayload::Files(paths));
-            }
+        if let Some(paths) = read_win32_clipboard_files() {
+            return Some(ClipboardPayload::Files(paths));
         }
-        // 2. Fallback to plain text clipboard.
-        let mut text_cmd = Command::new("powershell.exe");
-        text_cmd.args(["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"]);
-        if let Some(bytes) =
-            run_command_output_with_timeout(&mut text_cmd, CLIPBOARD_PAYLOAD_TIMEOUT, MAX_CLIPBOARD_PAYLOAD_BYTES)
+        if let Some(png) = read_win32_clipboard_png() {
+            return Some(ClipboardPayload::ImagePng(png));
+        }
+        if let Some(text) = read_win32_clipboard_text()
+            && !text.is_empty()
         {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            if !text.is_empty() {
-                return Some(ClipboardPayload::Text(text));
-            }
+            return Some(ClipboardPayload::Text(text));
         }
         return None;
     }
@@ -6872,6 +8012,251 @@ rootfs / rootfs rw 0 0\n\
                     .expect("fuseblk mount should parse");
             assert_eq!(fst_fuseblk, "fuseblk");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_entry_name_windows_rejects_reserved_chars_trailing_and_dos_names() {
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a/b",
+            r"a\b",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b>c",
+            "a|b",
+            "ctrl\x01name",
+            "ctrl\x1fname",
+            "trail.",
+            "trail ",
+            "CON",
+            "con.txt",
+            "CON .txt",
+            "PrN",
+            "aux.tar.gz",
+            "NUL",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9.bin",
+        ] {
+            assert!(
+                validate_entry_name_windows(bad).is_err(),
+                "expected Windows validation failure for {bad:?}"
+            );
+        }
+        let too_long_utf16 = "a".repeat(256);
+        assert!(validate_entry_name_windows(&too_long_utf16).is_err());
+        // 128 supplementary-plane emoji = 256 UTF-16 code units -> rejected.
+        let too_long_emoji = "🚀".repeat(128);
+        assert!(validate_entry_name_windows(&too_long_emoji).is_err());
+
+        for good in ["ok.txt", "CON1.txt", "CONSOLE", "LPT0", "notes (copy).md", "🚀"] {
+            assert!(
+                validate_entry_name_windows(good).is_ok(),
+                "expected Windows validation pass for {good:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unique_destination_clamps_long_names_and_handles_non_utf8_unix() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = make_temp_dir("unique-clamp");
+        let long_name = format!("{}.txt", "a".repeat(251));
+        assert_eq!(long_name.len(), 255);
+        fs::write(dir.join(&long_name), b"orig").unwrap();
+
+        let copy1 = unique_destination(&dir, &long_name);
+        let copy1_name = copy1.file_name().unwrap().to_str().unwrap();
+        assert!(copy1_name.len() <= 255, "name overflowed NAME_MAX: {}", copy1_name.len());
+        assert!(copy1_name.ends_with(" (copy).txt"), "unexpected name: {copy1_name}");
+        fs::write(&copy1, b"c1").unwrap();
+
+        let copy2 = unique_destination(&dir, &long_name);
+        assert!(copy2.file_name().unwrap().len() <= 255);
+        assert_ne!(copy2, copy1);
+
+        // Non-UTF-8 raw Unix filename preserves raw bytes in duplicate_item.
+        let raw_name = OsString::from_vec(b"bad_\xff_file".to_vec());
+        let raw_path = dir.join(&raw_name);
+        fs::write(&raw_path, b"raw-bytes").unwrap();
+        let dup = duplicate_item(&raw_path).unwrap();
+        let dup_bytes = dup.file_name().unwrap().as_bytes();
+        assert!(dup_bytes.starts_with(b"bad_\xff_file"), "raw bytes lost: {dup_bytes:?}");
+        assert!(dup_bytes.ends_with(b" (copy)"));
+        assert_eq!(fs::read(&dup).unwrap(), b"raw-bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_no_replace_fallback_allows_case_only_same_inode_and_rejects_other_inode() {
+        let dir = make_temp_dir("rename-case-fallback");
+        let lower = dir.join("foo.txt");
+        let upper = dir.join("FOO.txt");
+        fs::write(&lower, b"same-file").unwrap();
+        // Hardlink simulates a case-insensitive filesystem resolving FOO.txt to foo.txt.
+        fs::hard_link(&lower, &upper).unwrap();
+
+        rename_no_replace_with(&lower, &upper, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+        })
+        .expect("same-inode case-only rename should succeed on fallback FS");
+        assert_eq!(fs::read(&upper).unwrap(), b"same-file");
+
+        // Different inode with case-only name must still fail with AlreadyExists.
+        let lower2 = dir.join("bar.txt");
+        let upper2 = dir.join("BAR.txt");
+        fs::write(&lower2, b"one").unwrap();
+        fs::write(&upper2, b"two").unwrap();
+        let err = rename_no_replace_with(&lower2, &upper2, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        // Same-inode hardlink with a DIFFERENT (non-case-only) name must still fail with AlreadyExists.
+        let link_a = dir.join("hard_a.txt");
+        let link_b = dir.join("hard_b.txt");
+        fs::write(&link_a, b"hl").unwrap();
+        fs::hard_link(&link_a, &link_b).unwrap();
+        let err_hl = rename_no_replace_with(&link_a, &link_b, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+        })
+        .unwrap_err();
+        assert_eq!(err_hl.kind(), io::ErrorKind::AlreadyExists);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_terminal_argv_preserves_non_utf8_working_dir_bytes() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let dir = PathBuf::from(OsString::from_vec(b"/tmp/dir_\xff_test".to_vec()));
+        let (prog, argv) = build_terminal_argv("gnome-terminal", &dir).unwrap();
+        assert_eq!(prog, "gnome-terminal");
+        assert_eq!(argv.len(), 1);
+        assert_eq!(
+            argv[0].as_bytes(),
+            b"--working-directory=/tmp/dir_\xff_test"
+        );
+    }
+
+    #[test]
+    fn rename_exchange_fallback_surfaces_backup_path_when_step2_rollback_fails() {
+        let dir = make_temp_dir("xchg-step2-rb");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"beta").unwrap();
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = rename_exchange_with(
+            &a,
+            &b,
+            |_, _| Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+            |src, dst| {
+                let n = calls.fetch_add(1, AtomicOrdering::SeqCst);
+                match n {
+                    0 => rename_no_replace(src, dst), // b -> backup succeeds
+                    _ => Err(io::Error::from_raw_os_error(libc::EIO)), // step 2 & rollback fail
+                }
+            },
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("original preserved at"), "missing backup path in: {msg}");
+        assert!(msg.contains(".nautix-xchg-"), "missing temp name in: {msg}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_file_preserves_0600_permissions_and_symlinked_dotfiles() {
+        let dir = make_temp_dir("atomic-perms-symlink");
+
+        // 1. Existing 0600 file retains exact 0600 permissions after atomic rewrite.
+        let secret = dir.join("secret.ini");
+        fs::write(&secret, b"old_secret").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write_file(&secret, b"new_secret").unwrap();
+        assert_eq!(fs::read(&secret).unwrap(), b"new_secret");
+        let mode = fs::symlink_metadata(&secret).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600, "atomic_write_file must preserve 0600 mode");
+
+        // 2. GNU Stow-style symlinked config preserves the symlink and updates the target file.
+        let stow_dir = dir.join("dotfiles");
+        fs::create_dir(&stow_dir).unwrap();
+        let real_cfg = stow_dir.join("prefs.ini");
+        fs::write(&real_cfg, b"v1").unwrap();
+        fs::set_permissions(&real_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        let link_cfg = dir.join("prefs.ini");
+        std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+
+        atomic_write_file(&link_cfg, b"v2").unwrap();
+        assert!(
+            fs::symlink_metadata(&link_cfg)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink must NOT be replaced with a regular file"
+        );
+        assert_eq!(fs::read(&real_cfg).unwrap(), b"v2");
+        assert_eq!(fs::read(&link_cfg).unwrap(), b"v2");
+        assert_eq!(
+            fs::symlink_metadata(&real_cfg).unwrap().permissions().mode() & 0o7777,
+            0o600,
+            "resolved symlink target mode must also be preserved"
+        );
+
+        // 3. Broken symlink returns an error without destroying the symlink.
+        let broken_link = dir.join("broken.ini");
+        std::os::unix::fs::symlink(dir.join("missing_target.ini"), &broken_link).unwrap();
+        assert!(atomic_write_file(&broken_link, b"nope").is_err());
+        assert!(
+            fs::symlink_metadata(&broken_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "broken symlink must not be destroyed on error"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_recursive_skips_pseudo_fs_and_reports_truncation() {
+        assert!(is_pseudo_fs_path(Path::new("/proc")));
+        assert!(is_pseudo_fs_path(Path::new("/proc/self/fd")));
+        assert!(is_pseudo_fs_path(Path::new("/sys/class/net")));
+        assert!(is_pseudo_fs_path(Path::new("/dev/null")));
+        assert!(!is_pseudo_fs_path(Path::new("/tmp/proc")));
+
+        let (proc_hits, proc_trunc) = search_recursive_with_truncated(Path::new("/proc"), "stat", false, 10);
+        assert!(proc_hits.is_empty());
+        assert!(!proc_trunc);
+
+        let dir = make_temp_dir("search-trunc");
+        for i in 0..5 {
+            fs::write(dir.join(format!("needle_{i}.txt")), b"x").unwrap();
+        }
+        let (capped, trunc) = search_recursive_with_truncated(&dir, "needle", false, 2);
+        assert_eq!(capped.len(), 2);
+        assert!(trunc, "hitting max_results with more entries must set truncated=true");
+
+        let (all, not_trunc) = search_recursive_with_truncated(&dir, "needle", false, 10);
+        assert_eq!(all.len(), 5);
+        assert!(!not_trunc, "completing below caps must set truncated=false");
 
         let _ = fs::remove_dir_all(&dir);
     }

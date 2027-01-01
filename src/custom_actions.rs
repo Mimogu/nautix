@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -107,13 +108,11 @@ fn backup_unreadable_file(path: &Path, raw: &[u8]) -> io::Result<()> {
 }
 
 /// Save custom actions to an INI file atomically, creating parent directories if needed.
-/// Refuses to overwrite an existing regular file that cannot be read (e.g. mode `000`) to
-/// prevent wiping unreadable user config after a fallback load.
+/// Refuses to overwrite an existing regular file (or symlink to one) that cannot be read
+/// (e.g. mode `000`) to prevent wiping unreadable user config after a fallback load.
 pub fn save_actions_to(path: &Path, actions: &[CustomAction]) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.is_file()
-    {
-        match fs::read(path) {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => match fs::read(path) {
             Ok(existing) => {
                 if std::str::from_utf8(&existing).is_err() {
                     let _ = backup_unreadable_file(path, &existing);
@@ -125,7 +124,14 @@ pub fn save_actions_to(path: &Path, actions: &[CustomAction]) -> Result<(), Stri
                     path.display()
                 ));
             }
+        },
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(format!(
+                "Refusing to overwrite unreadable actions file {}: {e}",
+                path.display()
+            ));
         }
+        _ => {}
     }
 
     let serialized = serialize_actions_ini(actions);
@@ -144,7 +150,7 @@ fn parse_actions_ini(content: &str) -> Vec<CustomAction> {
             continue;
         }
 
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
             if let Some(action) = current.take()
                 && !action.name.is_empty()
                 && !action.command.is_empty()
@@ -152,6 +158,10 @@ fn parse_actions_ini(content: &str) -> Vec<CustomAction> {
                 actions.push(action);
             }
             let id = trimmed[1..trimmed.len() - 1].trim().to_string();
+            if id.is_empty() {
+                current = None;
+                continue;
+            }
             current = Some(CustomAction {
                 id,
                 name: String::new(),
@@ -364,37 +374,31 @@ pub(crate) fn shell_escape_param_word(s: &str, in_double: bool) -> String {
     out
 }
 
-/// Escape a literal value inside a double-quoted backtick substitution (`` "`cmd %f`" ``).
-/// Outer double quotes process `\"`, `\$`, `\``, `\\` before the inner backtick shell parses
-/// the command, so we escape those characters for the outer layer while single-quoting for
-/// the inner command.
-pub(crate) fn shell_escape_double_backtick(s: &str, in_inner_double: bool) -> String {
+/// Escape `\`, `$`, `` ` ``, and `"` once for an enclosing outer double-quoted layer
+/// (such as `` "`...`" `` where the outer double quotes process escapes before the inner shell).
+fn escape_for_outer_double(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
-    if in_inner_double {
-        for ch in s.chars() {
-            match ch {
-                '\\' => out.push_str("\\\\\\\\"),
-                '$' => out.push_str("\\\\\\$"),
-                '`' => out.push_str("\\\\\\`"),
-                '"' => out.push_str("\\\\\\\""),
-                _ => out.push(ch),
+    for ch in s.chars() {
+        match ch {
+            '\\' | '$' | '`' | '"' => {
+                out.push('\\');
+                out.push(ch);
             }
+            _ => out.push(ch),
         }
-    } else {
-        out.push('\'');
-        for ch in s.chars() {
-            match ch {
-                '\'' => out.push_str("'\\\\''"),
-                '\\' => out.push_str("\\\\"),
-                '$' => out.push_str("\\$"),
-                '`' => out.push_str("\\`"),
-                '"' => out.push_str("\\\""),
-                _ => out.push(ch),
-            }
-        }
-        out.push('\'');
     }
     out
+}
+
+fn apply_outer_double_layers(mut s: String, stack: &[ShellFrame]) -> String {
+    let bt_layers = stack
+        .iter()
+        .filter(|f| matches!(f, ShellFrame::Backtick { in_double: true }))
+        .count();
+    for _ in 0..bt_layers {
+        s = escape_for_outer_double(&s);
+    }
+    s
 }
 
 /// POSIX shell quoting/substitution context frame for accurate placeholder expansion.
@@ -417,29 +421,37 @@ impl ShellFrame {
     }
 }
 
-/// Format a literal value safely for the current POSIX shell context (string-display expansion).
-pub(crate) fn format_literal_for_ctx(val: &str, ctx: Option<ShellFrame>) -> String {
-    match ctx {
-        None | Some(ShellFrame::DollarParen) | Some(ShellFrame::Backtick { in_double: false }) => {
-            shell_quote(val)
-        }
+fn format_single_literal_for_top(val: &str, top: Option<ShellFrame>) -> String {
+    match top {
+        None
+        | Some(ShellFrame::DollarParen)
+        | Some(ShellFrame::Backtick { in_double: false })
+        | Some(ShellFrame::Backtick { in_double: true }) => shell_quote(val),
         Some(ShellFrame::SingleQuote) => shell_quote_inner(val),
         Some(ShellFrame::DoubleQuote) => format!("\"{}\"", shell_quote(val)),
         Some(ShellFrame::ParamExpansion { in_double }) => shell_escape_param_word(val, in_double),
-        Some(ShellFrame::Backtick { in_double: true }) => shell_escape_double_backtick(val, false),
-        Some(ShellFrame::BacktickEscapedDouble) => shell_escape_double_backtick(val, true),
+        Some(ShellFrame::BacktickEscapedDouble) => escape_for_outer_double(val),
     }
 }
 
-/// Format multiple literal values safely for the current POSIX shell context.
-pub(crate) fn format_many_literals_for_ctx(vals: &[String], ctx: Option<ShellFrame>) -> String {
-    match ctx {
-        None | Some(ShellFrame::DollarParen) | Some(ShellFrame::Backtick { in_double: false }) => {
-            vals.iter()
-                .map(|v| shell_quote(v))
-                .collect::<Vec<_>>()
-                .join(" ")
-        }
+/// Format a literal value safely for the full active POSIX shell quoting stack (string-display expansion).
+pub(crate) fn format_literal_for_ctx(val: &str, stack: &[ShellFrame]) -> String {
+    let inner = format_single_literal_for_top(val, stack.last().copied());
+    apply_outer_double_layers(inner, stack)
+}
+
+/// Format multiple literal values safely for the full active POSIX shell quoting stack.
+pub(crate) fn format_many_literals_for_ctx(vals: &[String], stack: &[ShellFrame]) -> String {
+    let top = stack.last().copied();
+    let inner = match top {
+        None
+        | Some(ShellFrame::DollarParen)
+        | Some(ShellFrame::Backtick { in_double: false })
+        | Some(ShellFrame::Backtick { in_double: true }) => vals
+            .iter()
+            .map(|v| shell_quote(v))
+            .collect::<Vec<_>>()
+            .join(" "),
         Some(ShellFrame::SingleQuote) => vals
             .iter()
             .map(|v| shell_quote_inner(v))
@@ -458,107 +470,102 @@ pub(crate) fn format_many_literals_for_ctx(vals: &[String], ctx: Option<ShellFra
             .map(|v| shell_escape_param_word(v, in_double))
             .collect::<Vec<_>>()
             .join(" "),
-        Some(ShellFrame::Backtick { in_double: true }) => vals
-            .iter()
-            .map(|v| shell_escape_double_backtick(v, false))
-            .collect::<Vec<_>>()
-            .join(" "),
         Some(ShellFrame::BacktickEscapedDouble) => vals
             .iter()
-            .map(|v| shell_escape_double_backtick(v, true))
+            .map(|v| escape_for_outer_double(v))
             .collect::<Vec<_>>()
             .join(" "),
-    }
+    };
+    apply_outer_double_layers(inner, stack)
 }
 
-/// Format a safe shell variable reference (e.g. `_NAUTIX_F`) for the current POSIX context.
+/// Format a safe shell variable reference (e.g. `_NAUTIX_F`) for the full active POSIX context.
 /// Because the untrusted path lives in an env var / positional arg rather than the script text,
-/// shell metacharacters (`$(...)`, backticks, `$VAR`, quotes, newlines, non-UTF-8 bytes) can
-/// NEVER be parsed or executed by `sh`.
-pub(crate) fn format_var_ref_for_ctx(var_name: &str, ctx: Option<ShellFrame>) -> String {
-    match ctx {
+/// and enclosing double-quoted backtick layers escape `$`/`"`/`\`/`` ` ``, shell metacharacters
+/// can NEVER be parsed or executed by either outer or inner `sh`.
+#[cfg(any(unix, test))]
+pub(crate) fn format_var_ref_for_ctx(var_name: &str, stack: &[ShellFrame]) -> String {
+    let inner = match stack.last().copied() {
         None
         | Some(ShellFrame::DollarParen)
         | Some(ShellFrame::Backtick { in_double: false })
+        | Some(ShellFrame::Backtick { in_double: true })
         | Some(ShellFrame::ParamExpansion { in_double: false }) => {
             format!("\"${{{var_name}}}\"")
         }
         Some(ShellFrame::DoubleQuote)
         | Some(ShellFrame::ParamExpansion { in_double: true })
         | Some(ShellFrame::BacktickEscapedDouble) => format!("${{{var_name}}}"),
-        Some(ShellFrame::Backtick { in_double: true }) => format!("\\\"${{{var_name}}}\\\""),
         Some(ShellFrame::SingleQuote) => format!("'\"${{{var_name}}}\"'"),
-    }
+    };
+    apply_outer_double_layers(inner, stack)
 }
 
-/// Format a list of shell variable references (or `"$@"` for positional args) for the current context.
+/// Format a list of shell variable references (or `"$@"` for positional args) for the full active context.
+#[cfg(any(unix, test))]
 pub(crate) fn format_many_var_refs_for_ctx(
     var_names: &[String],
     use_at_param: bool,
-    ctx: Option<ShellFrame>,
+    stack: &[ShellFrame],
 ) -> String {
     if !use_at_param && var_names.is_empty() {
         return String::new();
     }
-    if use_at_param {
-        return match ctx {
+    let top = stack.last().copied();
+    let inner = if use_at_param {
+        match top {
             None
             | Some(ShellFrame::DollarParen)
             | Some(ShellFrame::Backtick { in_double: false })
+            | Some(ShellFrame::Backtick { in_double: true })
             | Some(ShellFrame::ParamExpansion { in_double: false }) => "\"$@\"".to_owned(),
             Some(ShellFrame::DoubleQuote)
             | Some(ShellFrame::ParamExpansion { in_double: true })
             | Some(ShellFrame::BacktickEscapedDouble) => "$*".to_owned(),
-            Some(ShellFrame::Backtick { in_double: true }) => "\\\"$@\\\"".to_owned(),
             Some(ShellFrame::SingleQuote) => "'\"$@\"'".to_owned(),
-        };
-    }
-
-    match ctx {
-        None
-        | Some(ShellFrame::DollarParen)
-        | Some(ShellFrame::Backtick { in_double: false })
-        | Some(ShellFrame::ParamExpansion { in_double: false }) => var_names
-            .iter()
-            .map(|v| format!("\"${{{v}}}\""))
-            .collect::<Vec<_>>()
-            .join(" "),
-        Some(ShellFrame::DoubleQuote)
-        | Some(ShellFrame::ParamExpansion { in_double: true })
-        | Some(ShellFrame::BacktickEscapedDouble) => var_names
-            .iter()
-            .map(|v| format!("${{{v}}}"))
-            .collect::<Vec<_>>()
-            .join(" "),
-        Some(ShellFrame::Backtick { in_double: true }) => var_names
-            .iter()
-            .map(|v| format!("\\\"${{{v}}}\\\""))
-            .collect::<Vec<_>>()
-            .join(" "),
-        Some(ShellFrame::SingleQuote) => {
-            let inner = var_names
+        }
+    } else {
+        match top {
+            None
+            | Some(ShellFrame::DollarParen)
+            | Some(ShellFrame::Backtick { in_double: false })
+            | Some(ShellFrame::Backtick { in_double: true })
+            | Some(ShellFrame::ParamExpansion { in_double: false }) => var_names
                 .iter()
                 .map(|v| format!("\"${{{v}}}\""))
                 .collect::<Vec<_>>()
-                .join(" ");
-            format!("'{inner}'")
+                .join(" "),
+            Some(ShellFrame::DoubleQuote)
+            | Some(ShellFrame::ParamExpansion { in_double: true })
+            | Some(ShellFrame::BacktickEscapedDouble) => var_names
+                .iter()
+                .map(|v| format!("${{{v}}}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            Some(ShellFrame::SingleQuote) => {
+                let inner = var_names
+                    .iter()
+                    .map(|v| format!("\"${{{v}}}\""))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("'{inner}'")
+            }
         }
-    }
+    };
+    apply_outer_double_layers(inner, stack)
 }
 
 /// Single-pass POSIX shell-aware placeholder expander shared by `custom_actions` and `open_with`.
 ///
 /// Tracks nested `'...'`, `"..."`, `$(...)`, `${...}`, and `` `...` `` (including double-quoted
-/// backticks with `\"`) so placeholders inside `out="$(dirname %f)/out.mp4"`,
-/// `notify-send "$(basename "%f")"`, `"${X:-%f}"`, or `` "`basename %f`" `` are expanded in the
-/// true active quoting context.
+/// backticks with `\"`) and exposes the full active quoting stack to `emit_placeholder`.
 pub(crate) fn expand_shell_template<F>(
     template: &str,
     supported_codes: &[char],
     mut emit_placeholder: F,
 ) -> (String, bool)
 where
-    F: FnMut(char, Option<ShellFrame>) -> String,
+    F: FnMut(char, &[ShellFrame]) -> String,
 {
     let mut out = String::with_capacity(template.len() + 64);
     let chars: Vec<char> = template.chars().collect();
@@ -580,25 +587,37 @@ where
             && chars[i + 3] == ch
         {
             used_placeholder = true;
-            out.push_str(&emit_placeholder(chars[i + 2], top));
+            out.push_str(&emit_placeholder(chars[i + 2], &stack));
             i += 4;
             continue;
         }
 
-        // Inside double-quoted backticks, strip standalone `\"%f\"` as well.
-        if top == Some(ShellFrame::Backtick { in_double: true })
-            && ch == '\\'
-            && i + 5 < chars.len()
-            && chars[i + 1] == '"'
-            && chars[i + 2] == '%'
-            && supported_codes.contains(&chars[i + 3])
-            && chars[i + 4] == '\\'
-            && chars[i + 5] == '"'
-        {
-            used_placeholder = true;
-            out.push_str(&emit_placeholder(chars[i + 3], top));
-            i += 6;
-            continue;
+        // Inside double-quoted backticks, strip standalone `\"%f\"` or `'%f'` as well.
+        if top == Some(ShellFrame::Backtick { in_double: true }) {
+            if ch == '\\'
+                && i + 5 < chars.len()
+                && chars[i + 1] == '"'
+                && chars[i + 2] == '%'
+                && supported_codes.contains(&chars[i + 3])
+                && chars[i + 4] == '\\'
+                && chars[i + 5] == '"'
+            {
+                used_placeholder = true;
+                out.push_str(&emit_placeholder(chars[i + 3], &stack));
+                i += 6;
+                continue;
+            }
+            if ch == '\''
+                && i + 3 < chars.len()
+                && chars[i + 1] == '%'
+                && supported_codes.contains(&chars[i + 2])
+                && chars[i + 3] == '\''
+            {
+                used_placeholder = true;
+                out.push_str(&emit_placeholder(chars[i + 2], &stack));
+                i += 4;
+                continue;
+            }
         }
 
         // Placeholder expansion (valid in every quoting context).
@@ -611,7 +630,7 @@ where
             }
             if supported_codes.contains(&next) {
                 used_placeholder = true;
-                out.push_str(&emit_placeholder(next, top));
+                out.push_str(&emit_placeholder(next, &stack));
                 i += 2;
                 continue;
             }
@@ -694,6 +713,16 @@ where
                     if next == '"' {
                         stack.pop();
                     }
+                    i += 2;
+                } else if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+                    stack.push(ShellFrame::DollarParen);
+                    out.push('$');
+                    out.push('(');
+                    i += 2;
+                } else if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '{' {
+                    stack.push(ShellFrame::ParamExpansion { in_double: true });
+                    out.push('$');
+                    out.push('{');
                     i += 2;
                 } else if ch == '`' {
                     // Malformed unclosed `\"` before closing backtick: unwind both frames.
@@ -839,76 +868,86 @@ pub fn expand_action_command(command: &str, current_dir: &Path, selected: &[Path
     expanded
 }
 
-/// Build an injection-proof `sh -c` `Command` that passes all selected paths/names/dir via
-/// positional arguments (`"$@"`) and `OsString` environment variables rather than interpolating
-/// untrusted filename bytes into the shell script string.
+/// Build an injection-proof `sh -c` `Command` that passes only the selected paths/names/dir
+/// actually referenced by placeholders via positional arguments (`"$@"`) and `OsString`
+/// environment variables (avoiding `E2BIG` on large selections).
+#[cfg(any(unix, test))]
 fn build_action_sh_command(command: &str, current_dir: &Path, selected: &[PathBuf]) -> Command {
-    let mut name_vars = Vec::with_capacity(selected.len());
-    let mut envs: Vec<(String, OsString)> = Vec::new();
-
-    if let Some(first) = selected.first() {
-        envs.push(("_NAUTIX_F".to_owned(), first.as_os_str().to_os_string()));
-        let first_name = first
-            .file_name()
-            .unwrap_or_else(|| first.as_os_str())
-            .to_os_string();
-        envs.push(("_NAUTIX_N".to_owned(), first_name));
-    }
-    envs.push((
-        "_NAUTIX_D".to_owned(),
-        current_dir.as_os_str().to_os_string(),
-    ));
-
-    for (idx, path) in selected.iter().enumerate() {
-        let var = format!("_NAUTIX_N_{idx}");
-        let name = path
-            .file_name()
-            .unwrap_or_else(|| path.as_os_str())
-            .to_os_string();
-        name_vars.push(var.clone());
-        envs.push((var, name));
-    }
-
     let has_first = !selected.is_empty();
-    let (script, _) = expand_shell_template(command, &['f', 'F', 'n', 'N', 'd'], |code, ctx| {
+    let mut used_f = false;
+    let mut used_big_f = false;
+    let mut used_n = false;
+    let mut used_big_n = false;
+    let mut used_d = false;
+
+    let (script, _) = expand_shell_template(command, &['f', 'F', 'n', 'N', 'd'], |code, stack| {
         match code {
             'f' => {
                 if has_first {
-                    format_var_ref_for_ctx("_NAUTIX_F", ctx)
+                    used_f = true;
+                    format_var_ref_for_ctx("_NAUTIX_F", stack)
                 } else {
                     String::new()
                 }
             }
             'F' => {
                 if has_first {
-                    format_many_var_refs_for_ctx(&[], true, ctx)
+                    used_big_f = true;
+                    format_many_var_refs_for_ctx(&[], true, stack)
                 } else {
                     String::new()
                 }
             }
             'n' => {
                 if has_first {
-                    format_var_ref_for_ctx("_NAUTIX_N", ctx)
+                    used_n = true;
+                    format_var_ref_for_ctx("_NAUTIX_N", stack)
                 } else {
                     String::new()
                 }
             }
-            'N' => format_many_var_refs_for_ctx(&name_vars, false, ctx),
-            'd' => format_var_ref_for_ctx("_NAUTIX_D", ctx),
+            'N' => {
+                if has_first {
+                    used_big_n = true;
+                    let name_vars: Vec<String> =
+                        (0..selected.len()).map(|i| format!("_NAUTIX_N_{i}")).collect();
+                    format_many_var_refs_for_ctx(&name_vars, false, stack)
+                } else {
+                    String::new()
+                }
+            }
+            'd' => {
+                used_d = true;
+                format_var_ref_for_ctx("_NAUTIX_D", stack)
+            }
             _ => String::new(),
         }
     });
 
     let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(&script)
-        .arg("nautix-action")
-        .args(selected)
-        .stdin(Stdio::null())
+    cmd.arg("-c").arg(&script).arg("nautix-action");
+    if used_big_f {
+        cmd.args(selected);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for (k, v) in envs {
-        cmd.env(k, v);
+
+    if used_f && let Some(first) = selected.first() {
+        cmd.env("_NAUTIX_F", first.as_os_str());
+    }
+    if used_n && let Some(first) = selected.first() {
+        let first_name = first.file_name().unwrap_or_else(|| first.as_os_str());
+        cmd.env("_NAUTIX_N", first_name);
+    }
+    if used_d {
+        cmd.env("_NAUTIX_D", current_dir.as_os_str());
+    }
+    if used_big_n {
+        for (idx, path) in selected.iter().enumerate() {
+            let name = path.file_name().unwrap_or_else(|| path.as_os_str());
+            cmd.env(format!("_NAUTIX_N_{idx}"), name);
+        }
     }
     if current_dir.is_dir() {
         cmd.current_dir(current_dir);
@@ -916,9 +955,147 @@ fn build_action_sh_command(command: &str, current_dir: &Path, selected: &[PathBu
     cmd
 }
 
-/// Expand placeholders in `action.command` and execute it asynchronously via `sh -c`
-/// using positional arguments and environment variables (never interpolating untrusted filenames
-/// into the executed shell code).
+#[cfg(any(windows, test))]
+pub(crate) fn expand_windows_cmd_template<F>(
+    template: &str,
+    supported_codes: &[char],
+    mut emit_placeholder: F,
+) -> (String, bool)
+where
+    F: FnMut(char) -> String,
+{
+    let mut out = String::with_capacity(template.len() + 32);
+    let chars: Vec<char> = template.chars().collect();
+    let mut i = 0usize;
+    let mut used = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if (ch == '"' || ch == '\'')
+            && i + 3 < chars.len()
+            && chars[i + 1] == '%'
+            && supported_codes.contains(&chars[i + 2])
+            && chars[i + 3] == ch
+        {
+            used = true;
+            out.push_str(&emit_placeholder(chars[i + 2]));
+            i += 4;
+            continue;
+        }
+        if ch == '%' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == '%' {
+                out.push('%');
+                i += 2;
+                continue;
+            }
+            if supported_codes.contains(&next) {
+                used = true;
+                out.push_str(&emit_placeholder(next));
+                i += 2;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    (out, used)
+}
+
+#[cfg(any(windows, test))]
+type WindowsActionScript = (String, Vec<(String, usize, bool)>, bool, bool, bool);
+
+#[cfg(any(windows, test))]
+fn format_windows_action_script(command: &str, selected_len: usize) -> WindowsActionScript {
+    // Returns (script, indexed_vars(name, idx, is_name_only), used_f, used_n, used_d)
+    let has_first = selected_len > 0;
+    let mut used_f = false;
+    let mut used_n = false;
+    let mut used_d = false;
+    let mut indexed = Vec::new();
+    let (script, _) =
+        expand_windows_cmd_template(command, &['f', 'F', 'n', 'N', 'd'], |code| match code {
+            'f' if has_first => {
+                used_f = true;
+                "\"%_NAUTIX_F%\"".to_owned()
+            }
+            'F' if has_first => (0..selected_len)
+                .map(|i| {
+                    let var = format!("_NAUTIX_F_{i}");
+                    indexed.push((var.clone(), i, false));
+                    format!("\"%{var}%\"")
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            'n' if has_first => {
+                used_n = true;
+                "\"%_NAUTIX_N%\"".to_owned()
+            }
+            'N' if has_first => (0..selected_len)
+                .map(|i| {
+                    let var = format!("_NAUTIX_N_{i}");
+                    indexed.push((var.clone(), i, true));
+                    format!("\"%{var}%\"")
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            'd' => {
+                used_d = true;
+                "\"%_NAUTIX_D%\"".to_owned()
+            }
+            _ => String::new(),
+        });
+    (script, indexed, used_f, used_n, used_d)
+}
+
+#[cfg(windows)]
+fn build_action_windows_command(
+    command: &str,
+    current_dir: &Path,
+    selected: &[PathBuf],
+) -> Command {
+    use std::os::windows::process::CommandExt;
+
+    let (script, indexed, used_f, used_n, used_d) =
+        format_windows_action_script(command, selected.len());
+    let comspec = std::env::var_os("ComSpec")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| OsString::from("cmd.exe"));
+    let mut cmd = Command::new(comspec);
+    cmd.raw_arg(format!("/S /C \"{script}\""))
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if used_f && let Some(first) = selected.first() {
+        cmd.env("_NAUTIX_F", first.as_os_str());
+    }
+    if used_n && let Some(first) = selected.first() {
+        let name = first.file_name().unwrap_or_else(|| first.as_os_str());
+        cmd.env("_NAUTIX_N", name);
+    }
+    if used_d {
+        cmd.env("_NAUTIX_D", current_dir.as_os_str());
+    }
+    for (var, idx, name_only) in indexed {
+        if let Some(p) = selected.get(idx) {
+            let val = if name_only {
+                p.file_name().unwrap_or_else(|| p.as_os_str())
+            } else {
+                p.as_os_str()
+            };
+            cmd.env(var, val);
+        }
+    }
+    if current_dir.is_dir() {
+        cmd.current_dir(current_dir);
+    }
+    cmd
+}
+
+/// Expand placeholders in `action.command` and execute it asynchronously via `sh -c` on Unix
+/// (or `%ComSpec% /S /C` on Windows) using positional arguments and environment variables.
 /// Returns `Ok(expanded_command)` (display preview) on successful spawn.
 pub fn expand_and_run_action(
     action: &CustomAction,
@@ -930,6 +1107,9 @@ pub fn expand_and_run_action(
     }
 
     let expanded_preview = expand_action_command(&action.command, current_dir, selected);
+    #[cfg(windows)]
+    let mut cmd = build_action_windows_command(&action.command, current_dir, selected);
+    #[cfg(not(windows))]
     let mut cmd = build_action_sh_command(&action.command, current_dir, selected);
 
     crate::fs_ops::spawn_detached(&mut cmd)
@@ -1692,5 +1872,103 @@ mod tests {
             on_files: true,
         };
         assert_eq!(check_action_availability(&act, &caps), Ok(()));
+    }
+
+    #[test]
+    fn nested_backtick_single_quote_and_dollar_paren_block_injection() {
+        let dir = Path::new("/tmp");
+        let nasty = vec![PathBuf::from("/tmp/$(echo PWNED)`echo PWN2`'\"}end.txt")];
+        let expected_full = "/tmp/$(echo PWNED)`echo PWN2`'\"}end.txt";
+        let expected_base = "$(echo PWNED)`echo PWN2`'\"}end.txt";
+
+        for &(tpl, expected) in &[
+            ("printf '%s' \"`printf '%s' '%f'`\"", expected_full),
+            ("printf '%s' \"`printf '%s' %f`\"", expected_full),
+            ("printf '%s' \"`printf '%s' \\\"$(basename %f)\\\"`\"", expected_base),
+            ("printf '%s' \"`printf '%s' \\\"$(printf '%s' '%f')\\\"`\"", expected_full),
+        ] {
+            let expanded = expand_action_command(tpl, dir, &nasty);
+            let out_str = Command::new("sh")
+                .arg("-c")
+                .arg(&expanded)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out_str.stdout),
+                expected,
+                "expand_action_command injection in `{tpl}` -> `{expanded}`"
+            );
+
+            let mut cmd = build_action_sh_command(tpl, dir, &nasty);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let out_exec = cmd.output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out_exec.stdout),
+                expected,
+                "build_action_sh_command injection in `{tpl}`"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_ini_section_does_not_overwrite_previous_action_and_symlink_save_refuses_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ini = "\
+[first]
+name=First
+command=echo first
+[]
+name=ShouldIgnore
+command=echo evil
+[second]
+name=Second
+command=echo second
+";
+        let parsed = parse_actions_ini(ini);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "First");
+        assert_eq!(parsed[0].command, "echo first");
+        assert_eq!(parsed[1].name, "Second");
+
+        let dir = unique_temp_path("symlink_guard").parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.ini");
+        let link = dir.join("actions.ini");
+        fs::write(&target, b"[keep]\nname=Keep\ncommand=true\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(
+                save_actions_to(&link, &default_starter_actions()).is_err(),
+                "must refuse to replace symlink pointing to unreadable actions file"
+            );
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(fs::read_to_string(&target).unwrap().contains("name=Keep"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_action_sh_command_trims_unused_env_and_args() {
+        let dir = Path::new("/tmp");
+        let selected = vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")];
+        let cmd_none = build_action_sh_command("echo hi", dir, &selected);
+        assert!(cmd_none.get_envs().count() == 0);
+        assert_eq!(cmd_none.get_args().count(), 3); // -c, script, $0
+
+        let cmd_d = build_action_sh_command("ls %d", dir, &selected);
+        let keys: Vec<_> = cmd_d.get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        assert_eq!(keys, vec!["_NAUTIX_D"]);
+        assert_eq!(cmd_d.get_args().count(), 3);
+
+        let cmd_big_f = build_action_sh_command("ls %F", dir, &selected);
+        assert_eq!(cmd_big_f.get_envs().count(), 0);
+        assert_eq!(cmd_big_f.get_args().count(), 5); // -c, script, $0, a.txt, b.txt
+
+        let (win_script, indexed, uf, un, ud) = format_windows_action_script("copy %f %d", 2);
+        assert_eq!(win_script, "copy \"%_NAUTIX_F%\" \"%_NAUTIX_D%\"");
+        assert!(uf && !un && ud && indexed.is_empty());
     }
 }

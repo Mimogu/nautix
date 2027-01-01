@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -142,14 +142,14 @@ impl ImageToolsWorker {
                     repaint_ctx.request_repaint();
                 }
             })
-            .expect("failed to spawn image tools worker");
+            .ok();
 
         Self {
-            req_tx: Some(req_tx),
+            req_tx: handle.as_ref().map(|_| req_tx),
             res_rx,
             latest_gen,
             active_cancel,
-            handle: Some(handle),
+            handle,
         }
     }
 
@@ -233,6 +233,9 @@ fn process_single_image(
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
+    if crate::fs_ops::is_gvfs_path(src) {
+        return Err("Cannot process images directly on a GVFS remote mount".to_owned());
+    }
 
     let meta = fs::metadata(src).map_err(|e| format!("Cannot inspect image: {e}"))?;
     if !meta.is_file() {
@@ -260,6 +263,9 @@ fn process_single_image(
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
+    if crate::fs_ops::is_gvfs_path(src) {
+        return Err("Cannot process images directly on a GVFS remote mount".to_owned());
+    }
 
     let mut img = reader
         .decode()
@@ -267,6 +273,9 @@ fn process_single_image(
 
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
+    }
+    if crate::fs_ops::is_gvfs_path(src) {
+        return Err("Cannot process images directly on a GVFS remote mount".to_owned());
     }
 
     img = match cfg.rotate {
@@ -292,21 +301,109 @@ fn process_single_image(
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
+    if crate::fs_ops::is_gvfs_path(src) {
+        return Err("Cannot process images directly on a GVFS remote mount".to_owned());
+    }
 
     let (target_fmt, ext) = resolve_output_format(src, cfg.format);
     let normalized = normalize_for_format(img, target_fmt)?;
 
-    let clean_suffix: String = cfg
-        .suffix
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, '/' | '\\' | '\0'))
-        .collect();
+    let clean_suffix = cfg.suffix.trim();
     let mut stem_with_suffix = OsString::from(stem_os);
-    stem_with_suffix.push(&clean_suffix);
+    stem_with_suffix.push(clean_suffix);
+    validate_output_filename(clean_suffix, &stem_with_suffix, ext)?;
 
     let dest = save_image_atomic(parent_dir, &stem_with_suffix, ext, &normalized, target_fmt)?;
     Ok(Some(dest))
+}
+
+#[cfg(any(windows, test))]
+fn validate_windows_output_name(name: &str) -> Result<(), String> {
+    if name.chars().any(|c| {
+        matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) <= 0x1F
+    }) {
+        return Err("Output filename contains forbidden Windows character".to_owned());
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("Output filename cannot end with '.' or space on Windows".to_owned());
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err("Output filename is reserved on Windows".to_owned());
+    }
+    if name.encode_utf16().count() > 255 {
+        return Err("Output filename exceeds 255 UTF-16 code units".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_output_filename(
+    suffix: &str,
+    stem_with_suffix: &OsStr,
+    ext: &str,
+) -> Result<(), String> {
+    if suffix.chars().any(|c| matches!(c, '/' | '\\' | '\0')) {
+        return Err("Suffix cannot contain '/', '\\\\', or NUL".to_owned());
+    }
+    let mut final_name = OsString::from(stem_with_suffix);
+    if !ext.is_empty() {
+        final_name.push(".");
+        final_name.push(ext);
+    }
+    if final_name.is_empty() || final_name == OsStr::new(".") || final_name == OsStr::new("..") {
+        return Err("Invalid output filename".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = final_name.as_bytes();
+        if bytes.iter().any(|&b| b == b'/' || b == 0) {
+            return Err("Output filename cannot contain '/' or NUL".to_owned());
+        }
+        if bytes.len() > 255 {
+            return Err("Output filename exceeds 255 bytes".to_owned());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let name = final_name.to_string_lossy();
+        validate_windows_output_name(&name)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let name = final_name.to_string_lossy();
+        if name.chars().any(|c| matches!(c, '/' | '\\' | '\0')) {
+            return Err("Output filename cannot contain path separators or NUL".to_owned());
+        }
+        if name.len() > 255 {
+            return Err("Output filename exceeds 255 bytes".to_owned());
+        }
+    }
+    Ok(())
 }
 
 fn flatten_to_rgb8_on_white(img: &DynamicImage) -> image::RgbImage {
@@ -365,37 +462,24 @@ fn normalize_for_format(img: DynamicImage, fmt: ImageFormat) -> Result<DynamicIm
     }
 }
 
-fn unique_destination_os(parent_dir: &Path, stem_with_suffix: &OsStr, ext: &str) -> PathBuf {
-    let build_name = |copy_suffix: Option<&str>| -> OsString {
-        let mut name = OsString::from(stem_with_suffix);
-        if let Some(cs) = copy_suffix {
-            name.push(cs);
-        }
-        name.push(".");
-        name.push(ext);
-        name
-    };
-
-    let candidate = parent_dir.join(build_name(None));
-    if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
-        return candidate;
+fn candidate_dest_path(
+    parent_dir: &Path,
+    stem_with_suffix: &OsStr,
+    ext: &str,
+    attempt: u32,
+) -> PathBuf {
+    let mut name = OsString::from(stem_with_suffix);
+    if attempt == 1 {
+        name.push(" (copy)");
+    } else if attempt > 1 && attempt < 10_000 {
+        name.push(format!(" (copy {attempt})"));
+    } else if attempt >= 10_000 {
+        let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        name.push(format!(".copy-{}-{seq}", std::process::id()));
     }
-
-    for n in 1u32..10_000 {
-        let suffix = if n == 1 {
-            " (copy)".to_owned()
-        } else {
-            format!(" (copy {n})")
-        };
-        let next = parent_dir.join(build_name(Some(&suffix)));
-        if !next.exists() && fs::symlink_metadata(&next).is_err() {
-            return next;
-        }
-    }
-
-    let mut fallback = build_name(None);
-    fallback.push(".copy");
-    parent_dir.join(fallback)
+    name.push(".");
+    name.push(ext);
+    parent_dir.join(name)
 }
 
 fn save_image_atomic(
@@ -405,21 +489,37 @@ fn save_image_atomic(
     img: &DynamicImage,
     fmt: ImageFormat,
 ) -> Result<PathBuf, String> {
-    let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent_dir.join(format!(".nautix-img.{}.{seq}.tmp", std::process::id()));
+    let (tmp_path, file) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let cand = parent_dir.join(format!(".nautix-img.{}.{seq}.tmp", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&cand) {
+                Ok(f) => {
+                    created = Some((cand, f));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Failed to create temporary output file: {e}")),
+            }
+        }
+        created.ok_or_else(|| {
+            "Failed to create temporary output file: too many name collisions".to_owned()
+        })?
+    };
 
     let write_res = (|| -> Result<(), String> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| format!("Failed to create temporary output file: {e}"))?;
         let mut writer = BufWriter::new(file);
         img.write_to(&mut writer, fmt)
             .map_err(|e| format!("Failed to encode image: {e}"))?;
-        writer
-            .flush()
-            .map_err(|e| format!("Failed to flush encoded image: {e}"))?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| format!("Failed to flush encoded image: {}", e.error()))?;
+        if let Err(e) = file.sync_all()
+            && !crate::fs_ops::is_nonfatal_fs_attr_error(&e)
+        {
+            return Err(format!("Failed to sync encoded image: {e}"));
+        }
         Ok(())
     })();
 
@@ -428,13 +528,20 @@ fn save_image_atomic(
         return Err(err);
     }
 
-    let dest = unique_destination_os(parent_dir, stem_with_suffix, ext);
-    if let Err(e) = fs::rename(&tmp_path, &dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Failed to finalize saved image: {e}"));
+    for attempt in 0u32..10_064 {
+        let dest = candidate_dest_path(parent_dir, stem_with_suffix, ext, attempt);
+        match crate::fs_ops::rename_no_replace(&tmp_path, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Failed to finalize saved image: {e}"));
+            }
+        }
     }
 
-    Ok(dest)
+    let _ = fs::remove_file(&tmp_path);
+    Err("Failed to finalize saved image: could not allocate unique filename".to_owned())
 }
 
 fn resolve_output_format(src: &Path, fmt: OutputFormat) -> (ImageFormat, &'static str) {
@@ -747,5 +854,82 @@ mod tests {
         assert_eq!(r_raw.outputs[0].file_name(), Some(expected_name));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_suffix_gvfs_windows_names_and_unique_fallback() {
+        // GVFS paths must be rejected immediately.
+        let cfg = BatchImageConfig {
+            format: OutputFormat::Png,
+            max_width: None,
+            max_height: None,
+            rotate: RotateOp::None,
+            suffix: "_out".to_owned(),
+        };
+        let gvfs = PathBuf::from("/run/user/1000/gvfs/sftp:host=example/photo.png");
+        let rep = process_images_sync(std::slice::from_ref(&gvfs), &cfg);
+        assert_eq!(rep.succeeded, 0);
+        assert!(rep.failed[0].1.contains("GVFS"));
+
+        // Invalid suffixes rejected.
+        assert!(validate_output_filename("a/b", OsStr::new("imga/b"), "png").is_err());
+        assert!(validate_output_filename(r"a\b", OsStr::new(r"imga\b"), "png").is_err());
+        assert!(validate_output_filename("a\0b", OsStr::new("imga\0b"), "png").is_err());
+
+        // Windows reserved/forbidden/trailing/length checks.
+        for bad in ["CON.png", "aux.jpg", "a:b.png", "a?.png", "a.png.", "a.png "] {
+            assert!(
+                validate_windows_output_name(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(validate_windows_output_name(&format!("{}.png", "x".repeat(255))).is_err());
+        assert!(validate_windows_output_name("photo_out.png").is_ok());
+
+        // Fallback past 10_000 produces unique PID/seq names rather than fixed `.copy`.
+        let dir = Path::new("/tmp");
+        let f1 = candidate_dest_path(dir, OsStr::new("img"), "png", 10_000);
+        let f2 = candidate_dest_path(dir, OsStr::new("img"), "png", 10_001);
+        assert_ne!(f1, f2);
+        assert!(f1.to_string_lossy().contains(&format!(".copy-{}-", std::process::id())));
+    }
+
+    #[test]
+    fn save_image_atomic_retries_temp_collisions_and_never_overwrites_existing_dest() {
+        let dir = unique_temp_dir("atomic-retry");
+        let existing_dest = dir.join("existing.png");
+        fs::write(&existing_dest, b"ORIGINAL_BYTES_KEEP_ME").unwrap();
+
+        // Pre-create the next several temp file names to force AlreadyExists retries.
+        let next_seq = IMG_TMP_SEQ.load(Ordering::Relaxed);
+        let mut blockers = Vec::new();
+        for offset in 0..4u64 {
+            let blocker = dir.join(format!(
+                ".nautix-img.{}.{}.tmp",
+                std::process::id(),
+                next_seq.wrapping_add(offset)
+            ));
+            fs::write(&blocker, b"blocker").unwrap();
+            blockers.push(blocker);
+        }
+
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let saved = save_image_atomic(&dir, OsStr::new("existing"), "png", &img, ImageFormat::Png)
+            .expect("save_image_atomic must retry past temp-file collisions");
+
+        assert_ne!(saved, existing_dest, "must never overwrite existing destination");
+        assert_eq!(
+            fs::read(&existing_dest).unwrap(),
+            b"ORIGINAL_BYTES_KEEP_ME",
+            "existing destination contents must remain intact"
+        );
+        let decoded = image::open(&saved).expect("saved image must be valid PNG");
+        assert_eq!((decoded.width(), decoded.height()), (8, 8));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

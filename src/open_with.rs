@@ -10,13 +10,17 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(any(unix, test))]
 use crate::custom_actions::{
     expand_shell_template, format_many_var_refs_for_ctx, format_var_ref_for_ctx,
 };
+#[cfg(windows)]
+use crate::custom_actions::expand_windows_cmd_template;
 #[cfg(test)]
 use crate::custom_actions::{format_literal_for_ctx, format_many_literals_for_ctx, shell_quote};
 
 const MAX_DESKTOP_SCAN_DEPTH: usize = 8;
+const MAX_DESKTOP_FILE_BYTES: u64 = 1024 * 1024;
 const OPEN_WITH_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 const SET_DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_GIO_STDOUT_BYTES: usize = 512 * 1024;
@@ -279,14 +283,23 @@ fn run_status_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<(
     }
 }
 
+fn is_valid_mime_or_id_arg(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.chars().any(|c| c.is_control() || c == ';' || c == '=')
+}
+
 /// Persist the default application for `mime` via `gio mime`, with `xdg-mime default` fallback.
 pub fn set_default_app(mime: &str, desktop_id: &str) -> Result<(), String> {
+    if mime.chars().any(char::is_control) || desktop_id.chars().any(char::is_control) {
+        return Err("MIME type or desktop application ID contains control characters".to_string());
+    }
     let mime = mime.trim();
     let desktop_id = desktop_id.trim();
-    if mime.is_empty() || mime.starts_with('-') {
+    if !is_valid_mime_or_id_arg(mime) {
         return Err("MIME type is empty or invalid".to_string());
     }
-    if desktop_id.is_empty() || desktop_id.starts_with('-') {
+    if !is_valid_mime_or_id_arg(desktop_id) {
         return Err("Desktop application ID is empty or invalid".to_string());
     }
 
@@ -318,34 +331,74 @@ pub fn discover_apps_for_mime(mime: &str) -> Vec<DesktopApp> {
     apps
 }
 
-/// Pure-Rust `mimeapps.list` fallback when `gio` is unavailable (e.g. minimal X11 Linux).
+/// Pure-Rust `mimeapps.list` fallback following the XDG Association search order
+/// when `gio` is unavailable (e.g. minimal X11 Linux).
 fn query_mimeapps_list(mime: &str) -> GioMimeInfo {
     let mut candidates = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
     if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
     {
-        candidates.push(cfg.join("mimeapps.list"));
+        push_unique(cfg.join("mimeapps.list"));
     } else if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".config/mimeapps.list"));
+        push_unique(home.join(".config/mimeapps.list"));
     }
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".local/share/applications/mimeapps.list"));
+
+    if let Some(raw_cfg_dirs) = std::env::var_os("XDG_CONFIG_DIRS").filter(|v| !v.is_empty()) {
+        for base in std::env::split_paths(&raw_cfg_dirs) {
+            if base.is_absolute() {
+                push_unique(base.join("mimeapps.list"));
+            }
+        }
+    } else {
+        push_unique(PathBuf::from("/etc/xdg/mimeapps.list"));
     }
-    candidates.push(PathBuf::from("/usr/share/applications/mimeapps.list"));
+
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        push_unique(data_home.join("applications/mimeapps.list"));
+    } else if let Some(home) = dirs::home_dir() {
+        push_unique(home.join(".local/share/applications/mimeapps.list"));
+    }
+
+    if let Some(raw_data_dirs) = std::env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
+        for base in std::env::split_paths(&raw_data_dirs) {
+            if base.is_absolute() {
+                push_unique(base.join("applications/mimeapps.list"));
+            }
+        }
+    } else {
+        push_unique(PathBuf::from("/usr/local/share/applications/mimeapps.list"));
+        push_unique(PathBuf::from("/usr/share/applications/mimeapps.list"));
+    }
 
     let mut info = GioMimeInfo::default();
+    let mut removed = HashSet::new();
     for path in candidates {
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        parse_mimeapps_list_into(&content, mime, &mut info);
+        parse_mimeapps_list_into(&content, mime, &mut info, &mut removed);
     }
     info
 }
 
-fn parse_mimeapps_list_into(content: &str, target_mime: &str, info: &mut GioMimeInfo) {
+fn parse_mimeapps_list_into(
+    content: &str,
+    target_mime: &str,
+    info: &mut GioMimeInfo,
+    removed: &mut HashSet<String>,
+) {
     let mut section = "";
     for line in content.lines() {
         let trimmed = line.trim();
@@ -368,12 +421,17 @@ fn parse_mimeapps_list_into(content: &str, target_mime: &str, info: &mut GioMime
                     if info.default_id.is_none() {
                         info.default_id = Some(id.to_owned());
                     }
-                    if !info.recommended.iter().any(|r| r == id) {
+                    if !removed.contains(id) && !info.recommended.iter().any(|r| r == id) {
                         info.recommended.push(id.to_owned());
                     }
                 }
-                "Added Associations" if !info.recommended.iter().any(|r| r == id) => {
-                    info.recommended.push(id.to_owned());
+                "Added Associations" => {
+                    if !removed.contains(id) && !info.recommended.iter().any(|r| r == id) {
+                        info.recommended.push(id.to_owned());
+                    }
+                }
+                "Removed Associations" => {
+                    removed.insert(id.to_owned());
                 }
                 _ => {}
             }
@@ -424,13 +482,14 @@ fn application_search_dirs() -> Vec<PathBuf> {
 
 fn scan_desktop_dirs(search_dirs: &[PathBuf]) -> Vec<DesktopApp> {
     let mut seen_ids = HashSet::new();
-    let mut visited_dirs = HashSet::new();
     let mut apps = Vec::new();
 
     for root in search_dirs {
         if !root.is_dir() {
             continue;
         }
+        // Track visited directory inodes per root so symlinks across roots cannot mask canonical IDs.
+        let mut visited_dirs = HashSet::new();
         collect_desktop_files(root, root, 0, &mut visited_dirs, &mut seen_ids, &mut apps);
     }
 
@@ -464,8 +523,15 @@ fn collect_desktop_files(
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
             collect_desktop_files(root, &path, depth + 1, visited_dirs, seen_ids, out);
+            continue;
+        }
+        // Skip symlinked directories so cyclic or cross-tree directory symlinks are never traversed.
+        if ft.is_symlink() && path.is_dir() {
             continue;
         }
 
@@ -477,19 +543,45 @@ fn collect_desktop_files(
             continue;
         };
 
-        // Higher-priority directories (e.g. ~/.local/share/applications) shadow lower ones.
-        if !seen_ids.insert(desktop_id.clone()) {
+        // Higher-priority directories (e.g. ~/.local/share/applications) shadow lower ones
+        // once a valid or explicitly hidden entry has claimed this desktop_id.
+        if seen_ids.contains(&desktop_id) {
             continue;
         }
 
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Some(content) = read_desktop_file_capped(&path) else {
             continue;
         };
 
-        if let Some(app) = parse_desktop_entry(&content, &desktop_id, &path) {
-            out.push(app);
+        match parse_desktop_entry_status(&content, &desktop_id, &path) {
+            ParsedDesktopEntry::App(app) => {
+                seen_ids.insert(desktop_id);
+                out.push(app);
+            }
+            ParsedDesktopEntry::ExplicitlyHidden => {
+                seen_ids.insert(desktop_id);
+            }
+            ParsedDesktopEntry::Invalid => {}
         }
     }
+}
+
+fn read_desktop_file_capped(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_DESKTOP_FILE_BYTES {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_DESKTOP_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_DESKTOP_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 fn desktop_id_from_path(root: &Path, path: &Path) -> Option<String> {
@@ -528,7 +620,49 @@ fn try_exec_available(try_exec: &str) -> bool {
     false
 }
 
+fn unescape_desktop_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+enum ParsedDesktopEntry {
+    App(DesktopApp),
+    ExplicitlyHidden,
+    Invalid,
+}
+
+#[cfg(test)]
 fn parse_desktop_entry(content: &str, desktop_id: &str, desktop_path: &Path) -> Option<DesktopApp> {
+    match parse_desktop_entry_status(content, desktop_id, desktop_path) {
+        ParsedDesktopEntry::App(app) => Some(app),
+        ParsedDesktopEntry::ExplicitlyHidden | ParsedDesktopEntry::Invalid => None,
+    }
+}
+
+fn parse_desktop_entry_status(
+    content: &str,
+    desktop_id: &str,
+    desktop_path: &Path,
+) -> ParsedDesktopEntry {
     let mut in_desktop_entry = false;
     let mut entry_type: Option<String> = None;
     let mut name: Option<String> = None;
@@ -567,10 +701,10 @@ fn parse_desktop_entry(content: &str, desktop_id: &str, desktop_path: &Path) -> 
 
         match key {
             "Type" => entry_type = Some(value.to_string()),
-            "Name" => name = Some(value.to_string()),
-            "GenericName" => generic_name = value.to_string(),
-            "Exec" => exec = Some(value.to_string()),
-            "TryExec" => try_exec = Some(value.to_string()),
+            "Name" => name = Some(unescape_desktop_string(value)),
+            "GenericName" => generic_name = unescape_desktop_string(value),
+            "Exec" => exec = Some(unescape_desktop_string(value)),
+            "TryExec" => try_exec = Some(unescape_desktop_string(value)),
             "NoDisplay" => no_display = value.eq_ignore_ascii_case("true"),
             "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
             "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
@@ -587,25 +721,27 @@ fn parse_desktop_entry(content: &str, desktop_id: &str, desktop_path: &Path) -> 
     }
 
     if no_display || hidden {
-        return None;
+        return ParsedDesktopEntry::ExplicitlyHidden;
     }
 
-    if let Some(ref t) = entry_type
-        && t != "Application"
-    {
-        return None;
+    if entry_type.as_deref() != Some("Application") {
+        return ParsedDesktopEntry::Invalid;
     }
 
     if let Some(ref te) = try_exec
         && !try_exec_available(te)
     {
-        return None;
+        return ParsedDesktopEntry::Invalid;
     }
 
-    let name = name.filter(|s| !s.is_empty())?;
-    let exec = exec.filter(|s| !s.is_empty())?;
+    let Some(name) = name.filter(|s| !s.is_empty()) else {
+        return ParsedDesktopEntry::Invalid;
+    };
+    let Some(exec) = exec.filter(|s| !s.is_empty()) else {
+        return ParsedDesktopEntry::Invalid;
+    };
 
-    Some(DesktopApp {
+    ParsedDesktopEntry::App(DesktopApp {
         desktop_id: desktop_id.to_string(),
         name,
         generic_name,
@@ -743,41 +879,61 @@ fn find_terminal_wrapper() -> Option<(String, &'static [&'static str])> {
     None
 }
 
-fn spawn_exec_fallback(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), String> {
-    let args = build_exec_fallback_os_args(app, paths)?;
-    let (program, rest) = args
-        .split_first()
-        .ok_or_else(|| format!("Empty Exec command for {}", app.name))?;
+const GIO_FAST_FAIL_WINDOW: Duration = Duration::from_secs(2);
 
-    let mut fallback = if app.terminal
-        && let Some((term_bin, term_flags)) = find_terminal_wrapper()
-    {
-        let mut c = Command::new(&term_bin);
-        c.args(term_flags).arg(program).args(rest);
-        c
+fn should_fallback_after_gio_exit(status: std::process::ExitStatus, elapsed: Duration) -> bool {
+    !status.success() && status.code().is_some() && elapsed < GIO_FAST_FAIL_WINDOW
+}
+
+fn spawn_exec_fallback(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), String> {
+    let invocations = build_exec_fallback_invocations(app, paths)?;
+    let term_wrapper = if app.terminal {
+        find_terminal_wrapper()
     } else {
-        let mut c = Command::new(program);
-        c.args(rest);
-        c
+        None
     };
 
-    if let Some(cwd) = first_target_parent_dir(paths) {
-        fallback.current_dir(cwd);
-    }
+    for args in invocations {
+        let (program, rest) = args
+            .split_first()
+            .ok_or_else(|| format!("Empty Exec command for {}", app.name))?;
 
-    fallback
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::fs_ops::spawn_detached(&mut fallback)
-        .map_err(|e| format!("Failed to launch {}: {e}", app.name))?;
+        let mut fallback = if let Some((ref term_bin, term_flags)) = term_wrapper {
+            let term_tokens = tokenize_desktop_exec(term_bin);
+            if let Some((term_prog, term_args)) = term_tokens.split_first() {
+                let mut c = Command::new(term_prog);
+                c.args(term_args).args(term_flags).arg(program).args(rest);
+                c
+            } else {
+                let mut c = Command::new(program);
+                c.args(rest);
+                c
+            }
+        } else {
+            let mut c = Command::new(program);
+            c.args(rest);
+            c
+        };
+
+        if let Some(cwd) = first_target_parent_dir(paths) {
+            fallback.current_dir(cwd);
+        }
+
+        fallback
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::fs_ops::spawn_detached(&mut fallback)
+            .map_err(|e| format!("Failed to launch {}: {e}", app.name))?;
+    }
 
     Ok(())
 }
 
 /// Launch `paths` with `app`, preferring `gio launch <desktop_path> <paths...>`
 /// (which natively handles Flatpak `--file-forwarding @@u %U @@` and paths with spaces),
-/// falling back to direct `Exec=` tokenization if `gio` cannot be spawned OR exits non-zero.
+/// falling back to direct `Exec=` tokenization if `gio` cannot be spawned OR fails rapidly
+/// with a non-zero exit code (never re-launching after a normal app exits later or on signal).
 ///
 /// Always returns immediately without blocking the UI thread.
 pub fn launch_with_desktop_app(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), String> {
@@ -803,24 +959,84 @@ fn launch_with_desktop_app_using(
         }
 
         if let Ok(mut child) = cmd.spawn() {
-            // Monitor `gio launch` off-thread: reap it cleanly and automatically fall back
-            // to `Exec=` if `gio launch` exits non-zero.
+            let started_at = Instant::now();
             let app_clone = app.clone();
             let paths_clone = paths.to_vec();
-            let _ = thread::Builder::new()
+            let (child_tx, child_rx) = std::sync::mpsc::sync_channel::<std::process::Child>(1);
+            match thread::Builder::new()
                 .name("nautix-gio-launch".to_owned())
                 .spawn(move || {
-                    if let Ok(status) = child.wait()
-                        && !status.success()
+                    if let Ok(mut child) = child_rx.recv()
+                        && let Ok(status) = child.wait()
+                        && should_fallback_after_gio_exit(status, started_at.elapsed())
                     {
                         let _ = spawn_exec_fallback(&app_clone, &paths_clone);
                     }
-                });
+                }) {
+                Ok(_) => {
+                    let _ = child_tx.send(child);
+                }
+                Err(_) => {
+                    // Thread creation failed: reap `child` directly so no zombie leaks.
+                    let status = match child.try_wait() {
+                        Ok(Some(st)) => Ok(st),
+                        _ => child.wait(),
+                    };
+                    if let Ok(status) = status
+                        && should_fallback_after_gio_exit(status, started_at.elapsed())
+                    {
+                        let _ = spawn_exec_fallback(app, paths);
+                    }
+                }
+            }
             return Ok(());
         }
     }
 
     spawn_exec_fallback(app, paths)
+}
+
+fn exec_uses_single_file_code_only(exec: &str) -> bool {
+    let tokens = tokenize_desktop_exec(exec);
+    let mut has_single = false;
+    let mut has_multi = false;
+    for tok in tokens {
+        let mut chars = tok.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '%'
+                && let Some(next) = chars.next()
+            {
+                match next {
+                    'f' | 'u' => has_single = true,
+                    'F' | 'U' => has_multi = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    has_single && !has_multi
+}
+
+fn build_exec_fallback_invocations(
+    app: &DesktopApp,
+    paths: &[PathBuf],
+) -> Result<Vec<Vec<OsString>>, String> {
+    if paths.len() > 1 && exec_uses_single_file_code_only(&app.exec) {
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            out.push(build_exec_fallback_os_args(app, std::slice::from_ref(p))?);
+        }
+        Ok(out)
+    } else {
+        Ok(vec![build_exec_fallback_os_args(app, paths)?])
+    }
+}
+
+fn push_os_str_bytes(dst: &mut Vec<u8>, s: &std::ffi::OsStr) {
+    #[cfg(unix)]
+    dst.extend_from_slice(s.as_bytes());
+    #[cfg(not(unix))]
+    dst.extend_from_slice(s.to_string_lossy().as_bytes());
 }
 
 fn build_exec_fallback_os_args(
@@ -850,13 +1066,13 @@ fn build_exec_fallback_os_args(
             "%f" => {
                 consumed_paths = true;
                 if let Some(first) = paths.first() {
-                    out.push(first.as_os_str().to_os_string());
+                    out.push(safe_external_path(first).into_os_string());
                 }
             }
             "%F" => {
                 consumed_paths = true;
                 for p in paths {
-                    out.push(p.as_os_str().to_os_string());
+                    out.push(safe_external_path(p).into_os_string());
                 }
             }
             "%u" => {
@@ -876,70 +1092,119 @@ fn build_exec_fallback_os_args(
             "%i" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
             _ => {
                 let expanded =
-                    expand_inline_desktop_codes(&token, app, paths, &mut consumed_paths);
-                if !expanded.is_empty() {
-                    out.push(OsString::from(expanded));
-                }
+                    expand_inline_desktop_codes_os(&token, app, paths, &mut consumed_paths);
+                out.extend(expanded);
             }
         }
     }
 
     if !consumed_paths {
         for p in paths {
-            out.push(p.as_os_str().to_os_string());
+            out.push(safe_external_path(p).into_os_string());
         }
     }
 
     Ok(out)
 }
 
-fn expand_inline_desktop_codes(
+fn token_has_multi_file_code(token: &str) -> bool {
+    let mut chars = token.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '%'
+            && let Some(next) = chars.next()
+            && matches!(next, 'F' | 'U')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn expand_inline_desktop_codes_single_os(
     token: &str,
     app: &DesktopApp,
-    paths: &[PathBuf],
+    single_path: Option<&PathBuf>,
     consumed_paths: &mut bool,
-) -> String {
-    let mut result = String::with_capacity(token.len());
+) -> OsString {
+    let mut result: Vec<u8> = Vec::with_capacity(token.len());
     let mut chars = token.chars().peekable();
+    let mut utf8_tmp = [0u8; 4];
 
     while let Some(ch) = chars.next() {
         if ch == '%' {
             if let Some(&next) = chars.peek() {
                 chars.next();
                 match next {
-                    '%' => result.push('%'),
-                    'f' => {
+                    '%' => result.push(b'%'),
+                    'f' | 'F' => {
                         *consumed_paths = true;
-                        if let Some(first) = paths.first() {
-                            result.push_str(&first.to_string_lossy());
+                        if let Some(p) = single_path {
+                            push_os_str_bytes(&mut result, safe_external_path(p).as_os_str());
                         }
                     }
-                    'u' => {
+                    'u' | 'U' => {
                         *consumed_paths = true;
-                        if let Some(first) = paths.first() {
-                            result.push_str(&path_to_file_uri(first));
+                        if let Some(p) = single_path {
+                            result.extend_from_slice(path_to_file_uri(p).as_bytes());
                         }
                     }
-                    'c' => result.push_str(&app.name),
-                    'k' => result.push_str(&app.desktop_path.to_string_lossy()),
-                    'F' | 'U' | 'i' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' => {}
+                    'c' => result.extend_from_slice(app.name.as_bytes()),
+                    'k' => push_os_str_bytes(&mut result, app.desktop_path.as_os_str()),
+                    'i' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' => {}
                     other => {
-                        result.push('%');
-                        result.push(other);
+                        result.push(b'%');
+                        result.extend_from_slice(other.encode_utf8(&mut utf8_tmp).as_bytes());
                     }
                 }
             } else {
-                result.push('%');
+                result.push(b'%');
             }
         } else {
-            result.push(ch);
+            result.extend_from_slice(ch.encode_utf8(&mut utf8_tmp).as_bytes());
         }
     }
 
-    result
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(result)
+    }
+    #[cfg(not(unix))]
+    {
+        OsString::from(String::from_utf8_lossy(&result).into_owned())
+    }
 }
 
-fn tokenize_desktop_exec(exec: &str) -> Vec<String> {
+fn expand_inline_desktop_codes_os(
+    token: &str,
+    app: &DesktopApp,
+    paths: &[PathBuf],
+    consumed_paths: &mut bool,
+) -> Vec<OsString> {
+    if token_has_multi_file_code(token) {
+        *consumed_paths = true;
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let mut expanded = Vec::with_capacity(paths.len());
+        for p in paths {
+            let item = expand_inline_desktop_codes_single_os(token, app, Some(p), consumed_paths);
+            if !item.is_empty() {
+                expanded.push(item);
+            }
+        }
+        return expanded;
+    }
+
+    let item = expand_inline_desktop_codes_single_os(token, app, paths.first(), consumed_paths);
+    if item.is_empty() {
+        Vec::new()
+    } else {
+        vec![item]
+    }
+}
+
+pub(crate) fn tokenize_desktop_exec(exec: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
@@ -949,6 +1214,9 @@ fn tokenize_desktop_exec(exec: &str) -> Vec<String> {
 
     for ch in exec.chars() {
         if escaped {
+            if in_double && !matches!(ch, '"' | '`' | '$' | '\\') {
+                current.push('\\');
+            }
             current.push(ch);
             escaped = false;
             has_token = true;
@@ -1023,69 +1291,153 @@ fn first_target_parent_dir(paths: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-/// Build an injection-proof `sh -c` `Command` for `launch_with_custom_command`, passing paths
-/// and URIs via positional args (`"$@"`) and `OsString` environment variables rather than
-/// interpolating untrusted path bytes into the shell script.
+/// Build an injection-proof `sh -c` `Command` for `launch_with_custom_command`, passing only
+/// the paths/URIs actually referenced by placeholders via positional args (`"$@"`) and `OsString`
+/// environment variables (avoiding `E2BIG` on large selections).
+#[cfg(any(unix, test))]
 fn build_custom_sh_command(cmd_template: &str, paths: &[PathBuf]) -> Command {
-    let mut uri_vars = Vec::with_capacity(paths.len());
-    let mut envs: Vec<(String, OsString)> = Vec::new();
-
-    if let Some(first) = paths.first() {
-        envs.push(("_NAUTIX_F".to_owned(), first.as_os_str().to_os_string()));
-        envs.push((
-            "_NAUTIX_U".to_owned(),
-            OsString::from(path_to_file_uri(first)),
-        ));
-    }
-
-    for (idx, p) in paths.iter().enumerate() {
-        let var = format!("_NAUTIX_U_{idx}");
-        uri_vars.push(var.clone());
-        envs.push((var, OsString::from(path_to_file_uri(p))));
-    }
-
     let has_first = !paths.is_empty();
+    let mut used_f = false;
+    let mut used_big_f = false;
+    let mut used_u = false;
+    let mut used_big_u = false;
+
     let (mut script, used_placeholder) =
-        expand_shell_template(cmd_template, &['f', 'F', 'u', 'U'], |code, ctx| match code {
+        expand_shell_template(cmd_template, &['f', 'F', 'u', 'U'], |code, stack| match code {
             'f' => {
                 if has_first {
-                    format_var_ref_for_ctx("_NAUTIX_F", ctx)
+                    used_f = true;
+                    format_var_ref_for_ctx("_NAUTIX_F", stack)
                 } else {
                     String::new()
                 }
             }
             'F' => {
                 if has_first {
-                    format_many_var_refs_for_ctx(&[], true, ctx)
+                    used_big_f = true;
+                    format_many_var_refs_for_ctx(&[], true, stack)
                 } else {
                     String::new()
                 }
             }
             'u' => {
                 if has_first {
-                    format_var_ref_for_ctx("_NAUTIX_U", ctx)
+                    used_u = true;
+                    format_var_ref_for_ctx("_NAUTIX_U", stack)
                 } else {
                     String::new()
                 }
             }
-            'U' => format_many_var_refs_for_ctx(&uri_vars, false, ctx),
+            'U' => {
+                if has_first {
+                    used_big_u = true;
+                    let uri_vars: Vec<String> =
+                        (0..paths.len()).map(|i| format!("_NAUTIX_U_{i}")).collect();
+                    format_many_var_refs_for_ctx(&uri_vars, false, stack)
+                } else {
+                    String::new()
+                }
+            }
             _ => String::new(),
         });
 
+    let pass_positional = used_big_f || (!used_placeholder && has_first);
     if !used_placeholder && has_first {
         script.push_str(" \"$@\"");
     }
 
     let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(&script)
-        .arg("nautix-open-with")
-        .args(paths)
+    cmd.arg("-c").arg(&script).arg("nautix-open-with");
+    if pass_positional {
+        cmd.args(paths);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if used_f && let Some(first) = paths.first() {
+        cmd.env("_NAUTIX_F", first.as_os_str());
+    }
+    if used_u && let Some(first) = paths.first() {
+        cmd.env("_NAUTIX_U", path_to_file_uri(first));
+    }
+    if used_big_u {
+        for (idx, p) in paths.iter().enumerate() {
+            cmd.env(format!("_NAUTIX_U_{idx}"), path_to_file_uri(p));
+        }
+    }
+    if let Some(cwd) = first_target_parent_dir(paths) {
+        cmd.current_dir(cwd);
+    }
+    cmd
+}
+
+#[cfg(windows)]
+fn build_custom_windows_command(cmd_template: &str, paths: &[PathBuf]) -> Command {
+    use std::os::windows::process::CommandExt;
+
+    let has_first = !paths.is_empty();
+    let mut used_f = false;
+    let mut used_u = false;
+    let mut f_indices = Vec::new();
+    let mut u_indices = Vec::new();
+    let (mut script, used_placeholder) =
+        expand_windows_cmd_template(cmd_template, &['f', 'F', 'u', 'U'], |code| match code {
+            'f' if has_first => {
+                used_f = true;
+                "\"%_NAUTIX_F%\"".to_owned()
+            }
+            'F' if has_first => (0..paths.len())
+                .map(|i| {
+                    f_indices.push(i);
+                    format!("\"%_NAUTIX_F_{i}%\"")
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            'u' if has_first => {
+                used_u = true;
+                "\"%_NAUTIX_U%\"".to_owned()
+            }
+            'U' if has_first => (0..paths.len())
+                .map(|i| {
+                    u_indices.push(i);
+                    format!("\"%_NAUTIX_U_{i}%\"")
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => String::new(),
+        });
+
+    if !used_placeholder && has_first {
+        for i in 0..paths.len() {
+            f_indices.push(i);
+            script.push_str(&format!(" \"%_NAUTIX_F_{i}%\""));
+        }
+    }
+
+    let comspec = std::env::var_os("ComSpec")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| OsString::from("cmd.exe"));
+    let mut cmd = Command::new(comspec);
+    cmd.raw_arg(format!("/S /C \"{script}\""))
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for (k, v) in envs {
-        cmd.env(k, v);
+    if used_f && let Some(first) = paths.first() {
+        cmd.env("_NAUTIX_F", first.as_os_str());
+    }
+    if used_u && let Some(first) = paths.first() {
+        cmd.env("_NAUTIX_U", path_to_file_uri(first));
+    }
+    for i in f_indices {
+        if let Some(p) = paths.get(i) {
+            cmd.env(format!("_NAUTIX_F_{i}"), p.as_os_str());
+        }
+    }
+    for i in u_indices {
+        if let Some(p) = paths.get(i) {
+            cmd.env(format!("_NAUTIX_U_{i}"), path_to_file_uri(p));
+        }
     }
     if let Some(cwd) = first_target_parent_dir(paths) {
         cmd.current_dir(cwd);
@@ -1094,13 +1446,16 @@ fn build_custom_sh_command(cmd_template: &str, paths: &[PathBuf]) -> Command {
 }
 
 /// Launch `paths` using a user-supplied command template (supporting `%f`/`%F`/`%u`/`%U`
-/// or appending paths safely via positional arguments).
+/// or appending paths safely via positional arguments / environment variables).
 pub fn launch_with_custom_command(cmd_template: &str, paths: &[PathBuf]) -> Result<(), String> {
     let trimmed = cmd_template.trim();
     if trimmed.is_empty() {
         return Err("Custom command cannot be empty".to_string());
     }
 
+    #[cfg(windows)]
+    let mut cmd = build_custom_windows_command(trimmed, paths);
+    #[cfg(not(windows))]
     let mut cmd = build_custom_sh_command(trimmed, paths);
     crate::fs_ops::spawn_detached(&mut cmd)
         .map_err(|e| format!("Failed to launch custom command: {e}"))?;
@@ -1108,15 +1463,38 @@ pub fn launch_with_custom_command(cmd_template: &str, paths: &[PathBuf]) -> Resu
     Ok(())
 }
 
-/// Ensures relative `-`-prefixed paths cannot be parsed as CLI flags by external tools.
+/// Ensures relative `-`-prefixed paths cannot be parsed as CLI flags by external tools
+/// (preserving non-UTF-8 raw OS bytes on Unix).
 fn safe_external_path(path: &Path) -> PathBuf {
-    if !path.is_absolute()
-        && let Some(first) = path.as_os_str().to_str()
-        && first.starts_with('-')
-    {
+    #[cfg(unix)]
+    let starts_dash = path.as_os_str().as_bytes().starts_with(b"-");
+    #[cfg(not(unix))]
+    let starts_dash = path.to_str().is_some_and(|s| s.starts_with('-'));
+    if !path.is_absolute() && starts_dash {
         return Path::new(".").join(path);
     }
     path.to_path_buf()
+}
+
+fn normalized_tool_stem(bin: &str) -> String {
+    let base = Path::new(bin.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(bin.trim());
+    #[cfg(windows)]
+    {
+        let lower = base.to_ascii_lowercase();
+        for ext in [".exe", ".cmd", ".bat", ".com"] {
+            if let Some(stem) = lower.strip_suffix(ext) {
+                return stem.to_owned();
+            }
+        }
+        return lower;
+    }
+    #[cfg(not(windows))]
+    {
+        base.to_owned()
+    }
 }
 
 /// Launch an external GUI tool (e.g. `ark`, `file-roller`, `meld`, `kdiff3`, `code`) detached
@@ -1136,6 +1514,15 @@ pub fn launch_external_tool_with_args(
     let mut cmd = Command::new(trimmed);
     cmd.args(extra_args);
     if !safe_paths.is_empty() {
+        #[cfg(windows)]
+        {
+            let stem = normalized_tool_stem(trimmed);
+            if matches!(stem.as_str(), "code" | "codium" | "meld" | "kdiff3" | "bcompare") {
+                cmd.arg("--");
+            }
+            cmd.args(&safe_paths);
+        }
+        #[cfg(not(windows))]
         cmd.arg("--").args(&safe_paths);
     }
     cmd.stdin(Stdio::null())
@@ -1169,11 +1556,8 @@ pub fn launch_external_diff(
     right: &Path,
     cwd: Option<&Path>,
 ) -> Result<(), String> {
-    let base = Path::new(bin.trim())
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(bin.trim());
-    let extra: &[&str] = match base {
+    let base = normalized_tool_stem(bin);
+    let extra: &[&str] = match base.as_str() {
         "code" | "codium" => &["--diff"],
         _ => &[],
     };
@@ -1827,5 +2211,238 @@ Exec=sh -c true
         assert!(body.contains("a.txt") && body.contains("b.txt"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_type_unescaping_multifile_removed_assoc_and_validation() {
+        // Missing Type= must be rejected.
+        let missing_type = "[Desktop Entry]\nName=NoType\nExec=notype %f\n";
+        assert!(parse_desktop_entry(missing_type, "n.desktop", Path::new("/tmp/n.desktop")).is_none());
+
+        // Freedesktop level-1 unescaping + double-quote escapes.
+        assert_eq!(unescape_desktop_string(r"My\sApp\t\\x"), "My App\t\\x");
+        assert_eq!(
+            tokenize_desktop_exec(r#"app --arg="a\"b\nc""#),
+            vec!["app", r#"--arg=a"b\nc"#]
+        );
+
+        // Single-file `%f`/`%u` spawns one invocation per path.
+        let single_app = DesktopApp {
+            desktop_id: "one.desktop".into(),
+            name: "One".into(),
+            generic_name: String::new(),
+            exec: "viewer %f".into(),
+            desktop_path: PathBuf::from("/tmp/one.desktop"),
+            mime_types: vec![],
+            is_default: false,
+            is_recommended: false,
+            terminal: false,
+        };
+        let inv = build_exec_fallback_invocations(
+            &single_app,
+            &[PathBuf::from("-dash.txt"), PathBuf::from("/tmp/two.txt")],
+        )
+        .unwrap();
+        assert_eq!(inv.len(), 2);
+        assert_eq!(inv[0][1], OsStr::new("./-dash.txt"));
+        assert_eq!(inv[1][1], OsStr::new("/tmp/two.txt"));
+
+        // Non-UTF-8 `-`-prefixed relative path gets `./` prefix cleanly.
+        let raw_dash = Path::new(OsStr::from_bytes(b"-bad\xff.txt"));
+        assert_eq!(
+            safe_external_path(raw_dash),
+            PathBuf::from(OsStr::from_bytes(b"./-bad\xff.txt"))
+        );
+
+        // [Removed Associations] suppresses later/same-file [Added Associations].
+        let mut info = GioMimeInfo::default();
+        let mut removed = HashSet::new();
+        parse_mimeapps_list_into(
+            "[Removed Associations]\ntext/plain=bad.desktop;\n[Added Associations]\ntext/plain=bad.desktop;good.desktop;\n",
+            "text/plain",
+            &mut info,
+            &mut removed,
+        );
+        assert_eq!(info.recommended, vec!["good.desktop"]);
+
+        // set_default_app rejects control chars, `;`, and `=`.
+        assert!(set_default_app("text/plain;bad", "a.desktop").is_err());
+        assert!(set_default_app("text/plain", "a.desktop=evil").is_err());
+        assert!(set_default_app("text/plain\n", "a.desktop").is_err());
+
+        // Fast-fail window check.
+        let ok_status = Command::new("sh").args(["-c", "exit 0"]).status().unwrap();
+        let err_status = Command::new("sh").args(["-c", "exit 1"]).status().unwrap();
+        assert!(!should_fallback_after_gio_exit(ok_status, Duration::from_millis(50)));
+        assert!(should_fallback_after_gio_exit(err_status, Duration::from_millis(50)));
+        assert!(!should_fallback_after_gio_exit(err_status, Duration::from_secs(5)));
+
+        // Custom command trims unused env vars and positional args.
+        let paths = vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")];
+        let cmd_f = build_custom_sh_command("cat %f", &paths);
+        let env_keys: Vec<_> = cmd_f.get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        assert_eq!(env_keys, vec!["_NAUTIX_F"]);
+        assert_eq!(cmd_f.get_args().count(), 3);
+    }
+
+    #[test]
+    fn desktop_scanner_uses_per_root_visited_dirs_so_symlinks_do_not_mask_canonical_ids() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "nautix-openwith-perroot-{}-{nanos}",
+            std::process::id()
+        ));
+        let real_root = base.join("real");
+        let sub = real_root.join("cat");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            sub.join("app.desktop"),
+            "[Desktop Entry]\nType=Application\nName=CatApp\nExec=catapp %f\n",
+        )
+        .unwrap();
+        // Root 1 is a symlink pointing directly to `real_root/cat` (yields ID `app.desktop`).
+        let sym_root = base.join("sym_root");
+        std::os::unix::fs::symlink(&sub, &sym_root).unwrap();
+
+        let apps = scan_desktop_dirs(&[sym_root, real_root]);
+        let ids: Vec<&str> = apps.iter().map(|a| a.desktop_id.as_str()).collect();
+        assert!(ids.contains(&"app.desktop"), "missing app.desktop: {ids:?}");
+        assert!(
+            ids.contains(&"cat-app.desktop"),
+            "symlink root masked canonical cat-app.desktop: {ids:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn desktop_scan_caps_size_skips_symlink_dirs_preserves_fallback_and_expands_composite_multi_codes() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "nautix-openwith-issue3-{}-{nanos}",
+            std::process::id()
+        ));
+        let user_dir = base.join("user_apps");
+        let sys_dir = base.join("sys_apps");
+        let ext_dir = base.join("external_dir");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::create_dir_all(&ext_dir).unwrap();
+
+        // 1. Oversized (> 1 MiB) user .desktop must be skipped and NOT mask valid system entry.
+        let mut huge = String::from("[Desktop Entry]\nType=Application\nName=Huge\nExec=huge\n#");
+        huge.push_str(&"x".repeat((MAX_DESKTOP_FILE_BYTES as usize) + 64));
+        fs::write(user_dir.join("oversized.desktop"), huge).unwrap();
+        fs::write(
+            sys_dir.join("oversized.desktop"),
+            "[Desktop Entry]\nType=Application\nName=ValidSysOversized\nExec=ok %F\n",
+        )
+        .unwrap();
+
+        // 2. Corrupt/missing-TryExec user .desktop must NOT mask valid system entry.
+        fs::write(
+            user_dir.join("broken.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Broken\nTryExec=/definitely/nonexistent/bin\nExec=broken\n",
+        )
+        .unwrap();
+        fs::write(
+            sys_dir.join("broken.desktop"),
+            "[Desktop Entry]\nType=Application\nName=ValidSysBroken\nExec=ok %F\n",
+        )
+        .unwrap();
+
+        // 3. Explicit Hidden=true / NoDisplay=true in user dir MUST still mask system entry.
+        fs::write(
+            user_dir.join("masked.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Masked\nExec=masked\nHidden=true\n",
+        )
+        .unwrap();
+        fs::write(
+            sys_dir.join("masked.desktop"),
+            "[Desktop Entry]\nType=Application\nName=SysMasked\nExec=masked\n",
+        )
+        .unwrap();
+
+        // 4. Symlinked subdirectory inside search dir must be skipped.
+        fs::write(
+            ext_dir.join("linked_sub.desktop"),
+            "[Desktop Entry]\nType=Application\nName=FromSymlinkDir\nExec=ext\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&ext_dir, user_dir.join("sym_sub")).unwrap();
+
+        let apps = scan_desktop_dirs(&[user_dir, sys_dir]);
+        let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+        assert!(
+            names.contains(&"ValidSysOversized"),
+            "oversized user entry must not mask valid system entry: {names:?}"
+        );
+        assert!(
+            names.contains(&"ValidSysBroken"),
+            "missing-TryExec user entry must not mask valid system entry: {names:?}"
+        );
+        assert!(
+            !names.contains(&"SysMasked"),
+            "Hidden=true user entry must mask system entry: {names:?}"
+        );
+        assert!(
+            !names.contains(&"FromSymlinkDir"),
+            "symlinked subdirectory must be skipped: {names:?}"
+        );
+
+        // 5. Composite `%F` and `%U` tokens expand cleanly across 3 files without dropping any.
+        let three_files = vec![
+            PathBuf::from("/tmp/one.txt"),
+            PathBuf::from("/tmp/two file.txt"),
+            PathBuf::from("/tmp/three.txt"),
+        ];
+        let app_f = DesktopApp {
+            desktop_id: "comp_f.desktop".into(),
+            name: "CompF".into(),
+            generic_name: String::new(),
+            exec: "mytool --files=%F".into(),
+            desktop_path: PathBuf::from("/tmp/comp_f.desktop"),
+            mime_types: vec![],
+            is_default: false,
+            is_recommended: false,
+            terminal: false,
+        };
+        let args_f = build_exec_fallback_args(&app_f, &three_files).unwrap();
+        assert_eq!(
+            args_f,
+            vec![
+                "mytool",
+                "--files=/tmp/one.txt",
+                "--files=/tmp/two file.txt",
+                "--files=/tmp/three.txt",
+            ]
+        );
+
+        let app_u = DesktopApp {
+            exec: "mytool --uri=%U".into(),
+            ..app_f
+        };
+        let args_u = build_exec_fallback_args(&app_u, &three_files).unwrap();
+        assert_eq!(
+            args_u,
+            vec![
+                "mytool",
+                "--uri=file:///tmp/one.txt",
+                "--uri=file:///tmp/two%20file.txt",
+                "--uri=file:///tmp/three.txt",
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

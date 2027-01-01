@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
+use std::ffi::CString;
 use std::fs;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 const FONTCONFIG_TIMEOUT: Duration = Duration::from_secs(2);
+const TAR_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_FONTCONFIG_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,23 +106,26 @@ impl TerminalCaps {
     /// Human-readable display label for the resolved terminal (e.g. `"Foot"`, `"Kitty"`).
     pub fn preferred_terminal_label(&self, override_str: &str) -> Option<String> {
         let bin = self.preferred_terminal(override_str)?;
-        let base = Path::new(&bin)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&bin);
-        if let Some(app) = self.installed.iter().find(|a| a.bin == base) {
+        let base = terminal_base_name(&bin);
+        if let Some(app) = self.installed.iter().find(|a| {
+            #[cfg(windows)]
+            {
+                a.bin.eq_ignore_ascii_case(&base)
+            }
+            #[cfg(not(windows))]
+            {
+                a.bin == base
+            }
+        }) {
             return Some(app.label.clone());
         }
-        Some(terminal_label_for_bin(base).unwrap_or(base).to_owned())
+        Some(terminal_label_for_bin(&base).unwrap_or(&base).to_owned())
     }
 
     /// Command execution flags used when wrapping `Terminal=true` `.desktop` applications.
     pub fn exec_wrapper_flags(bin: &str) -> &'static [&'static str] {
-        let base = Path::new(bin)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(bin);
-        match base {
+        let base = terminal_base_name(bin);
+        match base.as_str() {
             "kitty" | "foot" | "gnome-terminal" => &["--"],
             "wezterm" => &["start", "--"],
             "xfce4-terminal" => &["-x"],
@@ -334,10 +340,36 @@ const KNOWN_GUI_DIFF_TOOLS: &[(&str, &str)] = &[
     ("bcompare", "Beyond Compare"),
 ];
 
+fn terminal_base_name(spec: &str) -> String {
+    let tokens = crate::open_with::tokenize_desktop_exec(spec.trim());
+    let prog = tokens.first().map(String::as_str).unwrap_or_else(|| spec.trim());
+    let base = Path::new(prog)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(prog);
+    #[cfg(windows)]
+    {
+        normalize_windows_bin_name(base, &windows_pathext_list()).0
+    }
+    #[cfg(not(windows))]
+    {
+        base.to_owned()
+    }
+}
+
 fn terminal_label_for_bin(bin: &str) -> Option<&'static str> {
     KNOWN_TERMINALS
         .iter()
-        .find(|&&(b, _)| b == bin)
+        .find(|&&(b, _)| {
+            #[cfg(windows)]
+            {
+                b.eq_ignore_ascii_case(bin)
+            }
+            #[cfg(not(windows))]
+            {
+                b == bin
+            }
+        })
         .map(|&(_, label)| label)
 }
 
@@ -396,9 +428,21 @@ impl SystemCapabilities {
             .map(|&(bin, label)| DetectedApp::new(bin, label))
             .collect();
 
+        let mut tar = find_bin("tar");
+        let mut bsdtar = find_bin("bsdtar");
+        if (probe_fonts || cfg!(windows))
+            && let Some(ref tar_path) = tar
+            && probe_tar_is_bsdtar(tar_path)
+        {
+            if bsdtar.is_none() {
+                bsdtar = Some(tar_path.clone());
+            }
+            tar = None;
+        }
+
         let archives = ArchiveCaps {
-            tar: find_bin("tar"),
-            bsdtar: find_bin("bsdtar"),
+            tar,
+            bsdtar,
             gzip: find_bin("gzip"),
             pigz: find_bin("pigz"),
             bzip2: find_bin("bzip2"),
@@ -426,12 +470,22 @@ impl SystemCapabilities {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .filter(|t| {
-                let first_tok = t.split_whitespace().next().unwrap_or("");
+                let tokens = crate::open_with::tokenize_desktop_exec(t);
+                let Some(first_tok) = tokens.first() else {
+                    return false;
+                };
                 let p = Path::new(first_tok);
                 if p.is_absolute() || p.components().count() > 1 {
                     is_executable_file(p)
                 } else {
-                    resolved_bins.contains_key(first_tok)
+                    #[cfg(windows)]
+                    let key_owned =
+                        normalize_windows_bin_name(first_tok, &windows_pathext_list()).0;
+                    #[cfg(windows)]
+                    let key = key_owned.as_str();
+                    #[cfg(not(windows))]
+                    let key = first_tok.as_str();
+                    resolved_bins.contains_key(key)
                 }
             })
             .map(str::to_owned);
@@ -518,8 +572,111 @@ impl SystemCapabilities {
         if p.is_absolute() || p.components().count() > 1 {
             is_executable_file(p)
         } else {
-            self.path_bins.contains(trimmed)
+            #[cfg(windows)]
+            {
+                let key = normalize_windows_bin_name(trimmed, &windows_pathext_list()).0;
+                self.path_bins.contains(&key)
+            }
+            #[cfg(not(windows))]
+            {
+                self.path_bins.contains(trimmed)
+            }
         }
+    }
+}
+
+fn is_bsdtar_version_output(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("bsdtar") || lower.contains("libarchive")
+}
+
+fn probe_tar_is_bsdtar(tar_path: &Path) -> bool {
+    let mut cmd = Command::new(tar_path);
+    cmd.env("LC_ALL", "C").arg("--version");
+    let Some(out) =
+        crate::fs_ops::run_command_output_with_timeout(&mut cmd, TAR_PROBE_TIMEOUT, 8 * 1024)
+    else {
+        return false;
+    };
+    is_bsdtar_version_output(&String::from_utf8_lossy(&out))
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_pathext(raw: Option<&str>) -> Vec<String> {
+    // Enforce `.com > .exe > .bat > .cmd` precedence, appending any extra PATHEXT entries after.
+    let mut list: Vec<String> = vec![
+        ".com".to_owned(),
+        ".exe".to_owned(),
+        ".bat".to_owned(),
+        ".cmd".to_owned(),
+    ];
+    if let Some(raw_val) = raw {
+        for part in raw_val.split(';') {
+            let trimmed = part.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ext = if trimmed.starts_with('.') {
+                trimmed
+            } else {
+                format!(".{trimmed}")
+            };
+            if !list.contains(&ext) {
+                list.push(ext);
+            }
+        }
+    }
+    list
+}
+
+#[cfg(windows)]
+fn windows_pathext_list() -> Vec<String> {
+    let raw = std::env::var_os("PATHEXT").and_then(|v| v.into_string().ok());
+    parse_windows_pathext(raw.as_deref())
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_bin_name(name: &str, pathext: &[String]) -> (String, Option<usize>) {
+    let lower = name.to_ascii_lowercase();
+    let mut best: Option<(usize, usize)> = None;
+    for (rank, ext) in pathext.iter().enumerate() {
+        if lower.ends_with(ext.as_str()) && lower.len() > ext.len() {
+            match best {
+                Some((_, best_len)) if ext.len() <= best_len => {}
+                _ => best = Some((rank, ext.len())),
+            }
+        }
+    }
+    if let Some((rank, ext_len)) = best {
+        (lower[..lower.len() - ext_len].to_owned(), Some(rank))
+    } else {
+        (lower, None)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn insert_windows_dir_candidates(
+    entries: impl IntoIterator<Item = (String, PathBuf)>,
+    pathext: &[String],
+    map: &mut HashMap<String, PathBuf>,
+) {
+    let mut dir_best: HashMap<String, (usize, PathBuf)> = HashMap::new();
+    for (name, path) in entries {
+        let (stem, Some(rank)) = normalize_windows_bin_name(&name, pathext) else {
+            continue;
+        };
+        if map.contains_key(&stem) {
+            continue;
+        }
+        match dir_best.get(&stem) {
+            Some((existing_rank, _)) if *existing_rank <= rank => {}
+            _ => {
+                dir_best.insert(stem, (rank, path));
+            }
+        }
+    }
+    for (stem, (_, path)) in dir_best {
+        map.entry(stem).or_insert(path);
     }
 }
 
@@ -540,10 +697,25 @@ fn default_gvfs_mount_dirs() -> Vec<PathBuf> {
 pub fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        fs::metadata(path)
-            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated path string; `access` only checks permissions.
+        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let pathext = windows_pathext_list();
+        fs::metadata(path).is_ok_and(|m| m.is_file())
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| normalize_windows_bin_name(n, &pathext).1.is_some())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         fs::metadata(path).is_ok_and(|m| {
             m.is_file()
@@ -557,10 +729,30 @@ pub fn is_executable_file(path: &Path) -> bool {
 
 fn scan_path_executables(path_dirs: &[PathBuf]) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
+    #[cfg(windows)]
+    let pathext = windows_pathext_list();
     for dir in path_dirs {
+        // Skip relative `$PATH` directories (including empty/`"."`) to prevent cwd shadowing.
+        if !dir.is_absolute() {
+            continue;
+        }
         let Ok(rd) = fs::read_dir(dir) else {
             continue;
         };
+        #[cfg(windows)]
+        {
+            let candidates = rd.flatten().filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let path = entry.path();
+                if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                    Some((name, path))
+                } else {
+                    None
+                }
+            });
+            insert_windows_dir_candidates(candidates, &pathext, &mut map);
+        }
+        #[cfg(not(windows))]
         for entry in rd.flatten() {
             let name_os = entry.file_name();
             let Some(name) = name_os.to_str() else {
@@ -684,6 +876,31 @@ pub fn parse_fc_match_output(output: &str) -> Option<(PathBuf, String)> {
     None
 }
 
+fn has_camel_word_code(family: &str) -> bool {
+    let mut word = String::new();
+    let mut prev_lower_or_digit = false;
+    let flush = |w: &mut String| -> bool {
+        let matched = matches!(w.as_str(), "code" | "coder");
+        w.clear();
+        matched
+    };
+    for ch in family.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if flush(&mut word) {
+                return true;
+            }
+            prev_lower_or_digit = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower_or_digit && flush(&mut word) {
+            return true;
+        }
+        prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        word.push(ch.to_ascii_lowercase());
+    }
+    flush(&mut word)
+}
+
 fn is_monospace_font(family: &str, spacing_str: &str) -> bool {
     if let Ok(spacing) = spacing_str.trim().parse::<u32>()
         && spacing >= 90
@@ -692,14 +909,13 @@ fn is_monospace_font(family: &str, spacing_str: &str) -> bool {
     }
     let lower = family.to_ascii_lowercase();
     lower.contains("mono")
-        || lower.contains("code")
+        || has_camel_word_code(family)
         || lower.contains("console")
         || lower.contains("courier")
         || lower.contains("fixed")
         || lower.contains("inconsolata")
         || lower.contains("hack")
         || lower.contains("iosevka")
-        || lower.contains("fira code")
         || lower.contains("jetbrains")
 }
 
@@ -852,6 +1068,7 @@ fn probe_font_caps(fc_match_bin: Option<&Path>, fc_list_bin: Option<&Path>) -> F
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1112,6 +1329,74 @@ mod tests {
         assert_eq!(caps.fonts.auto_mono_label(), "Auto (JetBrains Mono)");
         assert_eq!(caps.fonts.ui_fallback_list(), vec!["Inter"]);
         assert_eq!(caps.fonts.mono_fallback_list(), vec!["JetBrains Mono"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_pathext_precedence_bsdtar_probe_multi_token_terminal_and_mono_word_match() {
+        // PATHEXT precedence: .com > .exe > .bat > .cmd and case-insensitive normalization.
+        let pathext = parse_windows_pathext(Some(".CMD;.BAT;.EXE;.COM;.PS1"));
+        assert_eq!(&pathext[..4], &[".com", ".exe", ".bat", ".cmd"]);
+        let mut map = HashMap::new();
+        insert_windows_dir_candidates(
+            vec![
+                ("Git.CMD".to_owned(), PathBuf::from(r"C:\bin\Git.CMD")),
+                ("git.exe".to_owned(), PathBuf::from(r"C:\bin\git.exe")),
+                ("tool.cmd".to_owned(), PathBuf::from(r"C:\bin\tool.cmd")),
+                ("tool.bat".to_owned(), PathBuf::from(r"C:\bin\tool.bat")),
+                ("tool.com".to_owned(), PathBuf::from(r"C:\bin\tool.com")),
+                ("tool.exe".to_owned(), PathBuf::from(r"C:\bin\tool.exe")),
+            ],
+            &pathext,
+            &mut map,
+        );
+        assert_eq!(map.get("git"), Some(&PathBuf::from(r"C:\bin\git.exe")));
+        assert_eq!(map.get("tool"), Some(&PathBuf::from(r"C:\bin\tool.com")));
+        assert_eq!(
+            normalize_windows_bin_name("Kitty.EXE", &pathext),
+            ("kitty".to_owned(), Some(1))
+        );
+
+        // bsdtar/libarchive detection routes `tar` -> `caps.bsdtar`.
+        assert!(is_bsdtar_version_output("bsdtar 3.7.7 - libarchive 3.7.7"));
+        assert!(!is_bsdtar_version_output("tar (GNU tar) 1.35"));
+        let dir = unique_temp_dir("syscaps-fixes");
+        let term_dir = dir.join("my term");
+        fs::create_dir_all(&term_dir).unwrap();
+        let mock_kitty = make_exec(&term_dir, "kitty", "#!/bin/sh\nexit 0\n");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        make_exec(&bin_dir, "tar", "#!/bin/sh\necho 'bsdtar 3.7.7 - libarchive 3.7.7'\n");
+
+        let quoted_env = format!("\"{}\" --single-instance", mock_kitty.display());
+        let caps = SystemCapabilities::detect_with(
+            &[PathBuf::from("relative/skip"), bin_dir.clone()],
+            Some(&quoted_env),
+            &[],
+            true,
+        );
+        assert!(caps.archives.tar.is_none(), "bsdtar masquerading as tar must not populate caps.tar");
+        assert_eq!(caps.archives.bsdtar, Some(bin_dir.join("tar")));
+        assert_eq!(
+            caps.terminals.preferred_terminal_label("").as_deref(),
+            Some("Kitty")
+        );
+        assert_eq!(TerminalCaps::exec_wrapper_flags(&quoted_env), &["--"]);
+        assert!(is_executable_file(&mock_kitty));
+        assert!(!is_executable_file(&term_dir));
+
+        // Relative $PATH dir must be ignored.
+        let rel_bins = scan_path_executables(&[PathBuf::from(".")]);
+        assert!(rel_bins.is_empty());
+
+        // Monospace word matching rejects "Unicode" and "Encode", accepts Code/FiraCode/SourceCodePro.
+        assert!(!is_monospace_font("Noto Sans Unicode", ""));
+        assert!(!is_monospace_font("Encode Sans", ""));
+        assert!(is_monospace_font("Fira Code", ""));
+        assert!(is_monospace_font("FiraCode", ""));
+        assert!(is_monospace_font("SourceCodePro-Regular", ""));
+        assert!(is_monospace_font("JetBrains Mono", ""));
 
         let _ = fs::remove_dir_all(&dir);
     }

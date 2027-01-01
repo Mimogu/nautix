@@ -234,6 +234,8 @@ pub fn probe_video_meta(path: &Path) -> Option<VideoMeta> {
     cmd.args([
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file",
         "-show_entries",
         "format=duration,bit_rate:stream=codec_type,codec_name,width,height,r_frame_rate:stream_disposition=attached_pic",
         "-of",
@@ -389,6 +391,8 @@ pub fn probe_audio_meta(path: &Path) -> Option<AudioMeta> {
     cmd.args([
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file",
         "-show_entries",
         "format=duration,bit_rate:format_tags=title,artist,album,date,year,genre,track:stream=codec_type,codec_name,sample_rate,channels:stream_tags=title,artist,album,date,year,genre,track",
         "-of",

@@ -1,9 +1,10 @@
-use std::collections::HashSet;
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sys_caps::{ArchiveCaps, current as current_sys_caps};
@@ -394,11 +395,80 @@ fn resolve_tool_cmd(explicit: Option<&Path>, fallback_name: &str) -> Command {
     }
 }
 
+fn c_utf8_locale() -> &'static str {
+    static LOCALE: OnceLock<&'static str> = OnceLock::new();
+    LOCALE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            let mut cmd = Command::new("locale");
+            cmd.arg("-a");
+            if let Some(out) = crate::fs_ops::run_command_output_with_timeout(
+                &mut cmd,
+                std::time::Duration::from_millis(500),
+                128 * 1024,
+            ) {
+                let text = String::from_utf8_lossy(&out);
+                for line in text.lines() {
+                    let t = line.trim();
+                    if t.eq_ignore_ascii_case("C.UTF-8") {
+                        return "C.UTF-8";
+                    }
+                    if t.eq_ignore_ascii_case("C.utf8") {
+                        return "C.utf8";
+                    }
+                }
+            }
+            if Path::new("/usr/lib/locale/C.utf8").is_dir() {
+                return "C.utf8";
+            }
+            if Path::new("/usr/lib/locale/C.UTF-8").is_dir() {
+                return "C.UTF-8";
+            }
+        }
+        "C"
+    })
+}
+
+fn sync_path_nonfatal(path: &Path) {
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.sync_all();
+    }
+}
+
+fn shell_quote_os(s: &OsStr) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = s.as_bytes();
+        let mut out = Vec::with_capacity(raw.len() + 2);
+        out.push(b'\'');
+        for &b in raw {
+            if b == b'\'' {
+                out.extend_from_slice(b"'\\''");
+            } else {
+                out.push(b);
+            }
+        }
+        out.push(b'\'');
+        OsString::from_vec(out)
+    }
+    #[cfg(not(unix))]
+    {
+        s.to_os_string()
+    }
+}
+
 fn tar_compressor_arg(explicit: Option<&Path>, fallback_name: &str) -> OsString {
     match explicit {
-        Some(p) => p.as_os_str().to_os_string(),
+        Some(p) => shell_quote_os(p.as_os_str()),
         None => OsString::from(fallback_name),
     }
+}
+
+#[cfg(test)]
+fn archive_dest_cli_arg(dest: &Path) -> PathBuf {
+    // Pass basename relative to `.current_dir(parent_dir)` so relative `parent_dir` is never double-prefixed.
+    safe_cli_path(dest.file_name().map(Path::new).unwrap_or(dest))
 }
 
 fn resolve_7z_cmd(caps: &ArchiveCaps) -> Result<(Command, String), String> {
@@ -452,8 +522,14 @@ pub fn create_archive_with_caps(
         return Err("Archive name cannot be empty".to_owned());
     }
 
-    let dest = unique_archive_path(parent_dir, &clean_base, format.extension());
-    let safe_dest = safe_cli_path(&dest);
+    let stage_guard = StagingDirGuard::new(create_staging_dir(parent_dir)?);
+    let stage_dir_name = stage_guard
+        .path()
+        .file_name()
+        .ok_or_else(|| "Invalid staging directory name".to_owned())?;
+    let staged_filename = format!("{clean_base}.{}", format.extension());
+    let staged_archive = stage_guard.path().join(&staged_filename);
+    let safe_dest = safe_cli_path(&Path::new(stage_dir_name).join(&staged_filename));
 
     let mut rel_items: Vec<PathBuf> = Vec::with_capacity(items.len());
     for item in items {
@@ -661,16 +737,9 @@ pub fn create_archive_with_caps(
         }
     };
 
-    let output = match output_res {
-        Ok(out) => out,
-        Err(err) => {
-            let _ = std::fs::remove_file(&dest);
-            return Err(err);
-        }
-    };
+    let output = output_res?;
 
     if !output.status.success() {
-        let _ = std::fs::remove_file(&dest);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
@@ -681,6 +750,15 @@ pub fn create_archive_with_caps(
         });
     }
 
+    sync_path_nonfatal(&staged_archive);
+    let dest = move_staged_archive_no_replace(
+        &staged_archive,
+        parent_dir,
+        &clean_base,
+        format.extension(),
+    )?;
+    sync_path_nonfatal(&dest);
+    sync_path_nonfatal(parent_dir);
     Ok(dest)
 }
 
@@ -729,7 +807,7 @@ pub fn list_archive_contents_with_caps(
 fn peek_zip(archive_path: &Path, caps: &ArchiveCaps, limit: usize) -> Result<Vec<ArchiveEntry>, String> {
     let safe_archive = safe_cli_path(archive_path);
     let output = resolve_tool_cmd(caps.unzip.as_deref(), "unzip")
-        .env("LC_ALL", "C")
+        .env("LC_ALL", c_utf8_locale())
         .args(["-l", "--"])
         .arg(&safe_archive)
         .stdin(Stdio::null())
@@ -810,7 +888,7 @@ fn peek_tar(
 ) -> Result<Vec<ArchiveEntry>, String> {
     let safe_archive = safe_cli_path(archive_path);
     let mut cmd = resolve_tool_cmd(caps.tar.as_deref(), "tar");
-    cmd.env("LC_ALL", "C").arg("--force-local");
+    cmd.env("LC_ALL", c_utf8_locale()).arg("--force-local");
     if use_zstd {
         cmd.arg("-I")
             .arg(tar_compressor_arg(caps.zstd.as_deref(), "zstd"));
@@ -886,7 +964,7 @@ fn peek_bsdtar(
     // Note: NEVER pass `--force-local` to `bsdtar` (GNU tar only).
     let safe_archive = safe_cli_path(archive_path);
     let output = resolve_tool_cmd(caps.bsdtar.as_deref(), "bsdtar")
-        .env("LC_ALL", "C")
+        .env("LC_ALL", c_utf8_locale())
         .arg("-tvf")
         .arg(&safe_archive)
         .stdin(Stdio::null())
@@ -982,8 +1060,8 @@ fn peek_7z(
     let (mut cmd, bin) = resolve_7z_cmd(caps)?;
     let safe_archive = safe_cli_path(archive_path);
     let output = cmd
-        .env("LC_ALL", "C")
-        .args(["l", "-slt", "--"])
+        .env("LC_ALL", c_utf8_locale())
+        .args(["l", "-slt", "-p-", "--"])
         .arg(&safe_archive)
         .stdin(Stdio::null())
         .output()
@@ -1084,8 +1162,8 @@ fn peek_unrar(
 ) -> Result<Vec<ArchiveEntry>, String> {
     let safe_archive = safe_cli_path(archive_path);
     let output = resolve_tool_cmd(caps.unrar.as_deref(), "unrar")
-        .env("LC_ALL", "C")
-        .args(["lt", "-@", "--"])
+        .env("LC_ALL", c_utf8_locale())
+        .args(["lt", "-p-", "-@", "--"])
         .arg(&safe_archive)
         .stdin(Stdio::null())
         .output()
@@ -1167,7 +1245,7 @@ fn peek_lsar(
 ) -> Result<Vec<ArchiveEntry>, String> {
     let safe_archive = safe_cli_path(archive_path);
     let output = resolve_tool_cmd(caps.lsar.as_deref(), "lsar")
-        .env("LC_ALL", "C")
+        .env("LC_ALL", c_utf8_locale())
         .args(["-l", "--"])
         .arg(&safe_archive)
         .stdin(Stdio::null())
@@ -1219,7 +1297,7 @@ fn is_hm_time_tok(tok: &str) -> bool {
             && b[6..8].iter().all(u8::is_ascii_digit))
 }
 
-fn parse_lsar_line(line: &str) -> Option<(&str, Option<u64>, &str)> {
+fn parse_lsar_line(line: &str) -> Option<(&str, Option<&str>, Option<u64>, &str)> {
     // Real `lsar -l` format (6 metadata columns before Name):
     //   "  0: .....       123  45.0%  -rw-r--r--  2026-01-01 00:00  folder/file.txt"
     //   "  1: D....         0     -   drwxr-xr-x  2026-01-01 00:00  folder/"
@@ -1255,17 +1333,25 @@ fn parse_lsar_line(line: &str) -> Option<(&str, Option<u64>, &str)> {
         return None;
     }
     let flags = fields[0];
+    let posix_mode = if fields.len() == 6 {
+        Some(fields[3])
+    } else {
+        None
+    };
     let size = fields[1].parse::<u64>().ok();
-    Some((flags, size, name))
+    Some((flags, posix_mode, size, name))
 }
 
 fn parse_lsar_list(output: &str, limit: usize) -> Vec<ArchiveEntry> {
     let mut entries = Vec::new();
     for line in output.lines() {
-        let Some((flags, size, name)) = parse_lsar_line(line) else {
+        let Some((flags, mode, size, name)) = parse_lsar_line(line) else {
             continue;
         };
-        let is_dir = flags.starts_with('d') || flags.contains('D') || name.ends_with('/');
+        let is_dir = flags.starts_with('d')
+            || flags.contains('D')
+            || mode.is_some_and(|m| m.starts_with('d'))
+            || name.ends_with('/');
         entries.push(ArchiveEntry {
             name: name.to_owned(),
             size: if is_dir { None } else { size },
@@ -1326,37 +1412,53 @@ fn validate_with_backend(
 
 fn validate_7z_slt_listing(output: &str) -> Result<(), String> {
     let mut in_entries = false;
+    let mut block_has_fields = false;
     let mut cur_path: Option<String> = None;
     let mut cur_symlink: Option<String> = None;
     let mut cur_hardlink: Option<String> = None;
     let mut cur_mode_symlink = false;
 
     let mut symlink_paths: HashSet<String> = HashSet::new();
+    let mut symlink_map: HashMap<String, String> = HashMap::new();
+    let mut symlink_entries: Vec<(String, Vec<String>, String)> = Vec::new();
     let mut all_members: Vec<(String, Vec<String>)> = Vec::new();
 
-    let flush = |cur_path: &mut Option<String>,
+    let flush = |block_has_fields: &mut bool,
+                 cur_path: &mut Option<String>,
                  cur_symlink: &mut Option<String>,
                  cur_hardlink: &mut Option<String>,
                  cur_mode_symlink: &mut bool,
                  symlink_paths: &mut HashSet<String>,
+                 symlink_map: &mut HashMap<String, String>,
+                 symlink_entries: &mut Vec<(String, Vec<String>, String)>,
                  all_members: &mut Vec<(String, Vec<String>)>|
      -> Result<(), String> {
         if let Some(member) = cur_path.take() {
             let parts = validate_member_path(&member)?;
+            let owned_parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
             if let Some(target) = cur_symlink.take() {
                 validate_symlink_target(&member, &target)?;
-                symlink_paths.insert(parts.join("/"));
+                let key = normalize_symlink_key(&owned_parts);
+                symlink_paths.insert(key.clone());
+                symlink_map.insert(key, target.clone());
+                symlink_entries.push((member.clone(), owned_parts.clone(), target));
             } else if *cur_mode_symlink {
                 return Err(format!(
                     "Rejected unverifiable symlink in 7z archive: {member}"
                 ));
             }
             if let Some(hl_target) = cur_hardlink.take() {
-                validate_member_path(&hl_target)?;
+                let hl_parts: Vec<String> = validate_member_path(&hl_target)?
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                all_members.push((hl_target, hl_parts));
             }
-            let owned_parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
             all_members.push((member, owned_parts));
+        } else if *block_has_fields {
+            return Err("Rejected malformed 7z member block missing Path".to_owned());
         }
+        *block_has_fields = false;
         *cur_symlink = None;
         *cur_hardlink = None;
         *cur_mode_symlink = false;
@@ -1373,37 +1475,74 @@ fn validate_7z_slt_listing(output: &str) -> Result<(), String> {
         }
         if trimmed.is_empty() {
             flush(
+                &mut block_has_fields,
                 &mut cur_path,
                 &mut cur_symlink,
                 &mut cur_hardlink,
                 &mut cur_mode_symlink,
                 &mut symlink_paths,
+                &mut symlink_map,
+                &mut symlink_entries,
                 &mut all_members,
             )?;
             continue;
         }
-        if let Some(val) = trimmed.strip_prefix("Path = ") {
-            cur_path = Some(val.to_owned());
-        } else if let Some(val) = trimmed.strip_prefix("Symbolic Link = ") {
-            cur_symlink = Some(val.to_owned());
-        } else if let Some(val) = trimmed.strip_prefix("Hard Link = ") {
-            cur_hardlink = Some(val.to_owned());
-        } else if let Some(val) = trimmed.strip_prefix("Mode = ") {
-            if val.starts_with('l') {
+        let Some((key, val)) = trimmed
+            .split_once(" = ")
+            .or_else(|| trimmed.strip_suffix(" =").map(|k| (k, "")))
+        else {
+            return Err(format!("Rejected malformed 7z listing line: {trimmed}"));
+        };
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-' || b == b'_')
+        {
+            return Err(format!("Rejected malformed 7z listing key: {trimmed}"));
+        }
+        block_has_fields = true;
+        match key {
+            "Path" => {
+                if cur_path.is_some() {
+                    return Err(format!(
+                        "Rejected malformed 7z member block with duplicate Path: {trimmed}"
+                    ));
+                }
+                cur_path = Some(val.to_owned());
+            }
+            "Symbolic Link" => {
+                cur_symlink = Some(val.to_owned());
+            }
+            "Hard Link" => {
+                cur_hardlink = Some(val.to_owned());
+            }
+            "Mode" => {
+                if val.starts_with('l') {
+                    cur_mode_symlink = true;
+                }
+            }
+            "Attributes"
+                if val
+                    .split_whitespace()
+                    .any(|tok| tok.starts_with('l') || tok.contains('L')) =>
+            {
                 cur_mode_symlink = true;
             }
-        } else if let Some(val) = trimmed.strip_prefix("Attributes = ")
-            && val.split_whitespace().any(|tok| tok.starts_with('l'))
-        {
-            cur_mode_symlink = true;
+            _ => {}
         }
     }
+    if !in_entries {
+        return Err("Rejected malformed 7z listing missing entry separator".to_owned());
+    }
     flush(
+        &mut block_has_fields,
         &mut cur_path,
         &mut cur_symlink,
         &mut cur_hardlink,
         &mut cur_mode_symlink,
         &mut symlink_paths,
+        &mut symlink_map,
+        &mut symlink_entries,
         &mut all_members,
     )?;
 
@@ -1412,6 +1551,7 @@ fn validate_7z_slt_listing(output: &str) -> Result<(), String> {
             let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
             check_no_symlink_parent(member, &refs, &symlink_paths)?;
         }
+        validate_symlink_chains(&symlink_entries, &symlink_map)?;
     }
     Ok(())
 }
@@ -1420,8 +1560,8 @@ fn validate_7z_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(), St
     let (mut cmd, bin) = resolve_7z_cmd(caps)?;
     let safe_archive = safe_cli_path(archive_path);
     let output = cmd
-        .env("LC_ALL", "C")
-        .args(["l", "-slt", "--"])
+        .env("LC_ALL", c_utf8_locale())
+        .args(["l", "-slt", "-p-", "--"])
         .arg(&safe_archive)
         .stdin(Stdio::null())
         .output()
@@ -1450,6 +1590,8 @@ fn validate_unrar_lt_listing(output: &str) -> Result<(), String> {
     let mut cur_mode_symlink = false;
 
     let mut symlink_paths: HashSet<String> = HashSet::new();
+    let mut symlink_map: HashMap<String, String> = HashMap::new();
+    let mut symlink_entries: Vec<(String, Vec<String>, String)> = Vec::new();
     let mut all_members: Vec<(String, Vec<String>)> = Vec::new();
 
     let flush = |cur_name: &mut Option<String>,
@@ -1457,10 +1599,13 @@ fn validate_unrar_lt_listing(output: &str) -> Result<(), String> {
                  cur_target: &mut Option<String>,
                  cur_mode_symlink: &mut bool,
                  symlink_paths: &mut HashSet<String>,
+                 symlink_map: &mut HashMap<String, String>,
+                 symlink_entries: &mut Vec<(String, Vec<String>, String)>,
                  all_members: &mut Vec<(String, Vec<String>)>|
      -> Result<(), String> {
         if let Some(member) = cur_name.take() {
             let parts = validate_member_path(&member)?;
+            let owned_parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
             let is_sym = *cur_mode_symlink
                 || cur_type
                     .as_deref()
@@ -1474,17 +1619,26 @@ fn validate_unrar_lt_listing(output: &str) -> Result<(), String> {
                     format!("Rejected unverifiable symlink in RAR archive: {member}")
                 })?;
                 validate_symlink_target(&member, &target)?;
-                symlink_paths.insert(parts.join("/"));
+                let key = normalize_symlink_key(&owned_parts);
+                symlink_paths.insert(key.clone());
+                symlink_map.insert(key, target.clone());
+                symlink_entries.push((member.clone(), owned_parts.clone(), target));
             } else if is_hard {
                 let target = cur_target.take().ok_or_else(|| {
                     format!("Rejected unverifiable hardlink in RAR archive: {member}")
                 })?;
-                validate_member_path(&target)?;
+                let hl_parts: Vec<String> = validate_member_path(&target)?
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                all_members.push((target, hl_parts));
             } else if let Some(target) = cur_target.take() {
                 validate_symlink_target(&member, &target)?;
-                symlink_paths.insert(parts.join("/"));
+                let key = normalize_symlink_key(&owned_parts);
+                symlink_paths.insert(key.clone());
+                symlink_map.insert(key, target.clone());
+                symlink_entries.push((member.clone(), owned_parts.clone(), target));
             }
-            let owned_parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
             all_members.push((member, owned_parts));
         }
         *cur_type = None;
@@ -1502,6 +1656,8 @@ fn validate_unrar_lt_listing(output: &str) -> Result<(), String> {
                 &mut cur_target,
                 &mut cur_mode_symlink,
                 &mut symlink_paths,
+                &mut symlink_map,
+                &mut symlink_entries,
                 &mut all_members,
             )?;
             continue;
@@ -1513,20 +1669,54 @@ fn validate_unrar_lt_listing(output: &str) -> Result<(), String> {
                 &mut cur_target,
                 &mut cur_mode_symlink,
                 &mut symlink_paths,
+                &mut symlink_map,
+                &mut symlink_entries,
                 &mut all_members,
             )?;
             let n = val.trim();
-            if !n.is_empty() {
-                cur_name = Some(n.to_owned());
+            if n.is_empty() {
+                return Err("Rejected malformed unrar listing with empty Name".to_owned());
             }
+            cur_name = Some(n.to_owned());
         } else if let Some(val) = trimmed.strip_prefix("Type:") {
+            if cur_name.is_none() {
+                return Err(format!(
+                    "Rejected malformed unrar listing field outside member block: {trimmed}"
+                ));
+            }
             cur_type = Some(val.trim().to_owned());
         } else if let Some(val) = trimmed.strip_prefix("Target:") {
+            if cur_name.is_none() {
+                return Err(format!(
+                    "Rejected malformed unrar listing field outside member block: {trimmed}"
+                ));
+            }
             cur_target = Some(val.trim().to_owned());
-        } else if let Some(val) = trimmed.strip_prefix("Attributes:")
-            && val.trim().starts_with('l')
-        {
-            cur_mode_symlink = true;
+        } else if let Some(val) = trimmed.strip_prefix("Attributes:") {
+            if cur_name.is_none() {
+                return Err(format!(
+                    "Rejected malformed unrar listing field outside member block: {trimmed}"
+                ));
+            }
+            if val.trim().starts_with('l') {
+                cur_mode_symlink = true;
+            }
+        } else if cur_name.is_some() {
+            let Some((key, _)) = trimmed.split_once(':') else {
+                return Err(format!(
+                    "Rejected malformed unrar listing line inside member block: {trimmed}"
+                ));
+            };
+            let key_t = key.trim();
+            if key_t.is_empty()
+                || !key_t
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-' || b == b'_')
+            {
+                return Err(format!(
+                    "Rejected malformed unrar listing key inside member block: {trimmed}"
+                ));
+            }
         }
     }
     flush(
@@ -1535,6 +1725,8 @@ fn validate_unrar_lt_listing(output: &str) -> Result<(), String> {
         &mut cur_target,
         &mut cur_mode_symlink,
         &mut symlink_paths,
+        &mut symlink_map,
+        &mut symlink_entries,
         &mut all_members,
     )?;
 
@@ -1543,6 +1735,7 @@ fn validate_unrar_lt_listing(output: &str) -> Result<(), String> {
             let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
             check_no_symlink_parent(member, &refs, &symlink_paths)?;
         }
+        validate_symlink_chains(&symlink_entries, &symlink_map)?;
     }
     Ok(())
 }
@@ -1550,8 +1743,8 @@ fn validate_unrar_lt_listing(output: &str) -> Result<(), String> {
 fn validate_unrar_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(), String> {
     let safe_archive = safe_cli_path(archive_path);
     let output = resolve_tool_cmd(caps.unrar.as_deref(), "unrar")
-        .env("LC_ALL", "C")
-        .args(["lt", "-@", "--"])
+        .env("LC_ALL", c_utf8_locale())
+        .args(["lt", "-p-", "-@", "--"])
         .arg(&safe_archive)
         .stdin(Stdio::null())
         .output()
@@ -1574,13 +1767,16 @@ fn validate_lsar_listing(output: &str) -> Result<(), String> {
         if !is_lsar_index_line(line) {
             continue;
         }
-        let Some((flags, _, name)) = parse_lsar_line(line) else {
+        let Some((flags, mode, _, name)) = parse_lsar_line(line) else {
             return Err(format!(
                 "Rejected unparseable lsar archive entry: {}",
                 line.trim()
             ));
         };
-        if flags.starts_with('l') || flags.contains('L') {
+        if flags.starts_with('l')
+            || flags.contains('L')
+            || mode.is_some_and(|m| m.starts_with('l'))
+        {
             return Err(format!(
                 "Rejected unverifiable symlink in lsar archive listing: {name}"
             ));
@@ -1593,7 +1789,7 @@ fn validate_lsar_listing(output: &str) -> Result<(), String> {
 fn validate_lsar_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(), String> {
     let safe_archive = safe_cli_path(archive_path);
     let output = resolve_tool_cmd(caps.lsar.as_deref(), "lsar")
-        .env("LC_ALL", "C")
+        .env("LC_ALL", c_utf8_locale())
         .args(["-l", "--"])
         .arg(&safe_archive)
         .stdin(Stdio::null())
@@ -1612,12 +1808,21 @@ fn validate_lsar_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(), 
     validate_lsar_listing(&stdout)
 }
 
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn has_ascii_control(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
 fn validate_member_path(member: &str) -> Result<Vec<&str>, String> {
-    if member.is_empty() || member.contains('\0') {
-        return Err("Archive contains empty or NUL member path".to_owned());
+    if member.is_empty() || has_ascii_control(member) {
+        return Err("Archive contains empty or control-character member path".to_owned());
     }
-    if member.starts_with('/') || member.starts_with('\\') {
-        return Err(format!("Rejected unsafe absolute archive path: {member}"));
+    if member.starts_with('/') || member.starts_with('\\') || has_windows_drive_prefix(member) {
+        return Err(format!("Rejected unsafe absolute/drive archive path: {member}"));
     }
     let mut parts = Vec::new();
     for seg in member.split(['/', '\\']) {
@@ -1627,6 +1832,9 @@ fn validate_member_path(member: &str) -> Result<Vec<&str>, String> {
         if seg == ".." {
             return Err(format!("Rejected unsafe archive path traversal: {member}"));
         }
+        if seg.contains(':') {
+            return Err(format!("Rejected unsafe archive path with colon/ADS: {member}"));
+        }
         parts.push(seg);
     }
     Ok(parts)
@@ -1634,18 +1842,23 @@ fn validate_member_path(member: &str) -> Result<Vec<&str>, String> {
 
 fn validate_symlink_target(member: &str, target: &str) -> Result<(), String> {
     let member_parts = validate_member_path(member)?;
-    if target.is_empty() || target.contains('\0') {
+    if target.is_empty() || has_ascii_control(target) {
         return Err(format!("Rejected invalid symlink target for {member}"));
     }
-    if target.starts_with('/') || target.starts_with('\\') {
+    if target.starts_with('/') || target.starts_with('\\') || has_windows_drive_prefix(target) {
         return Err(format!(
-            "Rejected absolute symlink in archive: {member} -> {target}"
+            "Rejected absolute/drive symlink in archive: {member} -> {target}"
         ));
     }
     let mut depth = member_parts.len().saturating_sub(1);
     for seg in target.split(['/', '\\']) {
         if seg.is_empty() || seg == "." {
             continue;
+        }
+        if seg.contains(':') {
+            return Err(format!(
+                "Rejected unsafe symlink target with colon/ADS: {member} -> {target}"
+            ));
         }
         if seg == ".." {
             if depth == 0 {
@@ -1661,6 +1874,10 @@ fn validate_symlink_target(member: &str, target: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_symlink_key(parts: &[String]) -> String {
+    parts.join("/").to_lowercase()
+}
+
 fn check_no_symlink_parent(
     member: &str,
     parts: &[&str],
@@ -1671,11 +1888,76 @@ fn check_no_symlink_parent(
         if !prefix.is_empty() {
             prefix.push('/');
         }
-        prefix.push_str(seg);
+        prefix.push_str(&seg.to_lowercase());
         if symlinks.contains(&prefix) {
             return Err(format!(
                 "Rejected archive entry traversing symlink directory: {member}"
             ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_symlink_chains(
+    symlink_entries: &[(String, Vec<String>, String)],
+    symlink_map: &HashMap<String, String>,
+) -> Result<(), String> {
+    const MAX_SYMLINK_HOPS: usize = 16;
+    const MAX_RESOLVE_STEPS: usize = 128;
+
+    for (member, parts, target) in symlink_entries {
+        let mut cur: Vec<String> = parts
+            .iter()
+            .take(parts.len().saturating_sub(1))
+            .map(|s| s.to_lowercase())
+            .collect();
+        let mut remaining: VecDeque<String> = target
+            .split(['/', '\\'])
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .map(str::to_owned)
+            .collect();
+        let mut hops = 0usize;
+        let mut steps = 0usize;
+
+        while let Some(seg) = remaining.pop_front() {
+            steps += 1;
+            if steps > MAX_RESOLVE_STEPS {
+                return Err(format!(
+                    "Rejected excessive symlink chain in archive: {member} -> {target}"
+                ));
+            }
+            if seg == ".." {
+                if cur.is_empty() {
+                    return Err(format!(
+                        "Rejected escaping symlink chain in archive: {member} -> {target}"
+                    ));
+                }
+                cur.pop();
+                continue;
+            }
+            if seg.contains(':') {
+                return Err(format!(
+                    "Rejected unsafe symlink chain with colon/ADS: {member} -> {target}"
+                ));
+            }
+            cur.push(seg.to_lowercase());
+            let key = cur.join("/");
+            if let Some(next_target) = symlink_map.get(&key) {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(format!(
+                        "Rejected symlink loop or excessive chain in archive: {member} -> {target}"
+                    ));
+                }
+                cur.pop();
+                for next_seg in next_target
+                    .split(['/', '\\'])
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .rev()
+                {
+                    remaining.push_front(next_seg.to_owned());
+                }
+            }
         }
     }
     Ok(())
@@ -1686,6 +1968,8 @@ where
     I: Iterator<Item = (&'a str, &'a str)>,
 {
     let mut symlink_paths: HashSet<String> = HashSet::new();
+    let mut symlink_map: HashMap<String, String> = HashMap::new();
+    let mut symlink_entries: Vec<(String, Vec<String>, String)> = Vec::new();
     let mut all_members: Vec<(String, Vec<String>)> = Vec::new();
 
     for (mode, payload) in entries {
@@ -1695,37 +1979,53 @@ where
             ));
         }
         if mode.starts_with('l') {
+            if payload.matches(" -> ").count() != 1 {
+                return Err(format!(
+                    "Rejected ambiguous or malformed symlink entry in archive: {payload}"
+                ));
+            }
             let Some((link_name, target)) = payload.split_once(" -> ") else {
                 return Err(format!(
                     "Rejected malformed symlink entry in archive: {payload}"
                 ));
             };
             validate_symlink_target(link_name, target)?;
-            let parts = validate_member_path(link_name)?;
-            let norm = parts.join("/");
-            symlink_paths.insert(norm);
-            all_members.push((
-                link_name.to_owned(),
-                parts.into_iter().map(str::to_owned).collect(),
-            ));
+            let owned_parts: Vec<String> = validate_member_path(link_name)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let key = normalize_symlink_key(&owned_parts);
+            symlink_paths.insert(key.clone());
+            symlink_map.insert(key, target.to_owned());
+            symlink_entries.push((link_name.to_owned(), owned_parts.clone(), target.to_owned()));
+            all_members.push((link_name.to_owned(), owned_parts));
         } else if mode.starts_with('h') {
+            if payload.matches(" link to ").count() != 1 {
+                return Err(format!(
+                    "Rejected ambiguous or malformed hardlink entry in archive: {payload}"
+                ));
+            }
             let Some((link_name, target)) = payload.split_once(" link to ") else {
                 return Err(format!(
                     "Rejected malformed hardlink entry in archive: {payload}"
                 ));
             };
-            let parts = validate_member_path(link_name)?;
-            validate_member_path(target)?;
-            all_members.push((
-                link_name.to_owned(),
-                parts.into_iter().map(str::to_owned).collect(),
-            ));
+            let owned_parts: Vec<String> = validate_member_path(link_name)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let target_parts: Vec<String> = validate_member_path(target)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            all_members.push((link_name.to_owned(), owned_parts));
+            all_members.push((target.to_owned(), target_parts));
         } else {
-            let parts = validate_member_path(payload)?;
-            all_members.push((
-                payload.to_owned(),
-                parts.into_iter().map(str::to_owned).collect(),
-            ));
+            let owned_parts: Vec<String> = validate_member_path(payload)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            all_members.push((payload.to_owned(), owned_parts));
         }
     }
 
@@ -1734,6 +2034,7 @@ where
             let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
             check_no_symlink_parent(member, &refs, &symlink_paths)?;
         }
+        validate_symlink_chains(&symlink_entries, &symlink_map)?;
     }
     Ok(())
 }
@@ -1793,7 +2094,7 @@ fn validate_tar_members(
 ) -> Result<(), String> {
     let safe_archive = safe_cli_path(archive_path);
     let mut cmd = resolve_tool_cmd(caps.tar.as_deref(), "tar");
-    cmd.env("LC_ALL", "C").arg("--force-local");
+    cmd.env("LC_ALL", c_utf8_locale()).arg("--force-local");
     if use_zstd {
         cmd.arg("-I")
             .arg(tar_compressor_arg(caps.zstd.as_deref(), "zstd"));
@@ -1821,7 +2122,7 @@ fn validate_tar_members(
 fn validate_bsdtar_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(), String> {
     let safe_archive = safe_cli_path(archive_path);
     let output = resolve_tool_cmd(caps.bsdtar.as_deref(), "bsdtar")
-        .env("LC_ALL", "C")
+        .env("LC_ALL", c_utf8_locale())
         .arg("-tvf")
         .arg(&safe_archive)
         .stdin(Stdio::null())
@@ -1852,36 +2153,38 @@ fn escape_unzip_glob(member: &str) -> String {
     out
 }
 
-fn validate_zip_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(), String> {
-    let safe_archive = safe_cli_path(archive_path);
-    let output = resolve_tool_cmd(caps.unzip.as_deref(), "unzip")
-        .env("LC_ALL", "C")
-        .args(["-Z", "--"])
-        .arg(&safe_archive)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to inspect zip archive: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("Failed to inspect zip archive ({})", output.status)
-        } else {
-            stderr
-        });
+fn is_zipinfo_summary_line(trimmed: &str) -> bool {
+    let Some((files_part, rest)) = trimmed
+        .split_once(" files, ")
+        .or_else(|| trimmed.split_once(" file, "))
+    else {
+        return false;
+    };
+    if files_part.is_empty() || !files_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
     }
+    let Some((uncomp_part, rest)) = rest.split_once(" bytes uncompressed, ") else {
+        return false;
+    };
+    if uncomp_part.is_empty() || !uncomp_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some((comp_part, _)) = rest.split_once(" bytes compressed:") else {
+        return false;
+    };
+    !comp_part.is_empty() && comp_part.bytes().all(|b| b.is_ascii_digit())
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut symlink_paths: HashSet<String> = HashSet::new();
-    let mut all_members: Vec<(String, Vec<String>)> = Vec::new();
-
-    for line in stdout.lines() {
+fn parse_zipinfo_entries(output: &str) -> Result<Vec<(&str, &str)>, String> {
+    let mut entries = Vec::new();
+    for line in output.lines() {
         let trimmed = line.trim_end();
         if trimmed.is_empty()
             || trimmed.starts_with("Archive:")
             || trimmed.starts_with("Zip file size:")
-            || trimmed.contains(" bytes uncompressed,")
-            || trimmed.starts_with("Empty zipfile")
+            || is_zipinfo_summary_line(trimmed)
+            || trimmed == "Empty zipfile."
+            || trimmed == "Empty zipfile"
         {
             continue;
         }
@@ -1899,19 +2202,72 @@ fn validate_zip_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(), S
             }
         }
         if fields.len() < 8 {
-            continue;
+            return Err(format!(
+                "Rejected unparseable zipinfo archive listing entry: {trimmed}"
+            ));
         }
-        let mode = fields[0];
         let name = cursor.trim_start();
         if name.is_empty() {
-            continue;
+            return Err(format!(
+                "Rejected unparseable zipinfo archive listing entry: {trimmed}"
+            ));
         }
+        entries.push((fields[0], name));
+    }
+    Ok(entries)
+}
 
-        let parts = validate_member_path(name)?;
+fn check_no_duplicate_zip_members(parsed: &[(&str, &str)]) -> Result<(), String> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(parsed.len());
+    for &(_, name) in parsed {
+        let parts: Vec<String> = validate_member_path(name)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let key = normalize_symlink_key(&parts);
+        if !seen.insert(key) {
+            return Err(format!("Rejected duplicate member in zip archive: {name}"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_zip_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(), String> {
+    let safe_archive = safe_cli_path(archive_path);
+    let output = resolve_tool_cmd(caps.unzip.as_deref(), "unzip")
+        .env("LC_ALL", c_utf8_locale())
+        .args(["-Z", "--"])
+        .arg(&safe_archive)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to inspect zip archive: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("Failed to inspect zip archive ({})", output.status)
+        } else {
+            stderr
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed = parse_zipinfo_entries(&stdout)?;
+    check_no_duplicate_zip_members(&parsed)?;
+    let mut symlink_paths: HashSet<String> = HashSet::new();
+    let mut symlink_map: HashMap<String, String> = HashMap::new();
+    let mut symlink_entries: Vec<(String, Vec<String>, String)> = Vec::new();
+    let mut all_members: Vec<(String, Vec<String>)> = Vec::new();
+
+    for (mode, name) in parsed {
+        let owned_parts: Vec<String> = validate_member_path(name)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         if mode.starts_with('l') {
             let escaped_name = escape_unzip_glob(name);
             let target_out = resolve_tool_cmd(caps.unzip.as_deref(), "unzip")
-                .env("LC_ALL", "C")
+                .env("LC_ALL", c_utf8_locale())
                 .args(["-p", "--"])
                 .arg(&safe_archive)
                 .arg(&escaped_name)
@@ -1924,13 +2280,14 @@ fn validate_zip_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(), S
                 ));
             }
             let target = String::from_utf8_lossy(&target_out.stdout);
-            validate_symlink_target(name, target.trim_end_matches('\0'))?;
-            symlink_paths.insert(parts.join("/"));
+            let clean_target = target.trim_end_matches('\0');
+            validate_symlink_target(name, clean_target)?;
+            let key = normalize_symlink_key(&owned_parts);
+            symlink_paths.insert(key.clone());
+            symlink_map.insert(key, clean_target.to_owned());
+            symlink_entries.push((name.to_owned(), owned_parts.clone(), clean_target.to_owned()));
         }
-        all_members.push((
-            name.to_owned(),
-            parts.into_iter().map(str::to_owned).collect(),
-        ));
+        all_members.push((name.to_owned(), owned_parts));
     }
 
     if !symlink_paths.is_empty() {
@@ -1938,6 +2295,7 @@ fn validate_zip_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(), S
             let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
             check_no_symlink_parent(member, &refs, &symlink_paths)?;
         }
+        validate_symlink_chains(&symlink_entries, &symlink_map)?;
     }
     Ok(())
 }
@@ -1965,8 +2323,7 @@ fn run_extract_to_dir(
     let safe_archive = safe_cli_path(archive);
     let out = match backend {
         ExtractBackend::Unzip => resolve_tool_cmd(caps.unzip.as_deref(), "unzip")
-            .arg("-q")
-            .arg("-d")
+            .args(["-q", "-n", "-d"])
             .arg(target_dir)
             .arg("--")
             .arg(&safe_archive)
@@ -1977,7 +2334,7 @@ fn run_extract_to_dir(
             let (mut cmd, bin) = resolve_7z_cmd(caps)?;
             let mut out_arg = OsString::from("-o");
             out_arg.push(target_dir.as_os_str());
-            cmd.args(["x", "-y"])
+            cmd.args(["x", "-y", "-p-"])
                 .arg(&out_arg)
                 .arg("--")
                 .arg(&safe_archive)
@@ -2012,11 +2369,13 @@ fn run_extract_to_dir(
                 .map_err(|e| format!("Failed to run bsdtar: {e}"))?
         }
         ExtractBackend::Unrar => {
-            let abs_archive = std::fs::canonicalize(archive).unwrap_or_else(|_| archive.to_path_buf());
+            let abs_archive = crate::fs_ops::strip_windows_verbatim_path(
+                std::fs::canonicalize(archive).unwrap_or_else(|_| archive.to_path_buf()),
+            );
             let safe_abs = safe_cli_path(&abs_archive);
             resolve_tool_cmd(caps.unrar.as_deref(), "unrar")
                 .current_dir(target_dir)
-                .args(["x", "-y", "-o+", "-@", "--"])
+                .args(["x", "-y", "-p-", "-o+", "-@", "--"])
                 .arg(&safe_abs)
                 .stdin(Stdio::null())
                 .output()
@@ -2045,6 +2404,70 @@ fn run_extract_to_dir(
     Ok(())
 }
 
+struct StagingDirGuard(Option<PathBuf>);
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn random_staging_token() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(EXTRACT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed));
+    if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        hasher.write_u128(dur.as_nanos());
+    }
+    hasher.finish()
+}
+
+fn move_staged_archive_no_replace(
+    staged_archive: &Path,
+    parent_dir: &Path,
+    clean_base: &str,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    for _ in 0..64 {
+        let dest = unique_archive_path(parent_dir, clean_base, ext);
+        match crate::fs_ops::rename_no_replace(staged_archive, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to finalize archive: {e}")),
+        }
+    }
+    for _ in 0..32 {
+        let token = random_staging_token();
+        let dest = parent_dir.join(format!("{clean_base}-{token:016x}.{ext}"));
+        match crate::fs_ops::rename_no_replace(staged_archive, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to finalize archive: {e}")),
+        }
+    }
+    Err("Failed to finalize archive: could not allocate unique filename".to_owned())
+}
+
 fn create_staging_dir(base_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(base_dir).map_err(|e| {
         format!(
@@ -2052,10 +2475,19 @@ fn create_staging_dir(base_dir: &Path) -> Result<PathBuf, String> {
             base_dir.display()
         )
     })?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
     for _ in 0..64 {
-        let seq = EXTRACT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let cand = base_dir.join(format!(".nautix-extract-{}-{seq}", std::process::id()));
-        match std::fs::create_dir(&cand) {
+        let token = random_staging_token();
+        let cand = base_dir.join(format!(
+            ".nautix-stage-{}-{token:016x}",
+            std::process::id()
+        ));
+        match builder.create(&cand) {
             Ok(()) => return Ok(cand),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Cannot create extraction staging dir: {e}")),
@@ -2064,8 +2496,100 @@ fn create_staging_dir(base_dir: &Path) -> Result<PathBuf, String> {
     Err("Could not allocate extraction staging directory".to_owned())
 }
 
+fn open_archive_for_snapshot(archive: &Path) -> Result<std::fs::File, String> {
+    let sym_meta = std::fs::symlink_metadata(archive)
+        .map_err(|e| format!("Cannot inspect archive {}: {e}", archive.display()))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to extract symlinked archive: {}",
+            archive.display()
+        ));
+    }
+    if !sym_meta.is_file() {
+        return Err(format!(
+            "Archive is not a regular file: {}",
+            archive.display()
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(archive)
+        .map_err(|e| format!("Cannot open archive {}: {e}", archive.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Cannot inspect opened archive {}: {e}", archive.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Archive is not a regular file: {}",
+            archive.display()
+        ));
+    }
+    Ok(file)
+}
+
+fn snapshot_archive_into_staging(
+    archive: &Path,
+    fname: &str,
+    stage_parent: &Path,
+) -> Result<(StagingDirGuard, PathBuf), String> {
+    use std::io::Write;
+
+    let mut src_file = open_archive_for_snapshot(archive)?;
+    let snapshot_dir = StagingDirGuard::new(create_staging_dir(stage_parent)?);
+    let snapshot_path = snapshot_dir.path().join(fname);
+
+    let mut dst_opts = std::fs::OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        dst_opts.mode(0o600);
+    }
+    let mut dst_file = dst_opts
+        .open(&snapshot_path)
+        .map_err(|e| format!("Cannot create archive snapshot: {e}"))?;
+    std::io::copy(&mut src_file, &mut dst_file)
+        .map_err(|e| format!("Cannot snapshot archive bytes: {e}"))?;
+    dst_file
+        .flush()
+        .map_err(|e| format!("Cannot flush archive snapshot: {e}"))?;
+    drop(dst_file);
+    Ok((snapshot_dir, snapshot_path))
+}
+
 fn is_archive_metadata_junk(name: &str) -> bool {
     name == "__MACOSX" || name == ".DS_Store" || name.eq_ignore_ascii_case("Thumbs.db")
+}
+
+fn unique_destination_os(target_dir: &Path, file_name: &OsStr) -> PathBuf {
+    if let Some(s) = file_name.to_str() {
+        return crate::fs_ops::unique_destination(target_dir, s);
+    }
+    let candidate = target_dir.join(file_name);
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return candidate;
+    }
+    for n in 1u32..10_000 {
+        let mut next_name = file_name.to_os_string();
+        if n == 1 {
+            next_name.push(" (copy)");
+        } else {
+            next_name.push(format!(" (copy {n})"));
+        }
+        let next = target_dir.join(&next_name);
+        if std::fs::symlink_metadata(&next).is_err() {
+            return next;
+        }
+    }
+    let mut fallback = file_name.to_os_string();
+    fallback.push(".copy");
+    target_dir.join(fallback)
 }
 
 fn move_staged_entries_into(staging: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -2077,10 +2601,14 @@ fn move_staged_entries_into(staging: &Path, dest_dir: &Path) -> Result<Vec<PathB
 
     for entry in entries {
         let src = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let dst = crate::fs_ops::unique_destination(dest_dir, &name);
-        crate::fs_ops::move_item(&src, &dst)
-            .map_err(|e| format!("Failed moving extracted entry {name}: {e}"))?;
+        let name_os = entry.file_name();
+        let dst = unique_destination_os(dest_dir, &name_os);
+        crate::fs_ops::move_item(&src, &dst).map_err(|e| {
+            format!(
+                "Failed moving extracted entry {}: {e}",
+                name_os.to_string_lossy()
+            )
+        })?;
         moved.push(dst);
     }
     Ok(moved)
@@ -2117,46 +2645,38 @@ pub fn extract_archive_with_mode_and_caps(
         return Err(hint.to_owned());
     };
 
-    let meta = std::fs::metadata(archive)
-        .map_err(|e| format!("Cannot inspect archive {}: {e}", archive.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "Archive is not a regular file: {}",
-            archive.display()
-        ));
-    }
-    validate_with_backend(archive, backend, caps)?;
-
     let stage_parent = match &mode {
         ExtractMode::IntoDir(dest) => dest.as_path(),
         ExtractMode::Here | ExtractMode::AutodetectSubfolder => parent,
     };
-    let staging = create_staging_dir(stage_parent)?;
 
-    if let Err(err) = run_extract_to_dir(archive, &staging, backend, caps) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(err);
-    }
+    // Snapshot the opened archive bytes into a private 0700 staging dir once so both
+    // validation and extraction operate on the exact same immutable bytes (no TOCTOU swap).
+    let (_snapshot_guard, snapshot_path) =
+        snapshot_archive_into_staging(archive, &fname, stage_parent)?;
+    validate_with_backend(&snapshot_path, backend, caps)?;
+
+    let mut staging_guard = StagingDirGuard::new(create_staging_dir(stage_parent)?);
+    let staging = staging_guard.path().to_path_buf();
+
+    run_extract_to_dir(&snapshot_path, &staging, backend, caps)?;
 
     match mode {
         ExtractMode::Here => {
-            let res = move_staged_entries_into(&staging, parent);
-            let _ = std::fs::remove_dir_all(&staging);
-            res?;
+            move_staged_entries_into(&staging, parent)?;
+            drop(staging_guard);
+            sync_path_nonfatal(parent);
             Ok(parent.to_path_buf())
         }
         ExtractMode::IntoDir(dest) => {
-            let res = move_staged_entries_into(&staging, &dest);
-            let _ = std::fs::remove_dir_all(&staging);
-            res?;
+            move_staged_entries_into(&staging, &dest)?;
+            drop(staging_guard);
+            sync_path_nonfatal(&dest);
             Ok(dest)
         }
         ExtractMode::AutodetectSubfolder => {
             let top_entries: Vec<_> = std::fs::read_dir(&staging)
-                .map_err(|e| {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    format!("Cannot inspect extracted contents: {e}")
-                })?
+                .map_err(|e| format!("Cannot inspect extracted contents: {e}"))?
                 .flatten()
                 .collect();
 
@@ -2172,20 +2692,25 @@ pub fn extract_archive_with_mode_and_caps(
 
             if meaningful.len() == 1 {
                 let only = meaningful[0];
-                let name = only.file_name().to_string_lossy().into_owned();
-                let dst = crate::fs_ops::unique_destination(parent, &name);
-                let move_res = crate::fs_ops::move_item(&only.path(), &dst)
-                    .map_err(|e| format!("Failed moving extracted entry {name}: {e}"));
-                let _ = std::fs::remove_dir_all(&staging);
-                move_res?;
+                let name_os = only.file_name();
+                let dst = unique_destination_os(parent, &name_os);
+                crate::fs_ops::move_item(&only.path(), &dst).map_err(|e| {
+                    format!(
+                        "Failed moving extracted entry {}: {e}",
+                        name_os.to_string_lossy()
+                    )
+                })?;
+                drop(staging_guard);
+                sync_path_nonfatal(parent);
                 Ok(dst)
             } else {
                 let (stem, _) = crate::fs_ops::split_stem_and_ext(&fname);
                 let target_dir = crate::fs_ops::unique_destination(parent, stem);
-                if let Err(err) = crate::fs_ops::rename_no_replace(&staging, &target_dir) {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return Err(format!("Failed finalizing extraction folder: {err}"));
-                }
+                crate::fs_ops::rename_no_replace(&staging, &target_dir)
+                    .map_err(|err| format!("Failed finalizing extraction folder: {err}"))?;
+                staging_guard.disarm();
+                sync_path_nonfatal(&target_dir);
+                sync_path_nonfatal(parent);
                 Ok(target_dir)
             }
         }
@@ -2823,5 +3348,180 @@ Archive: sneaky.rar
         assert!(validate_tar_listing(tar_garbage).is_err());
         let tar_fifo = "prw-r--r-- user/group 0 2026-01-01 00:00 pipe_node\n";
         assert!(validate_tar_listing(tar_fifo).is_err());
+    }
+
+    #[test]
+    fn rejects_windows_drives_ads_zipinfo_bypass_multihop_chains_and_ambiguous_links() {
+        // Windows drive prefixes & NTFS ADS rejected on all platforms.
+        for bad in [
+            r"C:\Windows\System32\evil.dll",
+            "C:/evil.txt",
+            "c:relative.txt",
+            "dir/file.txt:Zone.Identifier",
+            "stream:hidden",
+        ] {
+            assert!(validate_member_path(bad).is_err(), "must reject {bad}");
+            assert!(
+                validate_symlink_target("ok/link", bad).is_err(),
+                "must reject symlink target {bad}"
+            );
+        }
+
+        // zipinfo summary bypass & <8 fields fail-closed.
+        let spoof_zip = "\
+Archive:  test.zip
+Zip file size: 123 bytes, number of entries: 1
+-rw-r--r--  3.0 unx        5 tx defN 26-Jan-01 00:00 ../evil bytes uncompressed, fake
+1 file, 5 bytes uncompressed, 7 bytes compressed:  0.0%
+";
+        let entries = parse_zipinfo_entries(spoof_zip).expect("spoofed filename must NOT be skipped");
+        assert_eq!(entries.len(), 1);
+        assert!(validate_member_path(entries[0].1).is_err());
+        assert!(parse_zipinfo_entries("unparseable short line\n").is_err());
+
+        // Multi-hop symlink chain escape.
+        let multihop_tar = "\
+lrwxrwxrwx u/g 0 2026-01-01 00:00 a/sym1 -> ..
+lrwxrwxrwx u/g 0 2026-01-01 00:00 x/y/sym2 -> ../../a/sym1/..
+";
+        assert!(validate_tar_listing(multihop_tar).is_err());
+
+        // Case-insensitive symlink_paths matching & hardlink target symlink-parent check.
+        let ci_tar = "\
+lrwxrwxrwx u/g 0 2026-01-01 00:00 Sub/Sym -> ..
+hrw-r--r-- u/g 0 2026-01-01 00:00 ok.txt link to sub/sym/secret
+";
+        assert!(validate_tar_listing(ci_tar).is_err());
+
+        // Ambiguous symlink / hardlink delimiters rejected.
+        let amb_sym = "lrwxrwxrwx u/g 0 2026-01-01 00:00 a -> b -> /etc/passwd\n";
+        assert!(validate_tar_listing(amb_sym).is_err());
+        let amb_hl = "hrw-r--r-- u/g 0 2026-01-01 00:00 a link to b link to c\n";
+        assert!(validate_tar_listing(amb_hl).is_err());
+
+        // 7z uppercase 'L' in Attributes rejected when Target missing.
+        let sevenz_cap_l = "----------\nPath = link\nAttributes = AL\n";
+        assert!(validate_7z_slt_listing(sevenz_cap_l).is_err());
+
+        // lsar 6-column POSIX mode starting with 'l' rejected even if flags column lacks 'l'/'L'.
+        let lsar_mode_l = "  0: .....        0     -   lrwxrwxrwx 2026-01-01 12:34  sneaky_sym\n";
+        assert!(validate_lsar_listing(lsar_mode_l).is_err());
+
+        // tar -I compressor path shell-quoting.
+        assert_eq!(
+            tar_compressor_arg(Some(Path::new("/opt/my tool's/zstd")), "zstd"),
+            OsString::from("'/opt/my tool'\\''s/zstd'")
+        );
+
+        // Relative parent_dir dest arg uses basename (no double-prefix) and protects leading '-'.
+        assert_eq!(
+            archive_dest_cli_arg(Path::new("rel/sub/pack.tar")),
+            PathBuf::from("pack.tar")
+        );
+        assert_eq!(
+            archive_dest_cli_arg(Path::new("rel/sub/-weird.tar")),
+            PathBuf::from("./-weird.tar")
+        );
+
+        // Non-UTF-8 OsStr collision handling.
+        let dir = unique_temp_dir("osstr-dest");
+        let raw_name = OsStr::from_bytes(b"bad\xffname");
+        std::fs::write(dir.join(raw_name), b"1").unwrap();
+        let next = unique_destination_os(&dir, raw_name);
+        assert_ne!(next, dir.join(raw_name));
+        assert!(next.file_name().unwrap().as_bytes().starts_with(b"bad\xffname"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue3_hardening_toctou_snapshot_two_link_chain_control_chars_dups_and_private_staging() {
+        // 1. Exact 2-link chain `d/a -> ..` and `d/b -> a/../../outside` must be rejected.
+        let two_link_tar = "\
+lrwxrwxrwx u/g 0 2026-01-01 00:00 d/a -> ..
+lrwxrwxrwx u/g 0 2026-01-01 00:00 d/b -> a/../../outside
+";
+        assert!(
+            validate_tar_listing(two_link_tar).is_err(),
+            "2-link escaping chain d/a -> .. and d/b -> a/../../outside must be rejected"
+        );
+
+        // 2. ASCII control characters rejected in member paths and symlink targets.
+        for bad in ["foo\nbar", "foo\rbar", "foo\0bar", "foo\x07bar", "foo\x7fbar"] {
+            assert!(
+                validate_member_path(bad).is_err(),
+                "control char member must be rejected: {bad:?}"
+            );
+            assert!(
+                validate_symlink_target("ok/link", bad).is_err(),
+                "control char symlink target must be rejected: {bad:?}"
+            );
+        }
+
+        // 3. Duplicate zip members rejected.
+        let dup_zip = "\
+Archive:  dup.zip
+Zip file size: 123 bytes, number of entries: 2
+-rw-r--r--  3.0 unx        5 tx defN 26-Jan-01 00:00 same.txt
+-rw-r--r--  3.0 unx        5 tx defN 26-Jan-01 00:00 same.txt
+2 files, 10 bytes uncompressed, 14 bytes compressed:  0.0%
+";
+        let parsed_dup = parse_zipinfo_entries(dup_zip).unwrap();
+        assert!(
+            check_no_duplicate_zip_members(&parsed_dup).is_err(),
+            "duplicate zip members must be rejected"
+        );
+
+        // 4. Malformed 7z and unrar listings fail closed instead of silently skipping.
+        let malformed_7z = "----------\nPath = ok.txt\nunexpected garbage line without equals\n";
+        assert!(validate_7z_slt_listing(malformed_7z).is_err());
+        let missing_path_7z = "----------\nSize = 10\nFolder = -\n";
+        assert!(validate_7z_slt_listing(missing_path_7z).is_err());
+        let no_sep_7z = "Path = ok.txt\nSize = 10\n";
+        assert!(validate_7z_slt_listing(no_sep_7z).is_err());
+
+        let malformed_unrar = "Archive: a.rar\nName: ok.txt\ngarbage line without colon\n";
+        assert!(validate_unrar_lt_listing(malformed_unrar).is_err());
+        let empty_name_unrar = "Archive: a.rar\nName:   \nType: File\n";
+        assert!(validate_unrar_lt_listing(empty_name_unrar).is_err());
+        let orphan_target_unrar = "Archive: a.rar\nTarget: /etc/passwd\n";
+        assert!(validate_unrar_lt_listing(orphan_target_unrar).is_err());
+
+        // 5. Private 0700 staging dir & symlinked archive rejection + TOCTOU snapshot isolation.
+        let dir = unique_temp_dir("issue3-hardening");
+        let stage = create_staging_dir(&dir).expect("create_staging_dir failed");
+        let stage_mode = std::fs::symlink_metadata(&stage).unwrap().permissions().mode() & 0o777;
+        assert_eq!(stage_mode, 0o700, "staging dir must be private 0700");
+        let _ = std::fs::remove_dir_all(&stage);
+
+        let real_payload = dir.join("hello.txt");
+        std::fs::write(&real_payload, b"hello").unwrap();
+
+        if ArchiveFormat::Tar.is_available() {
+            // Pre-existing file at target archive path must NEVER be overwritten.
+            let preexisting = dir.join("pack.tar");
+            std::fs::write(&preexisting, b"DO NOT OVERWRITE").unwrap();
+            let created = create_archive(&dir, std::slice::from_ref(&real_payload), "pack", ArchiveFormat::Tar)
+                .expect("create_archive should pick non-colliding name");
+            assert_ne!(created, preexisting);
+            assert_eq!(std::fs::read(&preexisting).unwrap(), b"DO NOT OVERWRITE");
+
+            // Symlink pointing to archive is rejected (O_NOFOLLOW / symlink_metadata).
+            let sym_archive = dir.join("link_pack.tar");
+            std::os::unix::fs::symlink(&created, &sym_archive).unwrap();
+            let sym_res = extract_archive_with_mode(&sym_archive, ExtractMode::AutodetectSubfolder);
+            assert!(sym_res.is_err(), "symlinked archive must be rejected");
+
+            // Snapshot captures immutable bytes independent of subsequent on-disk replacement.
+            let (_guard, snap) = snapshot_archive_into_staging(&created, "pack.tar", &dir).unwrap();
+            let orig_bytes = std::fs::read(&created).unwrap();
+            std::fs::write(&created, b"TAMPERED AFTER SNAPSHOT").unwrap();
+            assert_eq!(
+                std::fs::read(&snap).unwrap(),
+                orig_bytes,
+                "snapshot must retain original bytes after on-disk swap"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

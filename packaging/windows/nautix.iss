@@ -3,7 +3,7 @@
 ;   ISCC.exe /DMyAppVersion=0.1.0 packaging\windows\nautix.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.1.3"
 #endif
 #ifndef MyAppVersionNumeric
   #define MyAppVersionNumeric MyAppVersion
@@ -74,7 +74,7 @@ Root: HKA; Subkey: "Software\Classes\Directory\shell\Nautix\command"; ValueType:
 
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Nautix"; ValueType: string; ValueName: ""; ValueData: "Open with Nautix"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Nautix"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: contextmenu
-Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Nautix\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%V"""; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Nautix\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%V."""; Tasks: contextmenu
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
@@ -97,6 +97,8 @@ end;
 function NormalizePathEntry(const P: String): String;
 begin
   Result := Trim(P);
+  if (Length(Result) >= 2) and (Result[1] = '"') and (Result[Length(Result)] = '"') then
+    Result := Trim(Copy(Result, 2, Length(Result) - 2));
   if Result <> '' then
     Result := RemoveBackslashUnlessRoot(Result);
 end;
@@ -134,6 +136,7 @@ begin
       Exit;
   end;
 
+  Paths := TrimRight(Paths);
   if (Paths <> '') and (Copy(Paths, Length(Paths), 1) <> ';') then
     Paths := Paths + ';';
   Paths := Paths + Target;

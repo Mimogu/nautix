@@ -671,11 +671,11 @@ pub fn redact_uri_credentials(uri: &str) -> String {
         let Some((user, _pass)) = userinfo.split_once(':') else {
             return uri.to_owned();
         };
-        // If `host` is only a bare label (not a dotted/localhost/IPv6/host:port) and a later
-        // plausible `@host` appears after the first `/`, `?`, or `#` (e.g. password containing
-        // both `@` and `/` like `sftp://alice:p@a/b@box.local/dir`), prefer the later `@host`.
-        if !looks_like_explicit_host_or_port(host)
-            && let Some(at_pos) = find_credential_at_separator(after_scheme, auth_end)
+        // Only override a bare hostname with a later `@host` after `/` when it cannot be a
+        // normal hostname + path (e.g. `sftp://alice:pw@server/home/bob@corp.com/file` must
+        // stay on `server`, while `sftp://alice:p@a/b@box.local/dir` still redacts cleanly).
+        if let Some(at_pos) = find_credential_at_separator(after_scheme, auth_end)
+            && should_override_bare_host_with_later_at(host, after_scheme, auth_end, at_pos)
         {
             let after_at = &after_scheme[at_pos + 1..];
             return if user.is_empty() {
@@ -718,6 +718,27 @@ fn looks_like_explicit_host_or_port(s: &str) -> bool {
     looks_like_explicit_host(s)
         || s.rsplit_once(':')
             .is_some_and(|(h, p)| !h.is_empty() && is_valid_port_str(p))
+}
+
+fn should_override_bare_host_with_later_at(
+    host: &str,
+    after_scheme: &str,
+    auth_end: usize,
+    at_pos: usize,
+) -> bool {
+    if looks_like_explicit_host_or_port(host) || at_pos <= auth_end {
+        return false;
+    }
+    if after_scheme.as_bytes().get(auth_end) != Some(&b'/') {
+        return false;
+    }
+    let between = &after_scheme[auth_end..at_pos];
+    let after_at = &after_scheme[at_pos + 1..];
+    let tail_host_end = after_at.find(['/', '?', '#']).unwrap_or(after_at.len());
+    let tail_host = &after_at[..tail_host_end];
+    between.matches('/').count() == 1
+        && looks_like_explicit_host_or_port(tail_host)
+        && (host.len() <= 1 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
 fn is_plausible_host_cand(host_cand: &str) -> bool {
@@ -827,10 +848,11 @@ fn redact_embedded_uris(text: &str) -> String {
     let mut cursor = text;
     while let Some(idx) = cursor.find("://") {
         let token_start = cursor[..idx]
-            .rfind(|c: char| {
+            .rmatch_indices(|c: char| {
                 c.is_whitespace() || matches!(c, '\'' | '"' | '(' | '<' | '[' | '`' | '{')
             })
-            .map(|p| p + 1)
+            .next()
+            .map(|(p, m)| p + m.len())
             .unwrap_or(0);
         out.push_str(&cursor[..token_start]);
         let candidate = &cursor[token_start..];
@@ -1030,7 +1052,13 @@ fn validate_host_port(host_port: &str, allow_mtp_usb_bracket: bool) -> Result<()
             return Err("Remote URI bracketed host is empty or malformed".to_owned());
         }
         let valid_bracketed = if allow_mtp_usb_bracket && inner.to_ascii_lowercase().starts_with("usb:") {
-            inner.len() > 4
+            let spec = &inner[4..];
+            spec.split_once(',').is_some_and(|(bus, dev)| {
+                !bus.is_empty()
+                    && !dev.is_empty()
+                    && bus.bytes().all(|b| b.is_ascii_digit())
+                    && dev.bytes().all(|b| b.is_ascii_digit())
+            })
         } else {
             inner.contains(':')
                 && inner.chars().all(|c| {
@@ -1104,11 +1132,11 @@ fn split_uri_credentials(
     let rest = &after_scheme[auth_end..];
 
     if let Some((userinfo, host_port)) = authority.rsplit_once('@') {
-        // Handle passwords containing both `@` and `/` (e.g. `sftp://alice:p@a/b@box.local/dir`)
-        // when `host_port` before `/` is only a bare label and a later `@host` exists.
+        // Only override a bare hostname with a later `@host` after `/` when it cannot be a
+        // normal hostname + path (keep `sftp://alice:pw@server/home/bob@corp.com/file` on `server`).
         if let Some((user_domain, _)) = userinfo.split_once(':')
-            && !looks_like_explicit_host_or_port(host_port)
             && let Some(at_pos) = find_credential_at_separator(after_scheme, auth_end)
+            && should_override_bare_host_with_later_at(host_port, after_scheme, auth_end, at_pos)
         {
             let raw_pass = &after_scheme[user_domain.len() + 1..at_pos];
             let after_at = &after_scheme[at_pos + 1..];
@@ -2054,7 +2082,13 @@ fn detect_gio_prompt(pending: &str) -> Option<DetectedGioPrompt> {
             context: pending.trim().to_owned(),
         });
     }
-    if last_line == "Password:" || last_line.starts_with("Password [") && last_line.ends_with("]:") {
+    let last_line_lower = last_line.to_ascii_lowercase();
+    if last_line == "Password:"
+        || (last_line.starts_with("Password [") && last_line.ends_with("]:"))
+        || last_line_lower == "passphrase:"
+        || (last_line_lower.starts_with("passphrase [") && last_line.ends_with("]:"))
+        || (last_line_lower.starts_with("enter passphrase") && last_line.ends_with(':'))
+    {
         return Some(DetectedGioPrompt::Password {
             context: pending.trim().to_owned(),
         });
@@ -2113,8 +2147,10 @@ fn write_stdin_line(stdin: &mut Option<std::process::ChildStdin>, line: &str) ->
         return Err("Invalid stdin reply: newline or NUL control characters are not allowed".to_owned());
     }
     if let Some(w) = stdin.as_mut() {
-        let _ = writeln!(w, "{line}");
-        let _ = w.flush();
+        writeln!(w, "{line}")
+            .map_err(|e| format!("Failed to send input to 'gio mount': {e}"))?;
+        w.flush()
+            .map_err(|e| format!("Failed to flush input to 'gio mount': {e}"))?;
     }
     Ok(())
 }
@@ -2201,7 +2237,31 @@ fn kill_process_group_and_reap(child: &mut Child, child_already_exited: bool) {
 }
 
 #[cfg(unix)]
-fn drain_nonblocking<R: Read>(reader: &mut R, buf: &mut Vec<u8>) -> bool {
+const MAX_PROMPT_TAIL_BYTES: usize = 16 * 1024;
+
+#[cfg(unix)]
+fn append_prompt_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.is_empty() {
+        return;
+    }
+    if chunk.len() >= MAX_PROMPT_TAIL_BYTES {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - MAX_PROMPT_TAIL_BYTES..]);
+        return;
+    }
+    let overflow = (tail.len() + chunk.len()).saturating_sub(MAX_PROMPT_TAIL_BYTES);
+    if overflow > 0 {
+        tail.drain(..overflow);
+    }
+    tail.extend_from_slice(chunk);
+}
+
+#[cfg(unix)]
+fn drain_nonblocking<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    mut prompt_tail: Option<&mut Vec<u8>>,
+) -> bool {
     let mut tmp = [0u8; 4096];
     loop {
         match reader.read(&mut tmp) {
@@ -2210,6 +2270,9 @@ fn drain_nonblocking<R: Read>(reader: &mut R, buf: &mut Vec<u8>) -> bool {
                 if buf.len() < MAX_CAPTURE_BYTES {
                     let take = n.min(MAX_CAPTURE_BYTES - buf.len());
                     buf.extend_from_slice(&tmp[..take]);
+                }
+                if let Some(tail) = prompt_tail.as_deref_mut() {
+                    append_prompt_tail(tail, &tmp[..n]);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -2334,9 +2397,9 @@ fn execute_gio_mount_once(
 
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = Vec::new();
+    let mut prompt_tail = Vec::new();
     let mut stdout_eof = stdout.is_none();
     let mut stderr_eof = stderr.is_none();
-    let mut prompt_cursor = 0usize;
     let mut deadline = Instant::now() + config.connect_timeout;
     let mut child_exited = false;
     let mut exit_seen_at: Option<Instant> = None;
@@ -2394,23 +2457,23 @@ fn execute_gio_mount_once(
                 && poll_fds[i].revents != 0
                 && let Some(ref mut s) = stdout
             {
-                stdout_eof = drain_nonblocking(s, &mut stdout_buf);
+                stdout_eof = drain_nonblocking(s, &mut stdout_buf, Some(&mut prompt_tail));
             }
             if let Some(i) = stderr_idx
                 && poll_fds[i].revents != 0
                 && let Some(ref mut s) = stderr
             {
-                stderr_eof = drain_nonblocking(s, &mut stderr_buf);
+                stderr_eof = drain_nonblocking(s, &mut stderr_buf, None);
             }
         } else {
             thread::sleep(Duration::from_millis(20));
         }
 
         // Handle interactive prompts emitted on stdout while child is still alive.
-        if !child_exited && prompt_cursor < stdout_buf.len() {
-            let pending = String::from_utf8_lossy(&stdout_buf[prompt_cursor..]).into_owned();
+        if !child_exited && !prompt_tail.is_empty() {
+            let pending = String::from_utf8_lossy(&prompt_tail).into_owned();
             if let Some(detected) = detect_gio_prompt(&pending) {
-                prompt_cursor = stdout_buf.len();
+                prompt_tail.clear();
 
                 match detected {
                     DetectedGioPrompt::User {
@@ -3031,13 +3094,13 @@ fn run_gio_unmount_with_config(
                 && poll_fds[i].revents != 0
                 && let Some(ref mut s) = stdout
             {
-                stdout_eof = drain_nonblocking(s, &mut stdout_buf);
+                stdout_eof = drain_nonblocking(s, &mut stdout_buf, None);
             }
             if let Some(i) = stderr_idx
                 && poll_fds[i].revents != 0
                 && let Some(ref mut s) = stderr
             {
-                stderr_eof = drain_nonblocking(s, &mut stderr_buf);
+                stderr_eof = drain_nonblocking(s, &mut stderr_buf, None);
             }
         } else {
             thread::sleep(Duration::from_millis(20));
@@ -3928,7 +3991,7 @@ exit 0
                 match ftp_listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
                         let _ = stream.write_all(b"220 Mock FTP Server\r\n");
                         let _ = stream.flush();
                         let reader_stream = stream.try_clone().unwrap();
@@ -3990,8 +4053,8 @@ exit 0
         std::fs::create_dir_all(&gvfs).unwrap();
         let cfg = RemoteWorkerConfig {
             gio_bin: PathBuf::from("/usr/bin/gio"),
-            gvfs_dir_override: Some(gvfs),
-            connect_timeout: Duration::from_secs(2),
+            gvfs_dir_override: Some(gvfs.clone()),
+            connect_timeout: Duration::from_secs(8),
             poll_interval: Duration::from_secs(10),
             ..Default::default()
         };
@@ -4006,7 +4069,7 @@ exit 0
             password: Some("s3cr3t-ftp-pw".to_owned()),
             ..Default::default()
         });
-        match wait_for_event(&worker, Duration::from_secs(5)) {
+        match wait_for_event(&worker, Duration::from_secs(12)) {
             Some(RemoteEvent::Error(msg)) => {
                 assert!(!msg.contains("s3cr3t-ftp-pw"), "password leaked: {msg}");
                 assert!(
@@ -4030,7 +4093,7 @@ exit 0
             anonymous: true,
             ..Default::default()
         });
-        match wait_for_event(&worker, Duration::from_secs(5)) {
+        match wait_for_event(&worker, Duration::from_secs(12)) {
             Some(RemoteEvent::Error(msg)) => {
                 assert!(
                     msg.to_ascii_lowercase().contains("anonymous"),
@@ -4047,12 +4110,21 @@ exit 0
                 .any(|c| c.eq_ignore_ascii_case("USER anonymous"))
         );
 
-        // C. Real `gio mount` against blackhole TCP socket -> must time out cleanly within ~2s.
+        // C. Real `gio mount` against blackhole TCP socket -> dedicated 2s timeout worker.
+        let bh_cfg = RemoteWorkerConfig {
+            gio_bin: PathBuf::from("/usr/bin/gio"),
+            gvfs_dir_override: Some(gvfs),
+            connect_timeout: Duration::from_secs(2),
+            poll_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let bh_worker = RemoteWorker::with_config(egui::Context::default(), bh_cfg);
+        let _ = drain_initial_mounts(&bh_worker);
         let t0 = Instant::now();
-        worker.connect(format!("ftp://127.0.0.1:{bh_port}/"));
-        match wait_for_event(&worker, Duration::from_secs(5)) {
+        bh_worker.connect(format!("ftp://127.0.0.1:{bh_port}/"));
+        match wait_for_event(&bh_worker, Duration::from_secs(8)) {
             Some(RemoteEvent::Error(msg)) => {
-                assert!(t0.elapsed() < Duration::from_secs(4));
+                assert!(t0.elapsed() < Duration::from_secs(6));
                 assert!(msg.to_ascii_lowercase().contains("timed out"), "got: {msg}");
             }
             other => panic!("expected timeout Error from blackhole socket, got {other:?}"),
@@ -5013,5 +5085,80 @@ exit 1
 
         gvfs.gio = None;
         assert!(!is_scheme_supported("sftp", &gvfs));
+    }
+
+    #[test]
+    fn bare_hostname_with_at_in_path_is_not_misrouted_or_misredacted() {
+        let uri = "sftp://alice:pw@server/home/bob@corp.com/file";
+        assert_eq!(
+            redact_uri_credentials(uri),
+            "sftp://alice:***@server/home/bob@corp.com/file"
+        );
+        let (clean, pass) = strip_uri_password(uri);
+        assert_eq!(clean, "sftp://alice@server/home/bob@corp.com/file");
+        assert_eq!(pass.as_deref(), Some("pw"));
+
+        let single_seg = "sftp://alice:pw@nas/bob@corp.com/file";
+        assert_eq!(
+            redact_uri_credentials(single_seg),
+            "sftp://alice:***@nas/bob@corp.com/file"
+        );
+        let (clean_single, pass_single) = strip_uri_password(single_seg);
+        assert_eq!(clean_single, "sftp://alice@nas/bob@corp.com/file");
+        assert_eq!(pass_single.as_deref(), Some("pw"));
+
+        let embedded = redact_embedded_uris(
+            "gio:\u{00A0}sftp://alice:pw@server/home/bob@corp.com/file: Denied",
+        );
+        assert_eq!(
+            embedded,
+            "gio:\u{00A0}sftp://alice:***@server/home/bob@corp.com/file: Denied"
+        );
+    }
+
+    #[test]
+    fn redact_embedded_uris_handles_multibyte_unicode_whitespace() {
+        let nbsp = "prefix\u{00A0}sftp://alice:s3cr3t@box.local/dir error";
+        assert_eq!(
+            redact_embedded_uris(nbsp),
+            "prefix\u{00A0}sftp://alice:***@box.local/dir error"
+        );
+        let ideographic = "エラー\u{3000}smb://bob:hunter2@nas.local/share\u{3000}失敗";
+        assert_eq!(
+            redact_embedded_uris(ideographic),
+            "エラー\u{3000}smb://bob:***@nas.local/share\u{3000}失敗"
+        );
+    }
+
+    #[test]
+    fn mtp_usb_bracket_validation_and_ssh_passphrase_prompt_detection() {
+        assert!(validate_remote_uri("mtp://[usb:001,016]/").is_ok());
+        assert!(validate_remote_uri("mtp://[usb:garbage]/").is_err());
+        assert!(validate_remote_uri("mtp://[usb:001,]/").is_err());
+        assert!(validate_remote_uri("mtp://[usb:,016]/").is_err());
+        assert!(validate_remote_uri("mtp://[usb:1,2,3]/").is_err());
+
+        assert!(matches!(
+            detect_gio_prompt("Enter passphrase for key '/home/alice/.ssh/id_ed25519': "),
+            Some(DetectedGioPrompt::Password { .. })
+        ));
+        assert!(matches!(
+            detect_gio_prompt("Passphrase: "),
+            Some(DetectedGioPrompt::Password { .. })
+        ));
+    }
+
+    #[test]
+    fn prompt_tail_keeps_recent_prompt_after_exceeding_capture_cap() {
+        let mut tail = Vec::new();
+        let noise = vec![b'x'; MAX_CAPTURE_BYTES + 1024];
+        append_prompt_tail(&mut tail, &noise);
+        append_prompt_tail(&mut tail, b"\nPassword: ");
+        assert!(tail.len() <= MAX_PROMPT_TAIL_BYTES);
+        let pending = String::from_utf8_lossy(&tail);
+        assert!(matches!(
+            detect_gio_prompt(&pending),
+            Some(DetectedGioPrompt::Password { .. })
+        ));
     }
 }

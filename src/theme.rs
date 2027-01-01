@@ -259,7 +259,7 @@ pub fn palette(id: ThemeId) -> Palette {
 struct AdaptiveCache {
     palette: Palette,
     source_label: String,
-    fingerprint: AdaptiveFingerprint,
+    last_probe: AdaptiveFingerprint,
     last_checked: Instant,
 }
 
@@ -267,14 +267,65 @@ struct AdaptiveCache {
 struct AdaptiveFingerprint {
     watched_path: Option<PathBuf>,
     mtime: Option<SystemTime>,
+    len: Option<u64>,
     extra_token: u64,
+    extra_str: Option<String>,
+}
+
+#[cfg(any(not(windows), test))]
+const MAX_THEME_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_FONT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn file_meta_sig(path: &Path) -> (Option<SystemTime>, Option<u64>) {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => (m.modified().ok(), Some(m.len())),
+        _ => (None, None),
+    }
+}
+
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+#[cfg(any(not(windows), test))]
+fn read_bounded_string(path: &Path, max_bytes: u64) -> Option<String> {
+    let bytes = read_bounded_bytes(path, max_bytes)?;
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(any(windows, test))]
+fn decode_windows_accent_color(val: u32, is_argb: bool) -> egui::Color32 {
+    if is_argb {
+        // ColorizationColor is 0xAARRGGBB
+        let r = ((val >> 16) & 0xFF) as u8;
+        let g = ((val >> 8) & 0xFF) as u8;
+        let b = (val & 0xFF) as u8;
+        egui::Color32::from_rgb(r, g, b)
+    } else {
+        // AccentColor is 0xAABBGGRR
+        let r = (val & 0xFF) as u8;
+        let g = ((val >> 8) & 0xFF) as u8;
+        let b = ((val >> 16) & 0xFF) as u8;
+        egui::Color32::from_rgb(r, g, b)
+    }
 }
 
 static ADAPTIVE_CACHE: OnceLock<RwLock<AdaptiveCache>> = OnceLock::new();
 const ADAPTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 
 fn adaptive_cache() -> &'static RwLock<AdaptiveCache> {
-    ADAPTIVE_CACHE.get_or_init(|| RwLock::new(discover_adaptive_state()))
+    ADAPTIVE_CACHE.get_or_init(|| RwLock::new(discover_adaptive_state(probe_adaptive_fingerprint())))
 }
 
 fn adaptive_palette() -> Palette {
@@ -294,30 +345,39 @@ pub fn adaptive_source_label() -> String {
 
 /// Forces an immediate re-read of external wallpaper / Material You theme files.
 pub fn force_refresh_adaptive() {
-    let fresh = discover_adaptive_state();
+    let fresh = discover_adaptive_state(probe_adaptive_fingerprint());
     if let Ok(mut guard) = adaptive_cache().write() {
         *guard = fresh;
     }
 }
 
-/// Checks at most once every 1.5s whether the active wallpaper/palette source changed;
-/// returns `true` if the cached Adaptive palette was refreshed.
+/// Checks at most once every 1.5s whether the active wallpaper/palette source changed
+/// using cheap metadata/registry checks first, avoiding wallpaper image decoding when unchanged.
+/// Returns `true` if the cached Adaptive palette was refreshed.
 pub fn refresh_adaptive_if_changed() -> bool {
-    {
+    let prev_probe = {
         let Ok(guard) = adaptive_cache().read() else {
             return false;
         };
         if guard.last_checked.elapsed() < ADAPTIVE_POLL_INTERVAL {
             return false;
         }
+        guard.last_probe.clone()
+    };
+    let probe = probe_adaptive_fingerprint();
+    if probe == prev_probe {
+        if let Ok(mut guard) = adaptive_cache().write() {
+            guard.last_checked = Instant::now();
+        }
+        return false;
     }
-    let fresh = discover_adaptive_state();
+    let fresh = discover_adaptive_state(probe);
     let Ok(mut guard) = adaptive_cache().write() else {
         return false;
     };
-    let changed = guard.fingerprint != fresh.fingerprint
-        || guard.palette.bg_base != fresh.palette.bg_base
-        || guard.palette.accent != fresh.palette.accent;
+    let changed = guard.palette.bg_base != fresh.palette.bg_base
+        || guard.palette.accent != fresh.palette.accent
+        || guard.source_label != fresh.source_label;
     *guard = fresh;
     changed
 }
@@ -615,6 +675,9 @@ pub fn palette_from_seed_rgb(seed: egui::Color32, is_light: bool) -> Palette {
 fn parse_hex_color(raw: &str) -> Option<egui::Color32> {
     let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == ';');
     let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !hex.is_ascii() {
+        return None;
+    }
     if hex.len() == 6 {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
@@ -732,58 +795,215 @@ fn normalize_token_name(raw: &str) -> String {
 }
 
 #[cfg(any(not(windows), test))]
-fn extract_json_hex_pairs(content: &str) -> HashMap<String, egui::Color32> {
-    let mut out = HashMap::new();
-    let bytes = content.as_bytes();
-    let mut i = 0;
+fn parse_json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = start + 1;
     while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some((String::from_utf8_lossy(&out).into_owned(), i + 1));
+        }
+        if b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'/' => out.push(b'/'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    if i + 4 < bytes.len()
+                        && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 5])
+                        && let Ok(code) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        let mut tmp = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                        i += 4;
+                    }
+                }
+                other => out.push(other),
+            }
+            i += 1;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    None
+}
+
+#[cfg(any(not(windows), test))]
+#[derive(Default)]
+struct ParsedJsonColors {
+    flat: HashMap<String, egui::Color32>,
+    nested_dark: HashMap<String, egui::Color32>,
+    nested_light: HashMap<String, egui::Color32>,
+    nested_default: HashMap<String, egui::Color32>,
+    explicit_dark: Option<bool>,
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_json_color_pairs_inner(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    out: &mut ParsedJsonColors,
+) {
+    let mut i = start;
+    while i < end {
         if bytes[i] != b'"' {
             i += 1;
             continue;
         }
-        let k_start = i + 1;
-        let mut k_end = k_start;
-        while k_end < bytes.len() && bytes[k_end] != b'"' {
-            k_end += 1;
-        }
-        if k_end >= bytes.len() {
+        let Some((key, after_k)) = parse_json_string(bytes, i) else {
             break;
-        }
-        let key = &content[k_start..k_end];
-        let mut j = k_end + 1;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        };
+        let mut j = after_k;
+        while j < end && bytes[j].is_ascii_whitespace() {
             j += 1;
         }
-        if j < bytes.len() && bytes[j] == b':' {
+        if j < end && bytes[j] == b':' {
             j += 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            while j < end && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j < bytes.len() && bytes[j] == b'"' {
-                let v_start = j + 1;
-                let mut v_end = v_start;
-                while v_end < bytes.len() && bytes[v_end] != b'"' {
-                    v_end += 1;
-                }
-                if v_end < bytes.len() {
-                    let val = &content[v_start..v_end];
-                    if let Some(col) = parse_hex_color(val) {
-                        out.insert(normalize_token_name(key), col);
+            if j < end && bytes[j] == b'"' {
+                if let Some((val, after_v)) = parse_json_string(bytes, j) {
+                    let key_norm = normalize_token_name(&key);
+                    if key_norm == "mode" {
+                        if val.eq_ignore_ascii_case("light") {
+                            out.explicit_dark = Some(false);
+                        } else if val.eq_ignore_ascii_case("dark") {
+                            out.explicit_dark = Some(true);
+                        }
+                    } else if let Some(col) = parse_hex_color(&val) {
+                        out.flat.insert(key_norm, col);
                     }
-                    i = v_end + 1;
+                    i = after_v;
+                    continue;
+                }
+                break;
+            } else if j < end && bytes[j] == b'{' {
+                // Find matching '}' skipping quoted/escaped strings.
+                let mut depth = 0usize;
+                let mut k = j;
+                while k < end {
+                    match bytes[k] {
+                        b'"' => {
+                            if let Some((_, next)) = parse_json_string(bytes, k) {
+                                k = next;
+                                continue;
+                            }
+                            k = end;
+                            break;
+                        }
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if k < end && bytes[k] == b'}' {
+                    let mut sub = ParsedJsonColors::default();
+                    parse_json_color_pairs_inner(bytes, j + 1, k, &mut sub);
+                    if sub.explicit_dark.is_some() && out.explicit_dark.is_none() {
+                        out.explicit_dark = sub.explicit_dark;
+                    }
+                    let key_norm = normalize_token_name(&key);
+                    let is_variant_obj = (sub.flat.contains_key("dark")
+                        || sub.flat.contains_key("light")
+                        || sub.flat.contains_key("default"))
+                        && sub.nested_dark.is_empty()
+                        && sub.nested_light.is_empty();
+                    if is_variant_obj {
+                        if let Some(&c) = sub.flat.get("dark") {
+                            out.nested_dark.insert(key_norm.clone(), c);
+                        }
+                        if let Some(&c) = sub.flat.get("light") {
+                            out.nested_light.insert(key_norm.clone(), c);
+                        }
+                        if let Some(&c) = sub.flat.get("default") {
+                            out.nested_default.insert(key_norm, c);
+                        }
+                    } else {
+                        for (sk, sv) in sub.flat {
+                            out.flat.entry(sk).or_insert(sv);
+                        }
+                        for (sk, sv) in sub.nested_dark {
+                            out.nested_dark.entry(sk).or_insert(sv);
+                        }
+                        for (sk, sv) in sub.nested_light {
+                            out.nested_light.entry(sk).or_insert(sv);
+                        }
+                        for (sk, sv) in sub.nested_default {
+                            out.nested_default.entry(sk).or_insert(sv);
+                        }
+                    }
+                    i = k + 1;
                     continue;
                 }
             }
         }
-        i = k_end + 1;
+        i = after_k;
     }
-    out
+}
+
+#[cfg(any(not(windows), test))]
+fn extract_json_hex_pairs(content: &str) -> HashMap<String, egui::Color32> {
+    let bytes = content.as_bytes();
+    let mut parsed = ParsedJsonColors::default();
+    parse_json_color_pairs_inner(bytes, 0, bytes.len(), &mut parsed);
+    parsed.flat
 }
 
 #[cfg(any(not(windows), test))]
 pub(crate) fn parse_material_colors_json(content: &str) -> Option<Palette> {
-    let tokens = extract_json_hex_pairs(content);
-    palette_from_m3_map(&tokens, None)
+    let bytes = content.as_bytes();
+    let mut parsed = ParsedJsonColors::default();
+    parse_json_color_pairs_inner(bytes, 0, bytes.len(), &mut parsed);
+    let mut tokens = parsed.flat;
+    let nested_dark = parsed.nested_dark;
+    let nested_light = parsed.nested_light;
+    let nested_default = parsed.nested_default;
+    let mut explicit_dark = parsed.explicit_dark;
+    if !nested_dark.is_empty() || !nested_light.is_empty() || !nested_default.is_empty() {
+        let prefer_light = explicit_dark == Some(false);
+        let (first, second) = if prefer_light {
+            (&nested_light, &nested_dark)
+        } else {
+            (&nested_dark, &nested_light)
+        };
+        if explicit_dark.is_none() {
+            if !nested_dark.is_empty() {
+                explicit_dark = Some(true);
+            } else if !nested_light.is_empty() {
+                explicit_dark = Some(false);
+            }
+        }
+        for (k, v) in first {
+            tokens.insert(k.clone(), *v);
+        }
+        for (k, v) in nested_default {
+            tokens.entry(k).or_insert(v);
+        }
+        for (k, v) in second {
+            tokens.entry(k.clone()).or_insert(*v);
+        }
+    }
+    palette_from_m3_map(&tokens, explicit_dark)
 }
 
 #[cfg(any(not(windows), test))]
@@ -977,6 +1197,145 @@ pub(crate) fn extract_seed_from_wallpaper_file(path: &Path) -> Option<egui::Colo
     None
 }
 
+#[cfg(any(not(windows), test))]
+fn expand_home_path(raw: &str, home: &Path) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_fehbg_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                in_token = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    cur.push(c);
+                }
+            }
+            '"' => {
+                in_token = true;
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        break;
+                    }
+                    if c == '\\'
+                        && let Some(next) = chars.next()
+                    {
+                        cur.push(next);
+                        continue;
+                    }
+                    cur.push(c);
+                }
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            c => {
+                in_token = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_fehbg_wallpaper_path(raw: &str, home: &Path) -> Option<PathBuf> {
+    for tok in parse_fehbg_tokens(raw) {
+        if (tok.starts_with('/') || tok.starts_with("~/")) && !tok.starts_with("--") {
+            return Some(expand_home_path(&tok, home));
+        }
+    }
+    None
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_hyprpaper_wallpaper_path(raw: &str, home: &Path) -> Option<PathBuf> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("wallpaper")
+            && let Some((_, rhs)) = rest.split_once('=')
+        {
+            let cand = rhs.split_once(',').map(|(_, p)| p).unwrap_or(rhs).trim();
+            if !cand.is_empty() {
+                return Some(expand_home_path(cand, home));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(not(windows), test))]
+fn percent_decode_path_bytes(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(out))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_plasma_wallpaper_path(raw: &str) -> Option<PathBuf> {
+    for line in raw.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Image=") {
+            let trimmed = rest.trim();
+            if let Some(after_local) = trimmed.strip_prefix("file://localhost") {
+                return Some(percent_decode_path_bytes(after_local));
+            }
+            if let Some(after_file) = trimmed.strip_prefix("file://") {
+                return Some(percent_decode_path_bytes(after_file));
+            }
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(not(windows))]
 fn discover_linux_wallpaper_path() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
@@ -991,7 +1350,7 @@ fn discover_linux_wallpaper_path() -> Option<PathBuf> {
 
     // 1. end-4 Quickshell wallpaper path tracker
     let qs_wp = state_dir.join("quickshell/user/generated/wallpaper/path.txt");
-    if let Ok(raw) = std::fs::read_to_string(&qs_wp) {
+    if let Some(raw) = read_bounded_string(&qs_wp, MAX_THEME_CONFIG_BYTES) {
         let p = PathBuf::from(raw.trim());
         if p.is_file() {
             return Some(p);
@@ -1000,24 +1359,16 @@ fn discover_linux_wallpaper_path() -> Option<PathBuf> {
 
     // 2. X11 feh (~/.fehbg)
     let fehbg = home.join(".fehbg");
-    if let Ok(raw) = std::fs::read_to_string(&fehbg) {
-        for part in raw.split('\'') {
-            if (part.starts_with('/') || part.starts_with('~')) && !part.starts_with("--") {
-                let p = if let Some(rest) = part.strip_prefix("~/") {
-                    home.join(rest)
-                } else {
-                    PathBuf::from(part)
-                };
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
+    if let Some(raw) = read_bounded_string(&fehbg, MAX_THEME_CONFIG_BYTES)
+        && let Some(p) = parse_fehbg_wallpaper_path(&raw, &home)
+        && p.is_file()
+    {
+        return Some(p);
     }
 
     // 3. X11 nitrogen (~/.config/nitrogen/bg-saved.cfg)
     let nitro = config_dir.join("nitrogen/bg-saved.cfg");
-    if let Ok(raw) = std::fs::read_to_string(&nitro) {
+    if let Some(raw) = read_bounded_string(&nitro, MAX_THEME_CONFIG_BYTES) {
         for line in raw.lines() {
             if let Some(rest) = line.trim().strip_prefix("file=") {
                 let p = PathBuf::from(rest.trim());
@@ -1030,45 +1381,27 @@ fn discover_linux_wallpaper_path() -> Option<PathBuf> {
 
     // 4. Hyprpaper (~/.config/hypr/hyprpaper.conf)
     let hyprpaper = config_dir.join("hypr/hyprpaper.conf");
-    if let Ok(raw) = std::fs::read_to_string(&hyprpaper) {
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("wallpaper")
-                && let Some((_, rhs)) = rest.split_once('=')
-            {
-                let cand = rhs.rsplit(',').next().unwrap_or(rhs).trim();
-                let p = if let Some(sub) = cand.strip_prefix("~/") {
-                    home.join(sub)
-                } else {
-                    PathBuf::from(cand)
-                };
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
+    if let Some(raw) = read_bounded_string(&hyprpaper, MAX_THEME_CONFIG_BYTES)
+        && let Some(p) = parse_hyprpaper_wallpaper_path(&raw, &home)
+        && p.is_file()
+    {
+        return Some(p);
     }
 
     // 5. KDE Plasma wallpaper config
     let plasma = config_dir.join("plasma-org.kde.plasma.desktop-appletsrc");
-    if let Ok(raw) = std::fs::read_to_string(&plasma) {
-        for line in raw.lines() {
-            if let Some(rest) = line.trim().strip_prefix("Image=") {
-                let cleaned = rest.trim().strip_prefix("file://").unwrap_or(rest.trim());
-                let p = PathBuf::from(cleaned);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
+    if let Some(raw) = read_bounded_string(&plasma, MAX_THEME_CONFIG_BYTES)
+        && let Some(p) = parse_plasma_wallpaper_path(&raw)
+        && p.is_file()
+    {
+        return Some(p);
     }
 
     None
 }
 
 #[cfg(not(windows))]
-fn discover_adaptive_state() -> AdaptiveCache {
-    let now = Instant::now();
+fn linux_adaptive_candidates() -> Vec<(PathBuf, u64, &'static str)> {
     let home = dirs::home_dir();
     let state_dir = std::env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
@@ -1083,109 +1416,92 @@ fn discover_adaptive_state() -> AdaptiveCache {
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|h| h.join(".config")));
 
-    let mtime_of = |p: &Path| std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
-
-    // 1. end-4 Quickshell / Material You JSON & SCSS
+    let mut cands = Vec::new();
     if let Some(ref sd) = state_dir {
-        let qs_json = sd.join("quickshell/user/generated/colors.json");
-        if let Ok(text) = std::fs::read_to_string(&qs_json)
-            && let Some(pal) = parse_material_colors_json(&text)
-        {
-            return AdaptiveCache {
-                palette: pal,
-                source_label: "Material You (Quickshell)".to_owned(),
-                fingerprint: AdaptiveFingerprint {
-                    mtime: mtime_of(&qs_json),
-                    watched_path: Some(qs_json),
-                    extra_token: 1,
-                },
-                last_checked: now,
-            };
-        }
-        let qs_scss = sd.join("quickshell/user/generated/material_colors.scss");
-        if let Ok(text) = std::fs::read_to_string(&qs_scss)
-            && let Some(pal) = parse_material_colors_scss(&text)
-        {
-            return AdaptiveCache {
-                palette: pal,
-                source_label: "Material You (Quickshell)".to_owned(),
-                fingerprint: AdaptiveFingerprint {
-                    mtime: mtime_of(&qs_scss),
-                    watched_path: Some(qs_scss),
-                    extra_token: 2,
-                },
-                last_checked: now,
-            };
-        }
+        cands.push((
+            sd.join("quickshell/user/generated/colors.json"),
+            1,
+            "Material You (Quickshell)",
+        ));
+        cands.push((
+            sd.join("quickshell/user/generated/material_colors.scss"),
+            2,
+            "Material You (Quickshell)",
+        ));
     }
-
-    // 2. Legacy end-4 AGS / standalone matugen
     if let Some(ref cd) = cache_dir {
-        let ags_scss = cd.join("ags/user/generated/material_colors.scss");
-        if let Ok(text) = std::fs::read_to_string(&ags_scss)
-            && let Some(pal) = parse_material_colors_scss(&text)
-        {
-            return AdaptiveCache {
-                palette: pal,
-                source_label: "Material You (AGS)".to_owned(),
-                fingerprint: AdaptiveFingerprint {
-                    mtime: mtime_of(&ags_scss),
-                    watched_path: Some(ags_scss),
-                    extra_token: 3,
-                },
-                last_checked: now,
-            };
-        }
-        let matugen_json = cd.join("matugen/colors.json");
-        if let Ok(text) = std::fs::read_to_string(&matugen_json)
-            && let Some(pal) = parse_material_colors_json(&text)
-        {
-            return AdaptiveCache {
-                palette: pal,
-                source_label: "Material You (matugen)".to_owned(),
-                fingerprint: AdaptiveFingerprint {
-                    mtime: mtime_of(&matugen_json),
-                    watched_path: Some(matugen_json),
-                    extra_token: 4,
-                },
-                last_checked: now,
-            };
-        }
+        cands.push((
+            cd.join("ags/user/generated/material_colors.scss"),
+            3,
+            "Material You (AGS)",
+        ));
+        cands.push((
+            cd.join("matugen/colors.json"),
+            4,
+            "Material You (matugen)",
+        ));
     }
-
-    // 3. KDE Plasma / Dolphin kdeglobals
     if let Some(ref cfg) = config_dir {
-        let kdeglobals = cfg.join("kdeglobals");
-        if let Ok(text) = std::fs::read_to_string(&kdeglobals)
-            && let Some(pal) = parse_kdeglobals_colors(&text)
-        {
-            return AdaptiveCache {
-                palette: pal,
-                source_label: "KDE Palette (kdeglobals)".to_owned(),
-                fingerprint: AdaptiveFingerprint {
-                    mtime: mtime_of(&kdeglobals),
-                    watched_path: Some(kdeglobals),
-                    extra_token: 5,
-                },
-                last_checked: now,
+        cands.push((cfg.join("kdeglobals"), 5, "KDE Palette (kdeglobals)"));
+    }
+    if let Some(ref cd) = cache_dir {
+        cands.push((cd.join("wal/colors.json"), 6, "Pywal (wal)"));
+    }
+    cands
+}
+
+#[cfg(not(windows))]
+fn probe_adaptive_fingerprint() -> AdaptiveFingerprint {
+    for (path, token, _) in linux_adaptive_candidates() {
+        let (mtime, len) = file_meta_sig(&path);
+        if len.is_some() {
+            return AdaptiveFingerprint {
+                watched_path: Some(path),
+                mtime,
+                len,
+                extra_token: token,
+                extra_str: None,
             };
         }
     }
+    if let Some(wp) = discover_linux_wallpaper_path() {
+        let (mtime, len) = file_meta_sig(&wp);
+        return AdaptiveFingerprint {
+            watched_path: Some(wp),
+            mtime,
+            len,
+            extra_token: 7,
+            extra_str: None,
+        };
+    }
+    AdaptiveFingerprint {
+        watched_path: None,
+        mtime: None,
+        len: None,
+        extra_token: 0,
+        extra_str: None,
+    }
+}
 
-    // 4. pywal / wallust
-    if let Some(ref cd) = cache_dir {
-        let wal_json = cd.join("wal/colors.json");
-        if let Ok(text) = std::fs::read_to_string(&wal_json)
-            && let Some(pal) = parse_pywal_colors_json(&text)
-        {
+#[cfg(not(windows))]
+fn discover_adaptive_state(last_probe: AdaptiveFingerprint) -> AdaptiveCache {
+    let now = Instant::now();
+    for (path, token, label) in linux_adaptive_candidates() {
+        let Some(text) = read_bounded_string(&path, MAX_THEME_CONFIG_BYTES) else {
+            continue;
+        };
+        let parsed = match token {
+            1 | 4 => parse_material_colors_json(&text),
+            2 | 3 => parse_material_colors_scss(&text),
+            5 => parse_kdeglobals_colors(&text),
+            6 => parse_pywal_colors_json(&text),
+            _ => None,
+        };
+        if let Some(pal) = parsed {
             return AdaptiveCache {
                 palette: pal,
-                source_label: "Pywal (wal)".to_owned(),
-                fingerprint: AdaptiveFingerprint {
-                    mtime: mtime_of(&wal_json),
-                    watched_path: Some(wal_json),
-                    extra_token: 6,
-                },
+                source_label: label.to_owned(),
+                last_probe,
                 last_checked: now,
             };
         }
@@ -1202,11 +1518,7 @@ fn discover_adaptive_state() -> AdaptiveCache {
         return AdaptiveCache {
             palette: palette_from_seed_rgb(seed, false),
             source_label: format!("Wallpaper ({fname})"),
-            fingerprint: AdaptiveFingerprint {
-                mtime: mtime_of(&wp),
-                watched_path: Some(wp),
-                extra_token: 7,
-            },
+            last_probe,
             last_checked: now,
         };
     }
@@ -1214,11 +1526,7 @@ fn discover_adaptive_state() -> AdaptiveCache {
     AdaptiveCache {
         palette: palette(ThemeId::Obsidian),
         source_label: "Default (Obsidian)".to_owned(),
-        fingerprint: AdaptiveFingerprint {
-            watched_path: None,
-            mtime: None,
-            extra_token: 0,
-        },
+        last_probe,
         last_checked: now,
     }
 }
@@ -1263,6 +1571,8 @@ fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
     const HKEY_CURRENT_USER: isize = -2147483647;
     const RRF_RT_REG_SZ: u32 = 0x0000_0002;
     const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+    const ERROR_MORE_DATA: i32 = 234;
+    const MAX_U16_LEN: usize = 4096;
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn RegGetValueW(
@@ -1278,81 +1588,116 @@ fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
     let sk: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
     let vn: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut buf = vec![0u16; 1024];
-    let mut size: u32 = (buf.len() * 2) as u32;
-    // SAFETY: Valid NUL-terminated UTF-16 strings and properly sized output buffer.
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            sk.as_ptr(),
-            vn.as_ptr(),
-            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr().cast(),
-            &mut size,
-        )
-    };
-    if rc != 0 {
-        return None;
+    loop {
+        let mut size: u32 = (buf.len() * 2) as u32;
+        // SAFETY: Valid NUL-terminated UTF-16 strings and properly sized output buffer.
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                sk.as_ptr(),
+                vn.as_ptr(),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if rc == ERROR_MORE_DATA {
+            let needed_u16 = (size as usize).div_ceil(2);
+            if needed_u16 > MAX_U16_LEN || buf.len() >= MAX_U16_LEN {
+                return None;
+            }
+            buf.resize(needed_u16.max(buf.len() * 2).min(MAX_U16_LEN), 0);
+            continue;
+        }
+        if rc != 0 {
+            return None;
+        }
+        let max_chars = ((size as usize) / 2).min(buf.len());
+        let len = buf[..max_chars]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(max_chars);
+        let s = String::from_utf16_lossy(&buf[..len]).trim().to_owned();
+        return (!s.is_empty()).then_some(s);
     }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let s = String::from_utf16_lossy(&buf[..len]).trim().to_owned();
-    (!s.is_empty()).then_some(s)
 }
 
 #[cfg(windows)]
-fn discover_adaptive_state() -> AdaptiveCache {
-    let now = Instant::now();
+fn probe_adaptive_fingerprint() -> AdaptiveFingerprint {
     let is_light = read_hkcu_dword(
         r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
         "AppsUseLightTheme",
     )
     .is_some_and(|v| v != 0);
-    let accent_dword = read_hkcu_dword(r"Software\Microsoft\Windows\DWM", "AccentColor")
-        .or_else(|| read_hkcu_dword(r"Software\Microsoft\Windows\DWM", "ColorizationColor"));
-    let extra_token = (u64::from(is_light) << 32) | u64::from(accent_dword.unwrap_or(0));
-
+    let (accent_dword, accent_is_argb) =
+        match read_hkcu_dword(r"Software\Microsoft\Windows\DWM", "AccentColor") {
+            Some(v) => (Some(v), false),
+            None => (
+                read_hkcu_dword(r"Software\Microsoft\Windows\DWM", "ColorizationColor"),
+                true,
+            ),
+        };
+    let has_accent = accent_dword.is_some();
+    let extra_token = (u64::from(has_accent) << 34)
+        | (u64::from(is_light) << 33)
+        | (u64::from(accent_is_argb) << 32)
+        | u64::from(accent_dword.unwrap_or(0));
+    let wp_reg = read_hkcu_string(r"Control Panel\Desktop", "WallPaper");
     let wp_candidates: Vec<PathBuf> = [
-        read_hkcu_string(r"Control Panel\Desktop", "WallPaper").map(PathBuf::from),
+        wp_reg.as_deref().map(PathBuf::from),
         dirs::config_dir().map(|d| d.join(r"Microsoft\Windows\Themes\TranscodedWallpaper")),
     ]
     .into_iter()
     .flatten()
     .collect();
 
-    for wp in wp_candidates {
-        if wp.is_file()
-            && let Some(seed) = extract_seed_from_wallpaper_file(&wp)
-        {
-            let mtime = std::fs::metadata(&wp).ok().and_then(|m| m.modified().ok());
-            let fname = wp
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Wallpaper".to_owned());
-            return AdaptiveCache {
-                palette: palette_from_seed_rgb(seed, is_light),
-                source_label: format!("Windows Wallpaper ({fname})"),
-                fingerprint: AdaptiveFingerprint {
-                    watched_path: Some(wp),
-                    mtime,
-                    extra_token,
-                },
-                last_checked: now,
-            };
-        }
+    let (watched_path, mtime, len) = wp_candidates
+        .into_iter()
+        .find_map(|wp| {
+            let (mtime, len) = file_meta_sig(&wp);
+            len.map(|l| (Some(wp), mtime, Some(l)))
+        })
+        .unwrap_or((None, None, None));
+
+    AdaptiveFingerprint {
+        watched_path,
+        mtime,
+        len,
+        extra_token,
+        extra_str: wp_reg,
+    }
+}
+
+#[cfg(windows)]
+fn discover_adaptive_state(last_probe: AdaptiveFingerprint) -> AdaptiveCache {
+    let now = Instant::now();
+    let has_accent = ((last_probe.extra_token >> 34) & 1) != 0;
+    let is_light = ((last_probe.extra_token >> 33) & 1) != 0;
+    let accent_is_argb = ((last_probe.extra_token >> 32) & 1) != 0;
+    let accent_val = (last_probe.extra_token & 0xFFFF_FFFF) as u32;
+
+    if let Some(ref wp) = last_probe.watched_path
+        && let Some(seed) = extract_seed_from_wallpaper_file(wp)
+    {
+        let fname = wp
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Wallpaper".to_owned());
+        return AdaptiveCache {
+            palette: palette_from_seed_rgb(seed, is_light),
+            source_label: format!("Windows Wallpaper ({fname})"),
+            last_probe,
+            last_checked: now,
+        };
     }
 
-    if let Some(abgr) = accent_dword {
-        let r = (abgr & 0xFF) as u8;
-        let g = ((abgr >> 8) & 0xFF) as u8;
-        let b = ((abgr >> 16) & 0xFF) as u8;
+    if has_accent {
+        let seed = decode_windows_accent_color(accent_val, accent_is_argb);
         return AdaptiveCache {
-            palette: palette_from_seed_rgb(egui::Color32::from_rgb(r, g, b), is_light),
+            palette: palette_from_seed_rgb(seed, is_light),
             source_label: "Windows Accent Color".to_owned(),
-            fingerprint: AdaptiveFingerprint {
-                watched_path: None,
-                mtime: None,
-                extra_token,
-            },
+            last_probe,
             last_checked: now,
         };
     }
@@ -1365,11 +1710,7 @@ fn discover_adaptive_state() -> AdaptiveCache {
     AdaptiveCache {
         palette: palette(fallback),
         source_label: format!("Default ({})", fallback.label()),
-        fingerprint: AdaptiveFingerprint {
-            watched_path: None,
-            mtime: None,
-            extra_token,
-        },
+        last_probe,
         last_checked: now,
     }
 }
@@ -1499,42 +1840,61 @@ fn find_bold_companion(regular_path: &Path) -> Option<PathBuf> {
 
 fn system_font_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        dirs.push(home.join(".local/share/fonts"));
-        dirs.push(home.join(".fonts"));
+    #[cfg(windows)]
+    {
+        let windir = std::env::var_os("WINDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let sys_fonts = windir.join("Fonts");
+        if sys_fonts.is_dir() && !dirs.contains(&sys_fonts) {
+            dirs.push(sys_fonts);
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let user_fonts = PathBuf::from(local_app_data).join(r"Microsoft\Windows\Fonts");
+            if user_fonts.is_dir() && !dirs.contains(&user_fonts) {
+                dirs.push(user_fonts);
+            }
+        }
     }
-    for d in [
-        "/usr/share/fonts/inter",
-        "/usr/share/fonts/TTF",
-        "/usr/share/fonts/OTF",
-        "/usr/share/fonts/Adwaita",
-        "/usr/share/fonts/cantarell",
-        "/usr/share/fonts/noto",
-        "/usr/share/fonts/OpenSans",
-        "/usr/share/fonts/open-sans",
-        "/usr/share/fonts/fira",
-        "/usr/share/fonts/roboto",
-        "/usr/share/fonts/ubuntu",
-        "/usr/share/fonts/liberation",
-        "/usr/share/fonts/dejavu",
-        "/usr/share/fonts/jetbrains-mono",
-        "/usr/share/fonts/truetype/inter",
-        "/usr/share/fonts/truetype/noto",
-        "/usr/share/fonts/truetype/roboto",
-        "/usr/share/fonts/truetype/ubuntu",
-        "/usr/share/fonts/truetype/dejavu",
-        "/usr/share/fonts/truetype/liberation",
-        "/usr/share/fonts/truetype/fira",
-        "/usr/share/fonts/truetype/hack",
-        "/usr/share/fonts/opentype/cantarell",
-        "/usr/share/fonts/opentype/fira",
-        "/usr/share/fonts/google-noto",
-        "/usr/share/fonts",
-        "C:\\Windows\\Fonts",
-    ] {
-        let p = PathBuf::from(d);
-        if p.is_dir() && !dirs.contains(&p) {
-            dirs.push(p);
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            dirs.push(home.join(".local/share/fonts"));
+            dirs.push(home.join(".fonts"));
+        }
+        for d in [
+            "/usr/share/fonts/inter",
+            "/usr/share/fonts/TTF",
+            "/usr/share/fonts/OTF",
+            "/usr/share/fonts/Adwaita",
+            "/usr/share/fonts/cantarell",
+            "/usr/share/fonts/noto",
+            "/usr/share/fonts/OpenSans",
+            "/usr/share/fonts/open-sans",
+            "/usr/share/fonts/fira",
+            "/usr/share/fonts/roboto",
+            "/usr/share/fonts/ubuntu",
+            "/usr/share/fonts/liberation",
+            "/usr/share/fonts/dejavu",
+            "/usr/share/fonts/jetbrains-mono",
+            "/usr/share/fonts/truetype/inter",
+            "/usr/share/fonts/truetype/noto",
+            "/usr/share/fonts/truetype/roboto",
+            "/usr/share/fonts/truetype/ubuntu",
+            "/usr/share/fonts/truetype/dejavu",
+            "/usr/share/fonts/truetype/liberation",
+            "/usr/share/fonts/truetype/fira",
+            "/usr/share/fonts/truetype/hack",
+            "/usr/share/fonts/opentype/cantarell",
+            "/usr/share/fonts/opentype/fira",
+            "/usr/share/fonts/google-noto",
+            "/usr/share/fonts",
+        ] {
+            let p = PathBuf::from(d);
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
         }
     }
     dirs
@@ -1596,6 +1956,12 @@ fn discover_fallback_sans_fonts() -> Vec<FontOption> {
             "DejaVu Sans",
             &["DejaVuSans.ttf"],
             &["DejaVuSans-Bold.ttf"],
+        ),
+        (
+            "segoe-ui",
+            "Segoe UI",
+            &["segoeui.ttf"],
+            &["seguisb.ttf", "segoeuib.ttf"],
         ),
         (
             "liberation-sans",
@@ -1666,6 +2032,12 @@ fn discover_fallback_mono_fonts() -> Vec<FontOption> {
                 "CaskaydiaCoveNerdFontMono-Regular.ttf",
             ],
             &["CascadiaCode-SemiBold.ttf", "CascadiaCode-Bold.ttf"],
+        ),
+        (
+            "consolas",
+            "Consolas",
+            &["consola.ttf"],
+            &["consolab.ttf"],
         ),
         (
             "dejavu-sans-mono",
@@ -2008,7 +2380,7 @@ pub fn install_fonts_with_caps(
         caps.auto_ui_family.as_deref(),
         caps.auto_ui_path.as_deref(),
     ) {
-        if let Ok(bytes) = std::fs::read(&sans.path) {
+        if let Some(bytes) = read_bounded_bytes(&sans.path, MAX_FONT_FILE_BYTES) {
             loaded_paths.push(sans.path.clone());
             fonts.font_data.insert(
                 "ui_sans".to_owned(),
@@ -2023,7 +2395,7 @@ pub fn install_fonts_with_caps(
         }
 
         if let Some(ref bp) = sans.bold_path
-            && let Ok(bytes) = std::fs::read(bp)
+            && let Some(bytes) = read_bounded_bytes(bp, MAX_FONT_FILE_BYTES)
         {
             loaded_paths.push(bp.clone());
             fonts.font_data.insert(
@@ -2043,7 +2415,7 @@ pub fn install_fonts_with_caps(
         mono_id,
         caps.auto_mono_family.as_deref(),
         caps.auto_mono_path.as_deref(),
-    ) && let Ok(bytes) = std::fs::read(&mono.path)
+    ) && let Some(bytes) = read_bounded_bytes(&mono.path, MAX_FONT_FILE_BYTES)
     {
         loaded_paths.push(mono.path.clone());
         fonts.font_data.insert(
@@ -2061,7 +2433,7 @@ pub fn install_fonts_with_caps(
         .into_iter()
         .enumerate()
     {
-        if let Ok(bytes) = std::fs::read(&fb_path) {
+        if let Some(bytes) = read_bounded_bytes(&fb_path, MAX_FONT_FILE_BYTES) {
             let key = format!("ui_unicode_fb_{idx}");
             fonts.font_data.insert(
                 key.clone(),
@@ -3233,5 +3605,80 @@ mod tests {
             assert!(contrast_ratio(pal.text_muted, pal.bg_surface) >= 4.5);
             assert!(contrast_ratio(pal.folder_color, pal.bg_surface) >= 4.5);
         }
+    }
+
+    #[test]
+    fn hex_unicode_guard_windows_argb_abgr_and_config_parsers() {
+        // 1. Non-ASCII 6/8-byte strings must never panic parse_hex_color.
+        assert_eq!(parse_hex_color("日本"), None);
+        assert_eq!(parse_hex_color("#日本"), None);
+        assert_eq!(parse_hex_color("aébc"), None);
+        assert_eq!(
+            parse_hex_color("#112233"),
+            Some(egui::Color32::from_rgb(0x11, 0x22, 0x33))
+        );
+
+        // 2. Windows AccentColor (ABGR) vs ColorizationColor (ARGB).
+        assert_eq!(
+            decode_windows_accent_color(0xFF_33_22_11, false),
+            egui::Color32::from_rgb(0x11, 0x22, 0x33)
+        );
+        assert_eq!(
+            decode_windows_accent_color(0xFF_11_22_33, true),
+            egui::Color32::from_rgb(0x11, 0x22, 0x33)
+        );
+
+        // 3. .fehbg escaped single quotes & double quotes.
+        let home = Path::new("/home/u");
+        assert_eq!(
+            parse_fehbg_wallpaper_path("feh --no-fehbg --bg-fill '/home/u/it'\\''s wall.png'\n", home),
+            Some(PathBuf::from("/home/u/it's wall.png"))
+        );
+        assert_eq!(
+            parse_fehbg_wallpaper_path("feh --bg-scale \"~/wall \\\"1\\\".jpg\"\n", home),
+            Some(PathBuf::from("/home/u/wall \"1\".jpg"))
+        );
+
+        // 4. hyprpaper.conf split_once(',') preserves commas inside filenames.
+        assert_eq!(
+            parse_hyprpaper_wallpaper_path("wallpaper = DP-1,/home/u/a,b,c.png\n", home),
+            Some(PathBuf::from("/home/u/a,b,c.png"))
+        );
+
+        // 5. KDE Plasma file:// percent-decoding.
+        assert_eq!(
+            parse_plasma_wallpaper_path("Image=file:///home/u/My%20Walls/sunset%201.png\n"),
+            Some(PathBuf::from("/home/u/My Walls/sunset 1.png"))
+        );
+
+        // 6. JSON backslash escapes and matugen v2 nested {"dark": "...", "light": "..."}.
+        let escaped_json = r##"{
+            "note": "fake \"primary\": \"#ff0000\"",
+            "mode": "dark",
+            "colors": {
+                "primary": { "dark": "#7aa2f7", "light": "#2e7de9" },
+                "background": { "dark": "#1a1b26", "light": "#e1e2e7" },
+                "on_surface": { "dark": "#c0caf5", "light": "#3760bf" }
+            }
+        }"##;
+        let p_dark = parse_material_colors_json(escaped_json).expect("matugen v2 dark parses");
+        assert!(!p_dark.is_light);
+        assert_ne!(p_dark.accent, egui::Color32::from_rgb(0xff, 0x00, 0x00));
+
+        let matugen_light = escaped_json.replace(r#""mode": "dark""#, r#""mode": "light""#);
+        let p_light = parse_material_colors_json(&matugen_light).expect("matugen v2 light parses");
+        assert!(p_light.is_light);
+
+        // 7. Bounded file read rejects oversized files and directories cleanly.
+        let tmp = std::env::temp_dir().join(format!("nautix-theme-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let small = tmp.join("small.txt");
+        let big = tmp.join("big.txt");
+        std::fs::write(&small, b"ok").unwrap();
+        std::fs::write(&big, vec![b'a'; 64]).unwrap();
+        assert_eq!(read_bounded_string(&small, 16).as_deref(), Some("ok"));
+        assert_eq!(read_bounded_string(&big, 16), None);
+        assert_eq!(read_bounded_bytes(&tmp, 1024), None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

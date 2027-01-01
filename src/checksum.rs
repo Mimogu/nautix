@@ -53,7 +53,16 @@ fn read_retry_eintr(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Computes MD5, SHA-1, SHA-256, and SHA-512 in a single buffered streaming pass.
+#[cfg(test)]
 pub fn compute_all_hashes(path: &Path) -> Result<MultiHash, String> {
+    compute_all_hashes_cancellable(path, &AtomicBool::new(false))
+}
+
+/// Cancellable single-pass MD5, SHA-1, SHA-256, and SHA-512 digest computation.
+pub fn compute_all_hashes_cancellable(path: &Path, cancel: &AtomicBool) -> Result<MultiHash, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Checksum calculation cancelled".to_owned());
+    }
     let mut file = open_regular_file(path)?;
     let mut md5_ctx = md5::Context::new();
     let mut sha1 = Sha1::new();
@@ -62,6 +71,9 @@ pub fn compute_all_hashes(path: &Path) -> Result<MultiHash, String> {
 
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Checksum calculation cancelled".to_owned());
+        }
         let n = read_retry_eintr(&mut file, &mut buf)
             .map_err(|e| format!("Read error on {}: {e}", path.display()))?;
         if n == 0 {
@@ -168,6 +180,14 @@ fn compute_sha256_with_cancel(path: &Path, cancel: &AtomicBool) -> Result<String
     Ok(sha256.finalize_hex())
 }
 
+fn format_manifest_rel_path(name: &str, windows_separators: bool) -> String {
+    if windows_separators {
+        name.replace('\\', "/")
+    } else {
+        name.to_owned()
+    }
+}
+
 fn needs_gnu_escape(name: &str) -> bool {
     name.bytes().any(|b| matches!(b, b'\\' | b'\n' | b'\r'))
 }
@@ -263,16 +283,17 @@ pub fn write_sha256sum_file_with_cancel(
             PathBuf::from(fname)
         };
 
-        let Some(name) = rel_path.to_str() else {
+        let Some(raw_name) = rel_path.to_str() else {
             return Err(format!(
                 "Cannot write non-UTF-8 path to checksum manifest: {}",
                 p.display()
             ));
         };
+        let name = format_manifest_rel_path(raw_name, cfg!(windows));
 
         let hash = compute_sha256_with_cancel(p, cancel)?;
-        if needs_gnu_escape(name) {
-            let escaped = escape_gnu_filename(name);
+        if needs_gnu_escape(&name) {
+            let escaped = escape_gnu_filename(&name);
             lines.push(format!("\\{hash}  {escaped}\n"));
         } else {
             lines.push(format!("{hash}  {name}\n"));
@@ -1129,5 +1150,17 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_relative_separators_normalize_to_forward_slashes() {
+        let normalized = format_manifest_rel_path(r"nested\sub\file.bin", true);
+        assert_eq!(normalized, "nested/sub/file.bin");
+        assert!(!needs_gnu_escape(&normalized));
+
+        // On Unix, literal backslashes inside filenames must remain intact and get escaped.
+        let unix_name = format_manifest_rel_path(r"back\slash.txt", false);
+        assert_eq!(unix_name, r"back\slash.txt");
+        assert!(needs_gnu_escape(&unix_name));
     }
 }

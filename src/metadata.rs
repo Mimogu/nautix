@@ -7,6 +7,7 @@
 //! 4. FreeDesktop `recently-used.xbel` reader (`load_recent_files`).
 
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::ffi::{CString, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -44,6 +45,9 @@ pub struct FileMetaSidecar {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetadataStore {
     sidecar: HashMap<PathBuf, FileMetaSidecar>,
+    /// Populated when an existing metadata file could not be loaded (unreadable / invalid UTF-8)
+    /// so subsequent `save_to` calls to the same path refuse to silently wipe the file.
+    load_error: Option<(PathBuf, String)>,
 }
 
 impl MetadataStore {
@@ -51,14 +55,50 @@ impl MetadataStore {
         crate::fs_ops::app_config_dir().map(|d| d.join("metadata.ini"))
     }
 
-    pub fn load_from(path: &Path) -> Self {
-        let Ok(content) = fs::read_to_string(path) else {
-            return Self::default();
+    #[cfg(test)]
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_ref().map(|(_, msg)| msg.as_str())
+    }
+
+    pub fn try_load_from(path: &Path) -> Result<Self, String> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read metadata file {}: {e}",
+                    path.display()
+                ));
+            }
         };
-        parse_metadata_ini(&content)
+        let content = std::str::from_utf8(&bytes).map_err(|e| {
+            format!(
+                "Metadata file {} contains invalid UTF-8: {e}",
+                path.display()
+            )
+        })?;
+        Ok(parse_metadata_ini(content))
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        match Self::try_load_from(path) {
+            Ok(store) => store,
+            Err(err) => Self {
+                load_error: Some((path.to_path_buf(), err)),
+                ..Self::default()
+            },
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some((ref failed_path, ref reason)) = self.load_error
+            && failed_path == path
+        {
+            return Err(format!(
+                "Refusing to overwrite {}: previous load failed ({reason})",
+                path.display()
+            ));
+        }
         let mut out = String::from("# nautix metadata sidecar (ratings & comments fallback)\n\n");
         let mut entries: Vec<(&PathBuf, &FileMetaSidecar)> = self.sidecar.iter().collect();
         entries.sort_by_key(|(a, _)| *a);
@@ -69,7 +109,7 @@ impl MetadataStore {
             }
             out.push_str(&format!("[entry-{}]\n", idx + 1));
             out.push_str("path=");
-            out.push_str(&escape_ini_lossless(&p.to_string_lossy()));
+            out.push_str(&escape_path_ini_lossless(p));
             out.push('\n');
             if meta.rating > 0 {
                 out.push_str(&format!("rating={}\n", meta.rating.min(10)));
@@ -291,7 +331,11 @@ fn read_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
                 if needed < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                size = (needed as usize).min(64 * 1024).max(size * 2);
+                const MAX_XATTR_BYTES: usize = 64 * 1024;
+                if size >= MAX_XATTR_BYTES {
+                    return Err(io::Error::other("xattr value grew too large"));
+                }
+                size = (needed as usize).max(size.saturating_mul(2)).min(MAX_XATTR_BYTES);
             }
             _ => return Err(err),
         }
@@ -387,7 +431,7 @@ fn parse_metadata_ini(content: &str) -> MetadataStore {
         }
         if let Some((k, v)) = line.split_once('=') {
             match k.trim().to_ascii_lowercase().as_str() {
-                "path" => cur_path = Some(PathBuf::from(unescape_ini_lossless(v))),
+                "path" => cur_path = Some(unescape_path_ini_lossless(v)),
                 "rating" => {
                     cur_meta.rating = v.trim().parse::<u8>().unwrap_or(0).min(10);
                 }
@@ -398,7 +442,10 @@ fn parse_metadata_ini(content: &str) -> MetadataStore {
     }
     flush(&mut sidecar, &mut cur_path, &mut cur_meta);
 
-    MetadataStore { sidecar }
+    MetadataStore {
+        sidecar,
+        load_error: None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -507,6 +554,9 @@ impl FolderColor {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FolderColorStore {
     colors: HashMap<PathBuf, FolderColor>,
+    /// Populated when an existing folder colors file could not be loaded (unreadable / invalid
+    /// UTF-8) so subsequent `save_to` calls to the same path refuse to silently wipe the file.
+    load_error: Option<(PathBuf, String)>,
 }
 
 impl FolderColorStore {
@@ -514,10 +564,42 @@ impl FolderColorStore {
         crate::fs_ops::app_config_dir().map(|d| d.join("folder_colors.ini"))
     }
 
-    pub fn load_from(path: &Path) -> Self {
-        let Ok(content) = fs::read_to_string(path) else {
-            return Self::default();
+    #[cfg(test)]
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_ref().map(|(_, msg)| msg.as_str())
+    }
+
+    pub fn try_load_from(path: &Path) -> Result<Self, String> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read folder colors {}: {e}",
+                    path.display()
+                ));
+            }
         };
+        let content = std::str::from_utf8(&bytes).map_err(|e| {
+            format!(
+                "Folder colors file {} contains invalid UTF-8: {e}",
+                path.display()
+            )
+        })?;
+        Ok(Self::parse_ini(content))
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        match Self::try_load_from(path) {
+            Ok(store) => store,
+            Err(err) => Self {
+                load_error: Some((path.to_path_buf(), err)),
+                ..Self::default()
+            },
+        }
+    }
+
+    fn parse_ini(content: &str) -> Self {
         let mut colors = HashMap::new();
         let mut cur_path: Option<PathBuf> = None;
         let mut cur_color: Option<FolderColor> = None;
@@ -545,7 +627,7 @@ impl FolderColorStore {
             }
             if let Some((k, v)) = line.split_once('=') {
                 match k.trim().to_ascii_lowercase().as_str() {
-                    "path" => cur_path = Some(PathBuf::from(unescape_ini_lossless(v))),
+                    "path" => cur_path = Some(unescape_path_ini_lossless(v)),
                     "color" => cur_color = FolderColor::from_key(v),
                     _ => {}
                 }
@@ -553,10 +635,21 @@ impl FolderColorStore {
         }
         flush(&mut colors, &mut cur_path, &mut cur_color);
 
-        Self { colors }
+        Self {
+            colors,
+            load_error: None,
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some((ref failed_path, ref reason)) = self.load_error
+            && failed_path == path
+        {
+            return Err(format!(
+                "Refusing to overwrite {}: previous load failed ({reason})",
+                path.display()
+            ));
+        }
         let mut out = String::from("# nautix folder colors\n\n");
         let mut entries: Vec<(&PathBuf, &FolderColor)> = self.colors.iter().collect();
         entries.sort_by_key(|(a, _)| *a);
@@ -567,7 +660,7 @@ impl FolderColorStore {
             }
             out.push_str(&format!("[folder-{}]\n", idx + 1));
             out.push_str("path=");
-            out.push_str(&escape_ini_lossless(&p.to_string_lossy()));
+            out.push_str(&escape_path_ini_lossless(p));
             out.push('\n');
             out.push_str("color=");
             out.push_str(col.key());
@@ -688,7 +781,7 @@ pub fn parse_exif_from_file(path: &Path) -> Option<ExifInfo> {
         return None;
     }
     const MAX_EXIF_READ: usize = 256 * 1024;
-    let to_read = (meta.len() as usize).min(MAX_EXIF_READ);
+    let to_read = meta.len().min(MAX_EXIF_READ as u64) as usize;
     let mut file = File::open(path).ok()?;
     let mut buf = vec![0u8; to_read];
     let mut filled = 0usize;
@@ -1103,14 +1196,27 @@ pub fn load_recent_files(limit: usize) -> Vec<RecentFileEntry> {
     load_recent_files_from(&xbel_path, limit)
 }
 
+const MAX_XBEL_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Loads up to `limit` existing recently-used local files from a specific `.xbel` file.
 pub fn load_recent_files_from(xbel_path: &Path, limit: usize) -> Vec<RecentFileEntry> {
     if limit == 0 {
         return Vec::new();
     }
-    let Ok(content) = fs::read_to_string(xbel_path) else {
+    let Ok(meta) = fs::metadata(xbel_path) else {
         return Vec::new();
     };
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let Ok(file) = File::open(xbel_path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_XBEL_BYTES).read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let content = String::from_utf8_lossy(&bytes);
     parse_recently_used_xbel(&content, limit, true)
 }
 
@@ -1119,8 +1225,7 @@ fn parse_recently_used_xbel(
     limit: usize,
     require_exists: bool,
 ) -> Vec<RecentFileEntry> {
-    let mut entries: Vec<RecentFileEntry> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut candidates: Vec<RecentFileEntry> = Vec::new();
     let mut rest = xml;
 
     while let Some(start) = rest.find("<bookmark") {
@@ -1160,12 +1265,6 @@ fn parse_recently_used_xbel(
         if fs_ops::is_gvfs_path(&path) {
             continue;
         }
-        if require_exists && !path.exists() {
-            continue;
-        }
-        if !seen.insert(path.clone()) {
-            continue;
-        }
 
         let mime_type = extract_mime_type(body).unwrap_or_default();
         let visited = extract_xml_attr(attrs_str, "visited");
@@ -1179,7 +1278,7 @@ fn parse_recently_used_xbel(
             .unwrap_or_default();
         let timestamp_secs = parse_rfc3339_secs(&best_ts).unwrap_or(0);
 
-        entries.push(RecentFileEntry {
+        candidates.push(RecentFileEntry {
             path,
             mime_type,
             timestamp_rfc3339: best_ts,
@@ -1187,14 +1286,30 @@ fn parse_recently_used_xbel(
         });
     }
 
-    entries.sort_by(|a, b| {
+    // Sort newest-first before touching the filesystem so `exists()` stops once `limit` valid
+    // entries are collected and deduplication retains the newest timestamp per path.
+    candidates.sort_by(|a, b| {
         b.timestamp_secs
             .cmp(&a.timestamp_secs)
             .then_with(|| b.timestamp_rfc3339.cmp(&a.timestamp_rfc3339))
             .then_with(|| a.path.cmp(&b.path))
     });
-    entries.truncate(limit);
-    entries
+
+    let mut results = Vec::with_capacity(limit.min(candidates.len()));
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for entry in candidates {
+        if !seen.insert(entry.path.clone()) {
+            continue;
+        }
+        if require_exists && !entry.path.exists() {
+            continue;
+        }
+        results.push(entry);
+        if results.len() >= limit {
+            break;
+        }
+    }
+    results
 }
 
 fn parse_rfc3339_secs(ts: &str) -> Option<i64> {
@@ -1265,7 +1380,7 @@ fn decode_xml_entities(s: &str) -> String {
                     } else {
                         entity[1..].parse::<u32>().ok()
                     };
-                    if let Some(ch) = code.and_then(char::from_u32) {
+                    if let Some(ch) = code.filter(|&c| c != 0).and_then(char::from_u32) {
                         out.push(ch);
                     } else {
                         out.push('&');
@@ -1289,16 +1404,7 @@ fn decode_xml_entities(s: &str) -> String {
     out
 }
 
-fn decode_file_uri(uri: &str) -> Option<PathBuf> {
-    let rest = if let Some(r) = uri.strip_prefix("file://localhost") {
-        r
-    } else {
-        uri.strip_prefix("file://")?
-    };
-    if !rest.starts_with('/') {
-        return None;
-    }
-    let bytes = rest.as_bytes();
+fn percent_decode_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -1317,19 +1423,132 @@ fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     if decoded.contains(&0) {
         return None;
     }
-    #[cfg(unix)]
-    {
-        Some(PathBuf::from(OsString::from_vec(decoded)))
+    Some(decoded)
+}
+
+#[cfg(any(windows, test))]
+fn decode_windows_file_uri_str(uri: &str) -> Option<String> {
+    let after_scheme = uri.strip_prefix("file://")?;
+    let (is_unc, raw_path) = if let Some(local) = after_scheme.strip_prefix("localhost/") {
+        (false, format!("/{local}"))
+    } else if after_scheme.starts_with('/') {
+        (false, after_scheme.to_owned())
+    } else {
+        (true, after_scheme.to_owned())
+    };
+    let decoded = percent_decode_bytes(raw_path.as_bytes())?;
+    let text = String::from_utf8(decoded).ok()?;
+    if is_unc {
+        if !text.contains('/') || text.starts_with('/') {
+            return None;
+        }
+        return Some(format!(r"\\{}", text.replace('/', "\\")));
     }
-    #[cfg(not(unix))]
+    let bytes = text.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/')
     {
-        String::from_utf8(decoded).ok().map(PathBuf::from)
+        return Some(text[1..].replace('/', "\\"));
+    }
+    Some(text.replace('/', "\\"))
+}
+
+fn decode_file_uri(uri: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        decode_windows_file_uri_str(uri).map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        let rest = if let Some(r) = uri.strip_prefix("file://localhost") {
+            r
+        } else {
+            uri.strip_prefix("file://")?
+        };
+        if !rest.starts_with('/') {
+            return None;
+        }
+        let decoded = percent_decode_bytes(rest.as_bytes())?;
+        #[cfg(unix)]
+        {
+            Some(PathBuf::from(OsString::from_vec(decoded)))
+        }
+        #[cfg(not(unix))]
+        {
+            String::from_utf8(decoded).ok().map(PathBuf::from)
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
 // Shared Lossless INI Escaping (preserves trailing spaces, newlines, backslashes)
 // ---------------------------------------------------------------------------
+
+fn escape_path_ini_lossless(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        let raw = path.as_os_str().as_bytes();
+        let mut out = String::with_capacity(raw.len());
+        for chunk in raw.utf8_chunks() {
+            out.push_str(&escape_ini_lossless(chunk.valid()));
+            for &b in chunk.invalid() {
+                out.push_str(&format!("\\x{b:02X}"));
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        escape_ini_lossless(&path.to_string_lossy())
+    }
+}
+
+fn unescape_path_ini_lossless(s: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let mut out: Vec<u8> = Vec::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push(b'\n'),
+                    Some('r') => out.push(b'\r'),
+                    Some('\\') => out.push(b'\\'),
+                    Some('x') => {
+                        let rem = chars.as_str();
+                        if rem.len() >= 2
+                            && rem.is_char_boundary(2)
+                            && let Ok(byte) = u8::from_str_radix(&rem[..2], 16)
+                        {
+                            out.push(byte);
+                            let _ = chars.next();
+                            let _ = chars.next();
+                        } else {
+                            out.extend_from_slice(b"\\x");
+                        }
+                    }
+                    Some(other) => {
+                        out.push(b'\\');
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                    }
+                    None => out.push(b'\\'),
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        PathBuf::from(OsString::from_vec(out))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(unescape_ini_lossless(s))
+    }
+}
 
 fn escape_ini_lossless(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -1605,5 +1824,88 @@ mod tests {
         assert_eq!(limited[0].path, newer);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_error_guards_metadata_and_folder_color_stores_and_preserves_non_utf8_paths() {
+        let dir = unique_temp_dir("load-err-and-raw");
+        let meta_ini = dir.join("metadata.ini");
+        let color_ini = dir.join("folder_colors.ini");
+
+        let invalid = b"[entry-1]\npath=/tmp/\xff\nrating=8\n";
+        fs::write(&meta_ini, invalid).unwrap();
+        let mut bad_meta = MetadataStore::load_from(&meta_ini);
+        assert!(bad_meta.load_error().is_some());
+        bad_meta.set_sidecar_rating(Path::new("/tmp/other.txt"), 6);
+        assert!(bad_meta.save_to(&meta_ini).is_err());
+        assert_eq!(fs::read(&meta_ini).unwrap(), invalid);
+
+        fs::write(&color_ini, invalid).unwrap();
+        let mut bad_color = FolderColorStore::load_from(&color_ini);
+        assert!(bad_color.load_error().is_some());
+        bad_color.set(Path::new("/tmp/other"), FolderColor::Blue);
+        assert!(bad_color.save_to(&color_ini).is_err());
+        assert_eq!(fs::read(&color_ini).unwrap(), invalid);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if unsafe { libc::geteuid() } != 0 {
+                let ro_meta = dir.join("ro_meta.ini");
+                let ro_color = dir.join("ro_color.ini");
+                let valid = b"[entry-1]\npath=/tmp/a\nrating=4\n";
+                fs::write(&ro_meta, valid).unwrap();
+                fs::write(&ro_color, valid).unwrap();
+                fs::set_permissions(&ro_meta, fs::Permissions::from_mode(0o000)).unwrap();
+                fs::set_permissions(&ro_color, fs::Permissions::from_mode(0o000)).unwrap();
+                assert!(MetadataStore::load_from(&ro_meta).save_to(&ro_meta).is_err());
+                assert!(FolderColorStore::load_from(&ro_color).save_to(&ro_color).is_err());
+                fs::set_permissions(&ro_meta, fs::Permissions::from_mode(0o644)).unwrap();
+                fs::set_permissions(&ro_color, fs::Permissions::from_mode(0o644)).unwrap();
+                assert_eq!(fs::read(&ro_meta).unwrap(), valid);
+                assert_eq!(fs::read(&ro_color).unwrap(), valid);
+            }
+
+            let raw_path = PathBuf::from(OsString::from_vec(b"/tmp/raw_\xff_\xfe.bin".to_vec()));
+            let lit_escape = PathBuf::from(r"/tmp/literal\xFF.bin");
+            let mut m = MetadataStore::default();
+            m.set_sidecar_rating(&raw_path, 8);
+            m.set_sidecar_comment(&lit_escape, "keep");
+            let m_path = dir.join("round_meta.ini");
+            m.save_to(&m_path).unwrap();
+            let m_re = MetadataStore::load_from(&m_path);
+            assert_eq!(m_re.get_rating(&raw_path), 8);
+            assert_eq!(m_re.get_comment(&lit_escape), "keep");
+
+            let mut fc = FolderColorStore::default();
+            fc.set(&raw_path, FolderColor::Cyan);
+            fc.set(&lit_escape, FolderColor::Red);
+            let fc_path = dir.join("round_color.ini");
+            fc.save_to(&fc_path).unwrap();
+            let fc_re = FolderColorStore::load_from(&fc_path);
+            assert_eq!(fc_re.get(&raw_path), Some(FolderColor::Cyan));
+            assert_eq!(fc_re.get(&lit_escape), Some(FolderColor::Red));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xml_entity_rejects_nul_and_windows_file_uris_decode_cleanly() {
+        assert_eq!(decode_xml_entities("a&#0;b&#x00;c&amp;d"), "a&#0;b&#x00;c&d");
+        assert_eq!(
+            decode_windows_file_uri_str("file:///C:/Users/Alice/my%20doc.txt").as_deref(),
+            Some(r"C:\Users\Alice\my doc.txt")
+        );
+        assert_eq!(
+            decode_windows_file_uri_str("file://localhost/D:/data/a.bin").as_deref(),
+            Some(r"D:\data\a.bin")
+        );
+        assert_eq!(
+            decode_windows_file_uri_str("file://server/share/dir/file%201.txt").as_deref(),
+            Some(r"\\server\share\dir\file 1.txt")
+        );
+        assert!(decode_windows_file_uri_str("file:///C:/bad%00file.txt").is_none());
+        assert!(decode_windows_file_uri_str("file://server").is_none());
     }
 }

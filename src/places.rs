@@ -1,6 +1,9 @@
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -149,7 +152,7 @@ impl PlacesStore {
             out.push_str(&escape_ini(&item.label));
             out.push('\n');
             out.push_str("path=");
-            out.push_str(&escape_ini(&item.path.to_string_lossy()));
+            out.push_str(&escape_ini_os_str(item.path.as_os_str()));
             out.push('\n');
             out.push_str("icon_hint=");
             out.push_str(&escape_ini(&item.icon_hint));
@@ -354,8 +357,8 @@ fn parse_places_ini(content: &str) -> PlacesStore {
             let key = key.trim().to_ascii_lowercase();
             match key.as_str() {
                 "label" => item.label = unescape_ini(raw_val),
-                // Preserve leading/trailing spaces in directory paths verbatim!
-                "path" => item.path = PathBuf::from(unescape_ini(raw_val)),
+                // Preserve leading/trailing spaces and raw non-UTF-8 Unix bytes verbatim!
+                "path" => item.path = PathBuf::from(unescape_ini_os_str(raw_val)),
                 "icon_hint" => {
                     let v = unescape_ini(raw_val.trim());
                     if !v.is_empty() {
@@ -394,6 +397,83 @@ fn parse_places_ini(content: &str) -> PlacesStore {
     }
 
     PlacesStore { items }
+}
+
+fn escape_ini_os_str(s: &OsStr) -> String {
+    #[cfg(unix)]
+    {
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(bytes.len());
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            match std::str::from_utf8(&bytes[idx..]) {
+                Ok(valid) => {
+                    out.push_str(&escape_ini(valid));
+                    break;
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        let valid = std::str::from_utf8(&bytes[idx..idx + valid_len]).unwrap();
+                        out.push_str(&escape_ini(valid));
+                        idx += valid_len;
+                    }
+                    let bad_len = err.error_len().unwrap_or(bytes.len() - idx);
+                    for &b in &bytes[idx..idx + bad_len] {
+                        out.push_str(&format!("\\x{b:02x}"));
+                    }
+                    idx += bad_len;
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        escape_ini(&s.to_string_lossy())
+    }
+}
+
+fn unescape_ini_os_str(s: &str) -> OsString {
+    #[cfg(unix)]
+    {
+        let mut out: Vec<u8> = Vec::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push(b'\n'),
+                    Some('r') => out.push(b'\r'),
+                    Some('\\') => out.push(b'\\'),
+                    Some('x') => {
+                        let mut look = chars.clone();
+                        if let (Some(h1), Some(h2)) = (look.next(), look.next())
+                            && let (Some(d1), Some(d2)) = (h1.to_digit(16), h2.to_digit(16))
+                        {
+                            out.push(((d1 << 4) | d2) as u8);
+                            chars = look;
+                        } else {
+                            out.extend_from_slice(b"\\x");
+                        }
+                    }
+                    Some(other) => {
+                        out.push(b'\\');
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                    }
+                    None => out.push(b'\\'),
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        OsString::from_vec(out)
+    }
+    #[cfg(not(unix))]
+    {
+        OsString::from(unescape_ini(s))
+    }
 }
 
 fn escape_ini(s: &str) -> String {
@@ -602,5 +682,40 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn places_ini_roundtrips_non_utf8_paths_and_literal_hex_escapes() {
+        let path = unique_temp_path("non_utf8.ini");
+        let raw_path = PathBuf::from(OsString::from_vec(b"/tmp/raw_\xff_\xfe_dir ".to_vec()));
+        let literal_escape = PathBuf::from(r"/tmp/literal\xFF");
+        let store = PlacesStore {
+            items: vec![
+                PlaceItem {
+                    label: "Raw Bytes".into(),
+                    path: raw_path.clone(),
+                    icon_hint: "folder".into(),
+                    hidden: false,
+                    icon_key: None,
+                },
+                PlaceItem {
+                    label: "Literal Escape".into(),
+                    path: literal_escape.clone(),
+                    icon_hint: "folder".into(),
+                    hidden: false,
+                    icon_key: None,
+                },
+            ],
+        };
+
+        store.save_to(&path).expect("save places.ini with non-UTF-8 path");
+        let loaded = PlacesStore::try_load_from_or_migrate(&path, &[])
+            .expect("reload places.ini with escaped non-UTF-8 bytes");
+        assert_eq!(loaded.items[0].path, raw_path);
+        assert_eq!(loaded.items[0].path.as_os_str().as_bytes(), b"/tmp/raw_\xff_\xfe_dir ");
+        assert_eq!(loaded.items[1].path, literal_escape);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

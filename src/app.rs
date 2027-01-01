@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 #[cfg(unix)]
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -507,7 +506,10 @@ enum ThumbState {
 
 enum Sha256State {
     Idle,
-    Computing(Receiver<Result<MultiHash, String>>),
+    Computing {
+        cancel: Arc<AtomicBool>,
+        rx: Receiver<Result<MultiHash, String>>,
+    },
     Ready(Box<MultiHash>),
     Error(String),
 }
@@ -721,6 +723,14 @@ struct PendingShortcutConflict {
     conflict: ShortcutConflict,
 }
 
+#[derive(Clone, Debug, Default)]
+struct TrashedMetaSnapshot {
+    tags: Vec<TagDef>,
+    rating: u8,
+    comment: String,
+    folder_color: Option<FolderColor>,
+}
+
 #[derive(Clone)]
 enum UndoAction {
     Rename { from: PathBuf, to: PathBuf },
@@ -735,7 +745,10 @@ enum UndoAction {
         label: String,
     },
     Symlinked { created: Vec<CreatedItemSnapshot> },
-    Trashed { records: Vec<(Option<TrashEntryId>, PathBuf)> },
+    Trashed {
+        records: Vec<(Option<TrashEntryId>, PathBuf)>,
+        meta: HashMap<PathBuf, TrashedMetaSnapshot>,
+    },
 }
 
 impl UndoAction {
@@ -785,7 +798,7 @@ impl UndoAction {
                     format!("Create {} Symlinks", created.len())
                 }
             }
-            Self::Trashed { records } => {
+            Self::Trashed { records, .. } => {
                 if records.len() == 1 {
                     format!("Trash '{}'", fname(&records[0].1))
                 } else {
@@ -1041,6 +1054,7 @@ enum FloatingKind {
         results: Vec<FileEntry>,
         content_results: Vec<ContentMatch>,
         searched: bool,
+        truncated: bool,
         loading: bool,
         search_gen: u64,
         focus_next: bool,
@@ -1616,6 +1630,7 @@ pub struct NautixApp {
 
     thumb_worker: ThumbnailWorker,
     thumbs: HashMap<PathBuf, CachedThumb>,
+    folder_thumb_paths: HashSet<PathBuf>,
     scroll_to_selection: bool,
     ctrl_wheel_accum: f32,
     templates_cache: Option<Vec<templates::FileTemplate>>,
@@ -2031,6 +2046,7 @@ impl NautixApp {
             preview_checksum_scroll_into_view: false,
             thumb_worker,
             thumbs: HashMap::new(),
+            folder_thumb_paths: HashSet::new(),
             scroll_to_selection: false,
             ctrl_wheel_accum: 0.0,
             templates_cache: None,
@@ -2047,13 +2063,23 @@ impl NautixApp {
     }
 
     fn build_current_prefs(&self) -> FmPrefs {
+        let cur_dir_override = if self.prefs.remember_folder_views {
+            self.folder_views.get(&self.tab().current_dir)
+        } else {
+            None
+        };
         let mut p = self.prefs.clone();
         p.theme = self.theme.key().to_owned();
-        p.show_hidden = self.show_hidden;
         p.show_preview = self.show_preview;
         p.show_sidebar = self.show_sidebar;
         p.view_mode = self.default_view_mode.key().to_owned();
-        p.zoom_percent = self.prefs.zoom_percent;
+        p.zoom_percent = if self.prefs.per_folder_zoom || self.prefs.remember_folder_views {
+            self.default_view_props
+                .zoom_percent
+                .unwrap_or(self.prefs.zoom_percent)
+        } else {
+            self.zoom_percent
+        };
         p.bookmarks = self
             .places_store
             .items
@@ -2065,8 +2091,54 @@ impl NautixApp {
         p.split_view = self.split_view;
         p.split_dir = self.right_tab.as_ref().map(|t| t.current_dir.clone());
         p.recent_folders = self.recent_folders.clone();
-        p.sort_col = self.sort_col.key().to_owned();
-        p.sort_order = self.sort_order.key().to_owned();
+        p.show_hidden = if cur_dir_override.and_then(|v| v.show_hidden).is_some() {
+            self.default_view_props
+                .show_hidden
+                .unwrap_or(self.prefs.show_hidden)
+        } else {
+            self.show_hidden
+        };
+        p.sort_col = if cur_dir_override.and_then(|v| v.sort_col.as_ref()).is_some() {
+            self.default_view_props
+                .sort_col
+                .clone()
+                .unwrap_or_else(|| self.prefs.sort_col.clone())
+        } else {
+            self.sort_col.key().to_owned()
+        };
+        p.sort_order = if cur_dir_override
+            .and_then(|v| v.sort_order.as_ref())
+            .is_some()
+        {
+            self.default_view_props
+                .sort_order
+                .clone()
+                .unwrap_or_else(|| self.prefs.sort_order.clone())
+        } else {
+            self.sort_order.key().to_owned()
+        };
+        p.group_by = if cur_dir_override.and_then(|v| v.group_by.as_ref()).is_some() {
+            self.default_view_props
+                .group_by
+                .clone()
+                .unwrap_or_else(|| self.prefs.group_by.clone())
+        } else {
+            self.prefs.group_by.clone()
+        };
+        p.dirs_first = if cur_dir_override.and_then(|v| v.dirs_first).is_some() {
+            self.default_view_props
+                .dirs_first
+                .unwrap_or(self.prefs.dirs_first)
+        } else {
+            self.prefs.dirs_first
+        };
+        p.sort_hidden_last = if cur_dir_override.and_then(|v| v.sort_hidden_last).is_some() {
+            self.default_view_props
+                .sort_hidden_last
+                .unwrap_or(self.prefs.sort_hidden_last)
+        } else {
+            self.prefs.sort_hidden_last
+        };
         p.size_col_w = self.size_col_w;
         p.mod_col_w = self.mod_col_w;
         p.perms_col_w = self.perms_col_w;
@@ -2385,9 +2457,16 @@ impl NautixApp {
         if !self.split_view {
             return;
         }
+        self.inline_rename = None;
         if let Some(mut right) = self.right_tab.take() {
             std::mem::swap(&mut self.tabs[self.active_tab], &mut right);
             self.right_tab = Some(right);
+            if self.tabs[self.active_tab].loading {
+                self.reload_pane_async(ActivePane::Left);
+            }
+            if self.right_tab.as_ref().is_some_and(|t| t.loading) {
+                self.reload_pane_async(ActivePane::Right);
+            }
             self.apply_folder_view_for_active_dir();
             self.sync_watcher();
             self.sync_preview_to_selection();
@@ -2600,6 +2679,7 @@ impl NautixApp {
         thumbs::set_max_thumb_image_bytes(self.prefs.max_thumb_image_mb.saturating_mul(1024 * 1024));
         self.thumb_worker.clear_pending();
         self.thumbs.clear();
+        self.folder_thumb_paths.clear();
         self.preview_path = None;
         self.preview_modified = None;
         theme::install_fonts_with_caps(
@@ -2776,12 +2856,15 @@ impl NautixApp {
                 self.status_msg = "Applied view display style to folder and subfolders".to_owned();
             }
             ViewStyleApplyScope::AllFoldersDefault => {
-                self.default_view_mode = self.view_mode;
-                self.default_view_props = props;
                 self.prefs.view_mode = self.view_mode.key().to_owned();
                 self.prefs.sort_col = self.sort_col.key().to_owned();
                 self.prefs.sort_order = self.sort_order.key().to_owned();
                 self.prefs.show_hidden = self.show_hidden;
+                self.prefs.group_by = props.group_by.clone().unwrap_or_else(|| self.prefs.group_by.clone());
+                self.prefs.dirs_first = props.dirs_first.unwrap_or(self.prefs.dirs_first);
+                self.prefs.sort_hidden_last = props.sort_hidden_last.unwrap_or(self.prefs.sort_hidden_last);
+                self.default_view_mode = self.view_mode;
+                self.default_view_props = props;
                 self.folder_views.clear();
                 self.save_folder_views();
                 self.save_prefs();
@@ -3005,6 +3088,7 @@ impl NautixApp {
             self.folder_colors.set(path, color);
         }
         self.thumbs.remove(path);
+        self.folder_thumb_paths.remove(path);
         self.save_folder_colors();
         self.status_msg = format!("Folder color set to {}", color.label());
     }
@@ -3098,6 +3182,15 @@ impl NautixApp {
         let mut created_snaps: Vec<CreatedItemSnapshot> = Vec::new();
         let mut last_err: Option<String> = None;
         for src in paths {
+            if src.is_dir() && target_dir.starts_with(src) {
+                last_err = Some(format!(
+                    "Cannot link '{}' inside itself",
+                    src.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| src.display().to_string())
+                ));
+                continue;
+            }
             let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
@@ -3144,6 +3237,11 @@ impl NautixApp {
         target_dir: PathBuf,
     ) {
         if paths.is_empty() || self.has_blocking_dialog() {
+            return;
+        }
+        if paths.iter().any(|p| p.is_dir() && target_dir.starts_with(p) && *p != target_dir) {
+            self.status_msg = "Cannot drop a folder into one of its subfolders".to_owned();
+            self.push_error_toast(self.status_msg.clone());
             return;
         }
         let mods = ctx.input(|i| i.modifiers);
@@ -3337,14 +3435,42 @@ impl NautixApp {
         });
     }
 
+    fn common_ancestor_dir(paths: &[PathBuf], fallback: &Path) -> PathBuf {
+        let Some(first_parent) = paths.first().and_then(|p| p.parent()) else {
+            return fallback.to_path_buf();
+        };
+        let mut common: Vec<std::path::Component<'_>> = first_parent.components().collect();
+        for p in paths.iter().skip(1) {
+            let Some(parent) = p.parent() else {
+                return fallback.to_path_buf();
+            };
+            let comps: Vec<std::path::Component<'_>> = parent.components().collect();
+            let shared_len = common
+                .iter()
+                .zip(comps.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            common.truncate(shared_len);
+            if common.is_empty() {
+                return fallback.to_path_buf();
+            }
+        }
+        let mut out = PathBuf::new();
+        for c in common {
+            out.push(c.as_os_str());
+        }
+        if out.as_os_str().is_empty() {
+            fallback.to_path_buf()
+        } else {
+            out
+        }
+    }
+
     fn quick_compress_paths(&mut self, targets: Vec<PathBuf>, format: ArchiveFormat) {
         if targets.is_empty() {
             return;
         }
-        let base_dir = targets[0]
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.tab().current_dir.clone());
+        let base_dir = Self::common_ancestor_dir(&targets, &self.tab().current_dir);
         let stem = if targets.len() == 1 {
             targets[0]
                 .file_stem()
@@ -3365,7 +3491,14 @@ impl NautixApp {
             return;
         }
         let ref_entry = reference_path
-            .and_then(|p| self.tab().entries.iter().find(|e| e.path == p).cloned())
+            .and_then(|p| {
+                let tab = self.tab();
+                tab.entries
+                    .iter()
+                    .chain(tab.expanded_children.values().flatten())
+                    .find(|e| e.path == p)
+                    .cloned()
+            })
             .or_else(|| self.primary_selected_entry().cloned());
         let Some(entry) = ref_entry else {
             self.status_msg = "Select a file first to match its extension".to_owned();
@@ -3375,7 +3508,11 @@ impl NautixApp {
         let target_ext = entry.extension_str().to_ascii_lowercase();
         let tab = self.tab_mut();
         tab.selected.clear();
-        for e in &tab.entries {
+        for e in tab
+            .entries
+            .iter()
+            .chain(tab.expanded_children.values().flatten())
+        {
             if target_is_dir {
                 if e.is_dir {
                     tab.selected.insert(e.path.clone());
@@ -3421,6 +3558,9 @@ impl NautixApp {
                 let trimmed = txt.trim();
                 if trimmed.is_empty() {
                     None
+                } else if remote::is_remote_uri(trimmed) || drives::is_gvfs_portable_uri(trimmed) {
+                    self.connect_uri_from_location_bar(trimmed);
+                    return;
                 } else {
                     Some(expand_tilde(trimmed))
                 }
@@ -3431,6 +3571,11 @@ impl NautixApp {
             self.status_msg = "Clipboard does not contain a path".to_owned();
             return;
         };
+        if fs_ops::is_gvfs_path(&path) {
+            self.status_msg = format!("Refused blocking stat on remote GVFS path: {}", path.display());
+            self.push_error_toast(self.status_msg.clone());
+            return;
+        }
         if path.is_dir() {
             self.navigate_to(path, true);
         } else if path.is_file()
@@ -3446,6 +3591,10 @@ impl NautixApp {
 
     fn create_starter_file(&mut self, kind: &str) {
         if self.tab().in_trash {
+            return;
+        }
+        if cfg!(windows) && kind == "desktop" {
+            self.status_msg = ".desktop shortcuts are Linux-only".to_owned();
             return;
         }
         let (base_name, contents, make_exec): (&str, &str, bool) = match kind {
@@ -3611,8 +3760,23 @@ impl NautixApp {
         }
     }
 
-    fn push_modal(&mut self, modal: Modal) {
+    fn surrender_chrome_text_focus(&mut self) {
         self.terminal_focused = false;
+        self.egui_ctx.memory_mut(|m| {
+            for id in [
+                egui::Id::unique("cmd_drawer_input"),
+                egui::Id::unique("dolphin_filter_bar_input"),
+                egui::Id::unique("embedded_terminal_canvas"),
+            ] {
+                if m.focused() == Some(id) {
+                    m.surrender_focus(id);
+                }
+            }
+        });
+    }
+
+    fn push_modal(&mut self, modal: Modal) {
+        self.surrender_chrome_text_focus();
         if self.modal.is_none() {
             self.modal = Some(modal);
             self.modal_opened_frame = Some(self.ui_frame_seq);
@@ -3718,10 +3882,20 @@ impl NautixApp {
     fn close_floating_window_cleanup(&mut self, kind: &FloatingKind) {
         match kind {
             FloatingKind::Properties {
-                stats_job: Some(job),
+                stats_job,
+                sha256,
                 ..
             } => {
-                job.cancel();
+                if let Some(job) = stats_job {
+                    job.cancel();
+                }
+                if let Sha256State::Computing { cancel, .. } = sha256 {
+                    cancel.store(true, AtomicOrdering::Relaxed);
+                }
+            }
+            FloatingKind::RecursiveSearch { .. } => {
+                // Bump generation so any in-flight search results for the closed window are ignored.
+                self.next_search_gen = self.next_search_gen.wrapping_add(1);
             }
             FloatingKind::Settings { .. } => {
                 self.rebinding_action = None;
@@ -3842,6 +4016,7 @@ impl NautixApp {
             results: Vec::new(),
             content_results: Vec::new(),
             searched: false,
+            truncated: false,
             loading: false,
             search_gen: 0,
             focus_next: true,
@@ -3959,6 +4134,7 @@ impl NautixApp {
             .tag_store
             .paths_with_tag(&tag_name)
             .into_iter()
+            .filter(|p| !fs_ops::is_gvfs_path(p))
             .filter_map(|p| fs_ops::entry_from_path(&p))
             .collect();
         fs_ops::sort_entries_full(
@@ -3968,17 +4144,26 @@ impl NautixApp {
             sort_opts,
             self.prefs.sort_hidden_last,
         );
+        self.next_dir_gen += 1;
+        let generation = self.next_dir_gen;
+        let count = entries.len();
         let tab = self.tab_mut();
         tab.in_trash = false;
         tab.loading = false;
+        tab.dir_gen = generation;
+        tab.unfiltered_count = count;
+        tab.all_entries = entries.clone();
         tab.entries = entries;
+        tab.expanded_dirs.clear();
+        tab.expanded_children.clear();
+        tab.expanded_gen = tab.expanded_gen.wrapping_add(1);
+        tab.cached_list_rows = None;
+        tab.sel_summary_cache = None;
+        tab.cached_max_du = None;
         tab.selected.clear();
         tab.last_selected_idx = None;
-        self.status_msg = format!(
-            "Showing {} item(s) tagged '{}'",
-            self.tab().entries.len(),
-            tag_name
-        );
+        self.clear_preview();
+        self.status_msg = format!("Showing {count} item(s) tagged '{tag_name}'");
     }
 
     fn selected_compare_pair(&self, pane: ActivePane) -> Option<(PathBuf, PathBuf)> {
@@ -4084,6 +4269,7 @@ impl NautixApp {
                 results,
                 content_results: Vec::new(),
                 searched: true,
+                truncated: false,
                 loading: false,
                 search_gen: 0,
                 focus_next: false,
@@ -4202,7 +4388,7 @@ impl NautixApp {
             Some((pane, path))
                 if path.is_dir()
                     && self.pane_tab(pane).current_dir != path
-                    && !drag_paths.iter().any(|dp| dp == &path) =>
+                    && !drag_paths.iter().any(|dp| path.starts_with(dp)) =>
             {
                 let should_open = match &self.spring_hover {
                     Some((prev_pane, prev, started)) if *prev_pane == pane && *prev == path => {
@@ -4386,12 +4572,8 @@ impl NautixApp {
             return;
         };
         let new_name = state.text.trim().to_owned();
-        if new_name.is_empty()
-            || new_name == "."
-            || new_name == ".."
-            || new_name.contains('/')
-        {
-            self.status_msg = "Invalid filename".to_owned();
+        if let Err(msg) = fs_ops::validate_entry_name(&new_name) {
+            self.status_msg = format!("Invalid filename: {msg}");
             return;
         }
         let Some(parent) = state.target.parent() else {
@@ -4401,7 +4583,15 @@ impl NautixApp {
         if dst == state.target {
             return;
         }
-        if dst.symlink_metadata().is_ok() {
+        let is_same_case_rename = dst.symlink_metadata().is_ok()
+            && state
+                .target
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&new_name))
+            && fs_ops::file_id_for_path(&state.target, false)
+                .zip(fs_ops::file_id_for_path(&dst, false))
+                .is_some_and(|(a, b)| a == b);
+        if dst.symlink_metadata().is_ok() && !is_same_case_rename {
             self.status_msg = format!("Cannot rename: '{new_name}' already exists");
             return;
         }
@@ -4409,7 +4599,11 @@ impl NautixApp {
             Ok(()) => {
                 self.invalidate_folder_sizes_for(&[state.target.clone(), dst.clone()]);
                 self.tag_store.rename_path(&state.target, &dst);
+                self.metadata_store.rename_path(&state.target, &dst);
+                self.folder_colors.rename_path(&state.target, &dst);
                 self.save_tags();
+                self.save_metadata();
+                self.save_folder_colors();
                 self.push_undo(UndoAction::Rename {
                     from: state.target,
                     to: dst.clone(),
@@ -4419,7 +4613,7 @@ impl NautixApp {
                 let tab = self.pane_tab_mut(state.pane);
                 tab.selected.clear();
                 tab.selected.insert(dst.clone());
-                self.reload_entries();
+                self.reload_all_panes();
                 if let Some(idx) = self.pane_tab(state.pane).entries.iter().position(|e| e.path == dst) {
                     self.pane_tab_mut(state.pane).last_selected_idx = Some(idx);
                 }
@@ -4500,6 +4694,9 @@ impl NautixApp {
         }
         self.split_view = false;
         self.active_pane = ActivePane::Left;
+        if self.tabs[self.active_tab].loading {
+            self.reload_pane_async(ActivePane::Left);
+        }
         self.apply_folder_view_for_active_dir();
         self.sync_watcher();
         self.sync_preview_to_selection();
@@ -4587,6 +4784,8 @@ impl NautixApp {
             if !tab.filter_locked {
                 tab.filter.clear();
                 tab.filter_inverted = false;
+                tab.filter_category = SearchFileCategory::Any;
+                tab.filter_tag = None;
                 tab.filter_bar_open = false;
             }
         }
@@ -4632,7 +4831,8 @@ impl NautixApp {
         }
         let pal = theme::palette(next);
         thumbs::set_folder_theme_color(pal.folder_color);
-        self.thumbs.retain(|p, _| !p.is_dir());
+        let folder_paths = std::mem::take(&mut self.folder_thumb_paths);
+        self.thumbs.retain(|p, _| !folder_paths.contains(p));
         self.save_prefs();
         self.status_msg = if next == ThemeId::Adaptive {
             format!("Theme: {} ({})", next.label(), theme::adaptive_source_label())
@@ -4791,7 +4991,7 @@ impl NautixApp {
         !self.prefs.hidden_toolbar_items.iter().any(|k| k == key)
     }
 
-    fn open_in_new_window(&mut self, dir: PathBuf) {
+    fn open_in_new_window(&mut self, dir: PathBuf) -> bool {
         match std::env::current_exe() {
             Ok(exe) => {
                 let mut cmd = std::process::Command::new(exe);
@@ -4802,13 +5002,18 @@ impl NautixApp {
                 match fs_ops::spawn_detached(&mut cmd) {
                     Ok(()) => {
                         self.status_msg = format!("Opened new window at {}", dir.display());
+                        true
                     }
                     Err(e) => {
                         self.status_msg = format!("New window failed: {e}");
+                        false
                     }
                 }
             }
-            Err(e) => self.status_msg = format!("New window failed: {e}"),
+            Err(e) => {
+                self.status_msg = format!("New window failed: {e}");
+                false
+            }
         }
     }
 
@@ -4817,8 +5022,11 @@ impl NautixApp {
             let tab = self.pane_tab_mut(pane);
             tab.expanded_dirs.retain(|k| k != dir && !k.starts_with(dir));
             tab.expanded_children.retain(|k, _| k != dir && !k.starts_with(dir));
+            tab.selected.retain(|p| !p.starts_with(dir) || p == dir);
             tab.expanded_gen = tab.expanded_gen.wrapping_add(1);
             tab.cached_list_rows = None;
+            tab.sel_summary_cache = None;
+            self.sync_preview_to_selection();
             return;
         }
         let sort_opts = self.sort_options();
@@ -4975,13 +5183,15 @@ impl NautixApp {
                 if matches!(sha256, Sha256State::Idle | Sha256State::Error(_)) {
                     let p = existing_entry.path.clone();
                     let ctx_clone = self.egui_ctx.clone();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let cancel_bg = Arc::clone(&cancel);
                     let (tx, rx) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
-                        let res = checksum::compute_all_hashes(&p);
+                        let res = checksum::compute_all_hashes_cancellable(&p, &cancel_bg);
                         let _ = tx.send(res);
                         ctx_clone.request_repaint();
                     });
-                    *sha256 = Sha256State::Computing(rx);
+                    *sha256 = Sha256State::Computing { cancel, rx };
                 }
             }
             self.floating_windows.push(win);
@@ -5092,13 +5302,15 @@ impl NautixApp {
         let sha256 = if auto_hash && !entry.is_dir && !entry.is_symlink && !is_gvfs {
             let p = entry.path.clone();
             let ctx_clone = self.egui_ctx.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let res = checksum::compute_all_hashes(&p);
+                let res = checksum::compute_all_hashes_cancellable(&p, &cancel_bg);
                 let _ = tx.send(res);
                 ctx_clone.request_repaint();
             });
-            Sha256State::Computing(rx)
+            Sha256State::Computing { cancel, rx }
         } else {
             Sha256State::Idle
         };
@@ -5376,6 +5588,7 @@ impl NautixApp {
             UndoAction::Moved { pairs, created_dir } => {
                 let mut restored = 0usize;
                 let mut redo_pairs = Vec::new();
+                let mut failed_pairs = Vec::new();
                 let mut last_err = None;
                 for (orig, moved_to) in pairs.into_iter().rev() {
                     if orig.symlink_metadata().is_ok() {
@@ -5383,24 +5596,37 @@ impl NautixApp {
                             "Cannot restore {}: destination already exists",
                             orig.display()
                         ));
+                        failed_pairs.push((orig, moved_to));
                         continue;
                     }
                     match fs_ops::move_item(&moved_to, &orig) {
                         Ok(()) => {
+                            self.invalidate_folder_sizes_for(&[moved_to.clone(), orig.clone()]);
                             self.tag_store.rename_path(&moved_to, &orig);
                             self.metadata_store.rename_path(&moved_to, &orig);
                             self.folder_colors.rename_path(&moved_to, &orig);
                             restored += 1;
                             redo_pairs.push((orig, moved_to));
                         }
-                        Err(e) => last_err = Some(e.to_string()),
+                        Err(e) => {
+                            last_err = Some(e.to_string());
+                            failed_pairs.push((orig, moved_to));
+                        }
                     }
                 }
-                if last_err.is_none()
+                if failed_pairs.is_empty()
+                    && last_err.is_none()
                     && let Some(ref dir) = created_dir
                 {
                     // `fs::remove_dir` atomically removes ONLY if the directory is empty.
                     let _ = fs::remove_dir(dir);
+                }
+                if !failed_pairs.is_empty() {
+                    failed_pairs.reverse();
+                    self.undo_stack.push(UndoAction::Moved {
+                        pairs: failed_pairs,
+                        created_dir: created_dir.clone(),
+                    });
                 }
                 if !redo_pairs.is_empty() {
                     self.save_tags();
@@ -5440,23 +5666,73 @@ impl NautixApp {
                 }
                 self.trash_created_snapshots(created);
             }
-            UndoAction::Trashed { records } => {
+            UndoAction::Trashed { records, mut meta } => {
                 let mut restored = 0usize;
                 let mut failed_records = Vec::new();
+                let mut failed_meta = HashMap::new();
                 let mut last_err = None;
+                let mut tags_dirty = false;
+                let mut meta_dirty = false;
+                let mut colors_dirty = false;
                 for (entry_id, orig) in records.into_iter().rev() {
                     match trash_ops::restore_trashed_record(entry_id.as_ref(), &orig) {
-                        Ok(_) => restored += 1,
+                        Ok(restored_path) => {
+                            restored += 1;
+                            if let Some(snap) = meta.remove(&orig) {
+                                for tag in snap.tags {
+                                    if !self.tag_store.has_tag(&restored_path, &tag.name) {
+                                        self.tag_store.toggle_tag(&restored_path, &tag.name, tag.color);
+                                        tags_dirty = true;
+                                    }
+                                }
+                                if snap.rating > 0
+                                    && self
+                                        .metadata_store
+                                        .set_rating(&restored_path, snap.rating)
+                                        .is_ok_and(|d| d)
+                                {
+                                    meta_dirty = true;
+                                }
+                                if !snap.comment.is_empty()
+                                    && self
+                                        .metadata_store
+                                        .set_comment(&restored_path, &snap.comment)
+                                        .is_ok_and(|d| d)
+                                {
+                                    meta_dirty = true;
+                                }
+                                if let Some(col) = snap.folder_color {
+                                    self.folder_colors.set(&restored_path, col);
+                                    colors_dirty = true;
+                                }
+                            }
+                        }
                         Err(e) => {
                             last_err = Some(e);
+                            if let Some(snap) = meta.remove(&orig) {
+                                failed_meta.insert(orig.clone(), snap);
+                            }
                             failed_records.push((entry_id, orig));
                         }
                     }
+                }
+                if tags_dirty {
+                    self.save_tags();
+                }
+                if meta_dirty {
+                    self.save_metadata();
+                }
+                if colors_dirty {
+                    self.save_folder_colors();
+                }
+                if tags_dirty || meta_dirty || colors_dirty {
+                    self.invalidate_entry_meta_caches();
                 }
                 if !failed_records.is_empty() {
                     failed_records.reverse();
                     self.undo_stack.push(UndoAction::Trashed {
                         records: failed_records,
+                        meta: failed_meta,
                     });
                 }
                 if restored > 0 {
@@ -5488,8 +5764,13 @@ impl NautixApp {
             UndoAction::Rename { from, to } => match fs_ops::rename_no_replace(&from, &to) {
                 Ok(()) => {
                     self.last_undo_not_redoable = None;
+                    self.invalidate_folder_sizes_for(&[from.clone(), to.clone()]);
                     self.tag_store.rename_path(&from, &to);
+                    self.metadata_store.rename_path(&from, &to);
+                    self.folder_colors.rename_path(&from, &to);
                     self.save_tags();
+                    self.save_metadata();
+                    self.save_folder_colors();
                     self.undo_stack.push(UndoAction::Rename { from, to: to.clone() });
                     self.status_msg = format!(
                         "Redid rename -> {}",
@@ -5497,7 +5778,7 @@ impl NautixApp {
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default()
                     );
-                    self.reload_entries();
+                    self.reload_all_panes();
                 }
                 Err(e) => {
                     self.status_msg = format!("Cannot redo rename to {}: {e}", to.display());
@@ -5507,15 +5788,25 @@ impl NautixApp {
             UndoAction::BulkRename { pairs } => match bulk_rename::execute_pairs_two_phase(&pairs) {
                 Ok(done) => {
                     self.last_undo_not_redoable = None;
+                    let affected: Vec<PathBuf> = done
+                        .iter()
+                        .flat_map(|(f, t)| [f.clone(), t.clone()])
+                        .collect();
+                    self.invalidate_folder_sizes_for(&affected);
                     for (from, to) in &done {
                         self.tag_store.rename_path(from, to);
+                        self.metadata_store.rename_path(from, to);
+                        self.folder_colors.rename_path(from, to);
                     }
                     self.save_tags();
+                    self.save_metadata();
+                    self.save_folder_colors();
                     self.undo_stack.push(UndoAction::BulkRename { pairs });
                     self.reload_all_panes();
                     self.status_msg = format!("Redid bulk rename for {} item(s)", done.len());
                 }
                 Err(e) => {
+                    self.redo_stack.push(UndoAction::BulkRename { pairs });
                     self.reload_all_panes();
                     self.status_msg = format!("Redo bulk rename failed: {e}");
                 }
@@ -5531,6 +5822,7 @@ impl NautixApp {
                 }
                 let mut moved = 0usize;
                 let mut done_pairs = Vec::new();
+                let mut failed_pairs = Vec::new();
                 let mut last_err = None;
                 for (orig, moved_to) in pairs {
                     if moved_to.symlink_metadata().is_ok() {
@@ -5538,20 +5830,35 @@ impl NautixApp {
                             "Cannot redo move to {}: destination already exists",
                             moved_to.display()
                         ));
+                        failed_pairs.push((orig, moved_to));
                         continue;
                     }
                     match fs_ops::move_item(&orig, &moved_to) {
                         Ok(()) => {
+                            self.invalidate_folder_sizes_for(&[orig.clone(), moved_to.clone()]);
                             self.tag_store.rename_path(&orig, &moved_to);
+                            self.metadata_store.rename_path(&orig, &moved_to);
+                            self.folder_colors.rename_path(&orig, &moved_to);
                             moved += 1;
                             done_pairs.push((orig, moved_to));
                         }
-                        Err(e) => last_err = Some(e.to_string()),
+                        Err(e) => {
+                            last_err = Some(e.to_string());
+                            failed_pairs.push((orig, moved_to));
+                        }
                     }
+                }
+                if !failed_pairs.is_empty() {
+                    self.redo_stack.push(UndoAction::Moved {
+                        pairs: failed_pairs,
+                        created_dir: created_dir.clone(),
+                    });
                 }
                 if !done_pairs.is_empty() {
                     self.last_undo_not_redoable = None;
                     self.save_tags();
+                    self.save_metadata();
+                    self.save_folder_colors();
                     self.undo_stack.push(UndoAction::Moved {
                         pairs: done_pairs,
                         created_dir,
@@ -5672,17 +5979,29 @@ impl NautixApp {
     /// and folder watcher out of `mount_point` before unmounting / powering off
     /// so Linux never fails with `EBUSY` / "Target is busy".
     fn evacuate_mount_point(&mut self, mount_point: &Path) {
+        if mount_point.parent().is_none() {
+            return;
+        }
         let fallback = dirs::home_dir()
             .filter(|h| !h.starts_with(mount_point))
             .unwrap_or_else(|| PathBuf::from("/"));
 
-        // Drop any inotify watch immediately before unmounting so no fd pins the mount.
+        // Drop any inotify watch and background workers touching the mount before unmounting.
         self.watcher.clear_watch();
+        self.folder_size_gen += 1;
+        self.folder_size_worker.cancel();
+        let dup_targets_mount = self.floating_windows.iter().any(|w| {
+            matches!(&w.kind, FloatingKind::DuplicateFinder { root, scanning: true, .. } if root.starts_with(mount_point))
+        });
+        if dup_targets_mount {
+            self.duplicate_worker.cancel();
+        }
         self.purge_mount_caches(mount_point);
 
         let mut any_changed = false;
         for tab in &mut self.tabs {
             if tab.current_dir.starts_with(mount_point) {
+                self.dir_loader.cancel_tab(0, tab.id);
                 tab.current_dir = fallback.clone();
                 tab.path_input = fallback.display().to_string();
                 tab.selected.clear();
@@ -5701,6 +6020,7 @@ impl NautixApp {
         if let Some(rtab) = &mut self.right_tab
             && rtab.current_dir.starts_with(mount_point)
         {
+            self.dir_loader.cancel_tab(1, rtab.id);
             rtab.current_dir = fallback.clone();
             rtab.path_input = fallback.display().to_string();
             rtab.selected.clear();
@@ -5973,6 +6293,8 @@ impl NautixApp {
             if !tab.filter_locked {
                 tab.filter.clear();
                 tab.filter_inverted = false;
+                tab.filter_category = SearchFileCategory::Any;
+                tab.filter_tag = None;
                 tab.filter_bar_open = false;
             }
         }
@@ -6056,6 +6378,12 @@ impl NautixApp {
     }
 
     fn reload_pane(&mut self, pane: ActivePane) {
+        if pane == self.active_pane
+            && let Some(tag) = self.active_tag_filter.clone()
+        {
+            self.apply_tag_filter(Some(tag));
+            return;
+        }
         let is_trash = self.pane_tab(pane).in_trash;
         if is_trash {
             self.refresh_trash_pane(pane);
@@ -6319,24 +6647,14 @@ impl NautixApp {
                 tab.loading = false;
                 match res.entries {
                     Ok(mut entries) => {
-                        if sort_hidden_last
-                            || matches!(
-                                sort_col,
-                                SortColumn::Owner
-                                    | SortColumn::Group
-                                    | SortColumn::Created
-                                    | SortColumn::Rating
-                            )
-                        {
-                            fs_ops::sort_entries_full_with_metadata(
-                                &mut entries,
-                                sort_col,
-                                sort_order,
-                                sort_opts,
-                                sort_hidden_last,
-                                Some(&self.metadata_store),
-                            );
-                        }
+                        fs_ops::sort_entries_full_with_metadata(
+                            &mut entries,
+                            sort_col,
+                            sort_order,
+                            sort_opts,
+                            sort_hidden_last,
+                            Some(&self.metadata_store),
+                        );
                         let unfiltered_count = entries.len();
                         tab.all_entries = entries.clone();
                         Self::apply_tab_filter_with_facets(
@@ -6391,12 +6709,15 @@ impl NautixApp {
                         }
                     }
                     Err(err) => {
+                        tab.unfiltered_count = 0;
                         tab.all_entries.clear();
                         tab.entries.clear();
                         tab.expanded_dirs.clear();
                         tab.expanded_children.clear();
                         tab.expanded_gen = tab.expanded_gen.wrapping_add(1);
                         tab.cached_list_rows = None;
+                        tab.sel_summary_cache = None;
+                        tab.cached_max_du = None;
                         tab.selected.clear();
                         tab.last_selected_idx = None;
                         self.status_msg = err;
@@ -6481,6 +6802,7 @@ impl NautixApp {
                     results,
                     content_results,
                     searched,
+                    truncated,
                     loading,
                     search_gen,
                     ..
@@ -6489,6 +6811,7 @@ impl NautixApp {
                 {
                     *loading = false;
                     *searched = true;
+                    *truncated = sres.truncated;
                     match sres.output {
                         SearchOutput::Filenames(items) => {
                             let n = items.len();
@@ -6572,6 +6895,18 @@ impl NautixApp {
         }
         while let Ok((mime, apps)) = self.mime_apps_rx.try_recv() {
             self.mime_apps_pending.remove(&mime);
+            for win in &mut self.floating_windows {
+                if let FloatingKind::OpenWith {
+                    mime: win_mime,
+                    apps: win_apps,
+                    ..
+                } = &mut win.kind
+                    && *win_mime == mime
+                    && win_apps.is_empty()
+                {
+                    *win_apps = apps.clone();
+                }
+            }
             self.mime_apps_cache.insert(mime, apps);
         }
 
@@ -6692,6 +7027,7 @@ impl NautixApp {
                 ),
                 _ => (String::new(), String::new()),
             };
+            self.surrender_chrome_text_focus();
             self.active_remote_prompt = Some(RemotePromptUiState {
                 request: req,
                 username: default_user,
@@ -6819,6 +7155,7 @@ impl NautixApp {
                     .map(|(p, _)| p.clone());
                 if let Some(victim) = victim {
                     self.thumbs.remove(&victim);
+                    self.folder_thumb_paths.remove(&victim);
                 } else {
                     // Fall back: evict any non-Loading entry once we exceed
                     // 2 * MAX_CACHED_THUMBS, but never an in-flight Loading one.
@@ -6837,6 +7174,7 @@ impl NautixApp {
                         .map(|(p, _)| p.clone());
                     if let Some(victim) = victim {
                         self.thumbs.remove(&victim);
+                        self.folder_thumb_paths.remove(&victim);
                     } else {
                         break;
                     }
@@ -6899,11 +7237,29 @@ impl NautixApp {
 
         // 3. Live folder watcher
         if self.watcher.poll_changed() {
+            let prev_expanded: Vec<PathBuf> = if self.tab().in_trash {
+                Vec::new()
+            } else {
+                self.tab().expanded_dirs.iter().cloned().collect()
+            };
             self.reload_entries();
-            // Live preview refresh: clear if the previewed file was deleted,
+            if !prev_expanded.is_empty() && !self.tab().in_trash {
+                let pane = self.active_pane;
+                let mut reexpand: Vec<PathBuf> = prev_expanded
+                    .into_iter()
+                    .filter(|d| !fs_ops::is_gvfs_path(d) && d.is_dir())
+                    .collect();
+                reexpand.sort_by_key(|d| d.components().count());
+                for d in reexpand {
+                    if !self.pane_tab(pane).expanded_dirs.contains(&d) {
+                        self.toggle_dir_expanded(pane, &d);
+                    }
+                }
+            }
+            // Live preview refresh: clear if the previewed file (or symlink) was deleted,
             // or force-refresh when its on-disk mtime changed.
             if let Some(path) = self.preview_path.clone() {
-                if !path.exists() {
+                if path.symlink_metadata().is_err() {
                     self.clear_preview();
                 } else if let Ok(modified) = std::fs::metadata(&path)
                     .and_then(|m| m.modified())
@@ -7032,20 +7388,26 @@ impl NautixApp {
             self.conflict_apply_all = false;
             let mut undoable_count = 0usize;
             let mut tags_dirty = false;
+            let mut meta_dirty = false;
+            let mut colors_dirty = false;
             if !replacements.is_empty() || !merged_dirs.is_empty() {
                 // Older path-based undo records may now refer to replaced or merged destinations.
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.last_undo_not_redoable = None;
             }
-            if !replacements.is_empty() {
+            if !replacements.is_empty() && op == TransferOp::Move {
                 for (src, dst) in &replacements {
                     self.tag_store.remove_path(dst);
-                    if op == TransferOp::Move {
-                        self.tag_store.rename_path(src, dst);
-                    }
+                    self.metadata_store.remove_path(dst);
+                    self.folder_colors.remove_path(dst);
+                    self.tag_store.rename_path(src, dst);
+                    self.metadata_store.rename_path(src, dst);
+                    self.folder_colors.rename_path(src, dst);
                 }
                 tags_dirty = true;
+                meta_dirty = true;
+                colors_dirty = true;
             }
             if !merged_dirs.is_empty() {
                 // Preserve destination folder tags on Merge; only fold in source tags if Move emptied & removed src.
@@ -7067,6 +7429,15 @@ impl NautixApp {
             if tags_dirty {
                 self.save_tags();
             }
+            let moved_sources: HashSet<PathBuf> = if op == TransferOp::Move {
+                completed_pairs
+                    .iter()
+                    .chain(replacements.iter())
+                    .map(|(src, _)| src.clone())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
             if !completed_pairs.is_empty() {
                 let affected: Vec<PathBuf> = completed_pairs
                     .iter()
@@ -7078,8 +7449,12 @@ impl NautixApp {
                         undoable_count = completed_pairs.len();
                         for (src, dst) in &completed_pairs {
                             self.tag_store.rename_path(src, dst);
+                            self.metadata_store.rename_path(src, dst);
+                            self.folder_colors.rename_path(src, dst);
                         }
                         self.save_tags();
+                        meta_dirty = true;
+                        colors_dirty = true;
                         self.push_undo(UndoAction::Moved {
                             pairs: completed_pairs,
                             created_dir: None,
@@ -7099,17 +7474,25 @@ impl NautixApp {
                     }
                 }
             }
+            if meta_dirty {
+                self.save_metadata();
+            }
+            if colors_dirty {
+                self.save_folder_colors();
+            }
             let can_undo = undoable_count > 0;
             if op == TransferOp::Move
                 && errors.is_empty()
                 && !cancelled
                 && !has_unremoved_sources
-                && self
-                    .clipboard
-                    .as_ref()
-                    .is_some_and(|c| c.mode == ClipboardMode::Cut)
+                && !moved_sources.is_empty()
+                && let Some(clip) = &mut self.clipboard
+                && clip.mode == ClipboardMode::Cut
             {
-                self.clipboard = None;
+                clip.paths.retain(|p| !moved_sources.contains(p));
+                if clip.paths.is_empty() {
+                    self.clipboard = None;
+                }
             }
             self.invalidate_folder_sizes_under(&target_dir);
             self.drive_worker.refresh_space();
@@ -7150,7 +7533,9 @@ impl NautixApp {
                 summary.push_str(&format!("; {} error(s): {}", errors.len(), errors.first().unwrap()));
             }
             self.status_msg = summary.clone();
-            if ok_count > 0 || report_detail.is_some() {
+            if ok_count == 0 && !errors.is_empty() {
+                self.push_error_toast(summary);
+            } else if ok_count > 0 || report_detail.is_some() {
                 self.push_toast(summary, can_undo);
             }
         }
@@ -7329,6 +7714,7 @@ impl NautixApp {
             };
             let path = entry.path.clone();
 
+            let mut deselected = false;
             if modifiers.shift
                 && let Some(anchor) = tab.last_selected_idx
             {
@@ -7348,6 +7734,8 @@ impl NautixApp {
             } else if modifiers.ctrl {
                 if !tab.selected.remove(&path) {
                     tab.selected.insert(path.clone());
+                } else {
+                    deselected = true;
                 }
                 tab.last_selected_idx = Some(idx);
             } else {
@@ -7355,10 +7743,14 @@ impl NautixApp {
                 tab.selected.insert(path.clone());
                 tab.last_selected_idx = Some(idx);
             }
-            path
+            (path, deselected)
         };
 
-        self.request_preview_for(path);
+        if path.1 {
+            self.sync_preview_to_selection();
+        } else {
+            self.request_preview_for(path.0);
+        }
     }
 
     fn open_entry(&mut self, entry: &FileEntry) {
@@ -7404,14 +7796,25 @@ impl NautixApp {
         }
         let mut file_count = 0usize;
         let mut dir_count = 0usize;
+        let mut first_new_dir_tab: Option<usize> = None;
         for entry in targets {
             if entry.is_dir {
-                self.open_new_tab(entry.path);
+                let id = self.next_tab_id;
+                self.next_tab_id += 1;
+                let tab = TabState::new(id, entry.path);
+                let idx = self.tabs.len();
+                self.tabs.push(tab);
+                if first_new_dir_tab.is_none() {
+                    first_new_dir_tab = Some(idx);
+                }
                 dir_count += 1;
             } else {
                 self.portal_worker.open_file(entry.path, false);
                 file_count += 1;
             }
+        }
+        if let Some(idx) = first_new_dir_tab {
+            self.switch_tab(idx);
         }
         self.status_msg = match (file_count, dir_count) {
             (f, 0) => format!("Opening {f} files..."),
@@ -7434,46 +7837,88 @@ impl NautixApp {
         }
         #[cfg(windows)]
         {
-            let _ = default_mode;
+            if default_mode {
+                match fs_ops::open_with_default_app(Path::new("ms-settings:defaultapps")) {
+                    Ok(()) => self.status_msg = "Opened Windows Default Apps settings".to_owned(),
+                    Err(e) => self.status_msg = format!("Open Default Apps failed: {e}"),
+                }
+                return;
+            }
+            let targets: Vec<PathBuf> = {
+                let sel = self.selected_paths();
+                let raw = if sel.contains(&entry.path) && !sel.is_empty() {
+                    sel
+                } else {
+                    vec![entry.path.clone()]
+                };
+                raw.into_iter().filter(|p| !p.is_dir()).collect()
+            };
+            const MAX_OPEN_WITH_BATCH: usize = 5;
+            let truncated = targets.len() > MAX_OPEN_WITH_BATCH;
             use std::os::windows::process::CommandExt;
-            let clean = fs_ops::strip_windows_verbatim_path(entry.path.clone());
-            let mut cmd = std::process::Command::new("rundll32.exe");
-            cmd.arg("shell32.dll,OpenAs_RunDLL")
-                .arg(&clean)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(0x0800_0000);
-            match cmd.spawn() {
-                Ok(_) => self.status_msg = format!("Opening Open With dialog for {}...", entry.name),
-                Err(e) => self.status_msg = format!("Open With failed: {e}"),
+            let mut launched = 0usize;
+            let mut last_err = None;
+            for p in targets.into_iter().take(MAX_OPEN_WITH_BATCH) {
+                let clean = fs_ops::strip_windows_verbatim_path(p);
+                let mut cmd = std::process::Command::new("rundll32.exe");
+                cmd.arg("shell32.dll,OpenAs_RunDLL")
+                    .arg(&clean)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(0x0800_0000);
+                match cmd.spawn() {
+                    Ok(_) => launched += 1,
+                    Err(e) => last_err = Some(e.to_string()),
+                }
+            }
+            self.status_msg = match (launched, last_err, truncated) {
+                (0, Some(e), _) => format!("Open With failed: {e}"),
+                (n, _, true) => format!("Opened Open With for first {n} files (capped at {MAX_OPEN_WITH_BATCH})"),
+                (1, None, false) => format!("Opening Open With dialog for {}...", entry.name),
+                (n, None, false) => format!("Opening Open With dialogs for {n} files..."),
+                (n, Some(e), false) => format!("Opened {n} Open With dialog(s); error: {e}"),
+            };
+            if truncated {
+                self.push_toast(self.status_msg.clone(), false);
             }
             return;
         }
         #[cfg(not(windows))]
         {
-        let targets = {
-            let sel = self.selected_paths();
-            if sel.contains(&entry.path) && !sel.is_empty() {
-                sel
-            } else {
-                vec![entry.path.clone()]
+            let targets: Vec<PathBuf> = {
+                let sel = self.selected_paths();
+                let raw = if sel.contains(&entry.path) && !sel.is_empty() {
+                    sel
+                } else {
+                    vec![entry.path.clone()]
+                };
+                raw.into_iter().filter(|p| !p.is_dir()).collect()
+            };
+            if targets.is_empty() {
+                return;
             }
-        };
-        let mime = open_with::detect_mime_type(&entry.path);
-        let apps = open_with::discover_apps_for_mime(&mime);
-        self.open_floating_singleton(
-            FloatingKind::OpenWith {
-                targets,
-                mime,
-                apps,
-                filter: String::new(),
-                custom_cmd: String::new(),
-                set_as_default: default_mode,
-                default_mode,
-            },
-            |k| matches!(k, FloatingKind::OpenWith { .. }),
-        );
+            let mime = open_with::detect_mime_type(&entry.path);
+            let apps = self
+                .mime_apps_cache
+                .get(&mime)
+                .cloned()
+                .unwrap_or_default();
+            if !self.mime_apps_cache.contains_key(&mime) {
+                self.request_mime_apps_probe(mime.clone());
+            }
+            self.open_floating_singleton(
+                FloatingKind::OpenWith {
+                    targets,
+                    mime,
+                    apps,
+                    filter: String::new(),
+                    custom_cmd: String::new(),
+                    set_as_default: default_mode,
+                    default_mode,
+                },
+                |k| matches!(k, FloatingKind::OpenWith { .. }),
+            );
         }
     }
 
@@ -7520,7 +7965,7 @@ impl NautixApp {
         if targets.is_empty() {
             return;
         }
-        let base_dir = self.tab().current_dir.clone();
+        let base_dir = Self::common_ancestor_dir(&targets, &self.tab().current_dir);
         let archive_name = if targets.len() == 1 {
             targets[0]
                 .file_name()
@@ -7955,13 +8400,52 @@ impl NautixApp {
         self.link_paths_into(&paths, &target_dir);
     }
 
+    fn prune_duplicate_finder_paths(&mut self, removed: &HashSet<PathBuf>) {
+        if removed.is_empty() {
+            return;
+        }
+        for win in &mut self.floating_windows {
+            if let FloatingKind::DuplicateFinder {
+                result: Some(res),
+                selected,
+                ..
+            } = &mut win.kind
+            {
+                selected.retain(|p| !removed.contains(p));
+                for grp in &mut res.groups {
+                    grp.paths.retain(|p| !removed.contains(p));
+                }
+                res.groups.retain(|g| g.paths.len() >= 2);
+                res.reclaimable_bytes = res
+                    .groups
+                    .iter()
+                    .map(|g| g.size.saturating_mul((g.paths.len() - 1) as u64))
+                    .sum();
+            }
+        }
+    }
+
     fn trash_paths_with_undo(&mut self, paths: &[PathBuf]) -> (usize, Option<String>) {
         let mut records: Vec<(Option<TrashEntryId>, PathBuf)> = Vec::new();
+        let mut meta: HashMap<PathBuf, TrashedMetaSnapshot> = HashMap::new();
         let mut trashed_set: HashSet<PathBuf> = HashSet::new();
         let mut last_err = None;
         for p in paths {
+            let snap = TrashedMetaSnapshot {
+                tags: self.tag_store.tags_for(p),
+                rating: self.metadata_store.get_rating(p),
+                comment: self.metadata_store.get_comment(p),
+                folder_color: self.folder_colors.get(p),
+            };
             match trash_ops::trash_item_with_id(p) {
                 Ok(entry_id) => {
+                    if !snap.tags.is_empty()
+                        || snap.rating > 0
+                        || !snap.comment.is_empty()
+                        || snap.folder_color.is_some()
+                    {
+                        meta.insert(p.clone(), snap);
+                    }
                     self.tag_store.remove_path(p);
                     self.metadata_store.remove_path(p);
                     self.folder_colors.remove_path(p);
@@ -7977,26 +8461,8 @@ impl NautixApp {
             self.save_tags();
             self.save_metadata();
             self.save_folder_colors();
-            self.push_undo(UndoAction::Trashed { records });
-            for win in &mut self.floating_windows {
-                if let FloatingKind::DuplicateFinder {
-                    result: Some(res),
-                    selected,
-                    ..
-                } = &mut win.kind
-                {
-                    selected.retain(|p| !trashed_set.contains(p));
-                    for grp in &mut res.groups {
-                        grp.paths.retain(|p| !trashed_set.contains(p));
-                    }
-                    res.groups.retain(|g| g.paths.len() >= 2);
-                    res.reclaimable_bytes = res
-                        .groups
-                        .iter()
-                        .map(|g| g.size.saturating_mul((g.paths.len() - 1) as u64))
-                        .sum();
-                }
-            }
+            self.push_undo(UndoAction::Trashed { records, meta });
+            self.prune_duplicate_finder_paths(&trashed_set);
         }
         self.trash_count = trash_ops::trash_item_count();
         (trashed, last_err)
@@ -8040,6 +8506,7 @@ impl NautixApp {
 
     fn delete_paths_permanently(&mut self, targets: &[PathBuf]) {
         let mut count = 0usize;
+        let mut deleted_set: HashSet<PathBuf> = HashSet::new();
         let mut last_err = None;
         for t in targets {
             match fs_ops::delete_permanently(t) {
@@ -8047,6 +8514,7 @@ impl NautixApp {
                     self.tag_store.remove_path(t);
                     self.metadata_store.remove_path(t);
                     self.folder_colors.remove_path(t);
+                    deleted_set.insert(t.clone());
                     count += 1;
                 }
                 Err(e) => last_err = Some(e.to_string()),
@@ -8058,9 +8526,10 @@ impl NautixApp {
             self.save_tags();
             self.save_metadata();
             self.save_folder_colors();
+            self.prune_duplicate_finder_paths(&deleted_set);
+            self.tab_mut().selected.retain(|p| !deleted_set.contains(p));
         }
-        self.tab_mut().selected.clear();
-        self.clear_preview();
+        self.sync_preview_to_selection();
         self.reload_all_panes();
         self.status_msg = match last_err {
             Some(err) => format!("Deleted {count} item(s); error: {err}"),
@@ -8454,9 +8923,9 @@ impl NautixApp {
 
             for ev in &i.events {
                 match ev {
-                    egui::Event::Copy => actions.copy = true,
-                    egui::Event::Cut => actions.cut = true,
-                    egui::Event::Paste(_) => actions.paste = true,
+                    egui::Event::Copy if !shift => actions.copy = true,
+                    egui::Event::Cut if !shift => actions.cut = true,
+                    egui::Event::Paste(_) if !shift => actions.paste = true,
                     egui::Event::Text(text) if !ctrl && !alt => {
                         for ch in text.chars() {
                             if !ch.is_control() && ch != '/' {
@@ -8903,6 +9372,12 @@ impl NautixApp {
         if actions.toggle_hidden {
             self.show_hidden = !self.show_hidden;
             self.folder_tree.set_show_hidden(self.show_hidden);
+            if self.prefs.remember_folder_views {
+                self.record_current_folder_view_props();
+            } else {
+                self.default_view_props.show_hidden = Some(self.show_hidden);
+                self.prefs.show_hidden = self.show_hidden;
+            }
             self.reload_all_panes();
             self.save_prefs();
         }
@@ -8921,11 +9396,9 @@ impl NautixApp {
         let label_has_selection = ctx
             .plugin_opt::<egui::text_selection::LabelSelectionState>()
             .is_some_and(|p| p.lock().has_selection());
-        if actions.copy && !in_trash && !label_has_selection {
-            self.copy_selected(ClipboardMode::Copy);
-        }
         if actions.copy_path {
             let paths = self.selected_paths();
+            self.clipboard = None;
             if !paths.is_empty() {
                 let text = paths
                     .iter()
@@ -8939,6 +9412,8 @@ impl NautixApp {
                 ctx.copy_text(cur.clone());
                 self.status_msg = format!("Copied current path: {cur}");
             }
+        } else if actions.copy && !in_trash && !label_has_selection {
+            self.copy_selected(ClipboardMode::Copy);
         }
         if actions.cut && !in_trash && !label_has_selection {
             self.copy_selected(ClipboardMode::Cut);
@@ -8955,8 +9430,7 @@ impl NautixApp {
         }
         if actions.paste_symlink && !in_trash {
             self.paste_as_symlink();
-        }
-        if actions.paste && !in_trash {
+        } else if actions.paste && !in_trash {
             self.paste_clipboard();
         }
         if actions.redo && !in_trash {
@@ -9655,11 +10129,12 @@ impl NautixApp {
                 self.open_in_split_view(dir);
             }
         } else if let Some(idx) = detach_tab_idx {
-            if let Some((dir, is_pinned)) = self.tabs.get(idx).map(|t| (t.current_dir.clone(), t.pinned)) {
-                self.open_in_new_window(dir);
-                if self.tabs.len() > 1 && !is_pinned {
-                    self.close_tab(idx);
-                }
+            if let Some((dir, is_pinned)) = self.tabs.get(idx).map(|t| (t.current_dir.clone(), t.pinned))
+                && self.open_in_new_window(dir)
+                && self.tabs.len() > 1
+                && !is_pinned
+            {
+                self.close_tab(idx);
             }
         } else if let Some(idx) = close_others_idx {
             self.close_other_tabs(idx);
@@ -9877,7 +10352,12 @@ impl NautixApp {
                             || drives::is_gvfs_portable_uri(t)
                             || fs_ops::is_gvfs_path(Path::new(t))
                     };
-                    if tab.path_input != tab.path_suggestion_query || tab.path_suggestion_query.is_empty() {
+                    let sug_key = if tab.path_input.is_empty() {
+                        "\0"
+                    } else {
+                        tab.path_input.as_str()
+                    };
+                    if tab.path_suggestion_query != sug_key {
                         tab.path_suggestions = if input_is_remote_or_gvfs(&tab.path_input) {
                             Vec::new()
                         } else {
@@ -9889,7 +10369,7 @@ impl NautixApp {
                                 8,
                             )
                         };
-                        tab.path_suggestion_query = tab.path_input.clone();
+                        tab.path_suggestion_query = sug_key.to_owned();
                         if let Some(idx) = tab.path_suggestion_idx
                             && idx >= tab.path_suggestions.len()
                         {
@@ -10207,7 +10687,6 @@ impl NautixApp {
                 let tab_id = self.tab().id;
                 let show_hidden = self.show_hidden;
                 let is_loading = self.tab().loading;
-                let comp_count = current_dir.components().count();
                 let bar_h = (ui.text_style_height(&egui::TextStyle::Button) + 12.0).max(30.0);
                 let (bar_rect, bar_resp) = ui.allocate_exact_size(
                     egui::vec2(avail_mid, bar_h),
@@ -10281,6 +10760,7 @@ impl NautixApp {
                                             }
                                         }
                                     }
+                                    let seg_count = crumb_segments.len();
                                     for (i, (label, seg_path, parent_for_siblings)) in crumb_segments.into_iter().enumerate() {
                                         accum = seg_path;
                                         if i > 0 {
@@ -10363,7 +10843,7 @@ impl NautixApp {
                                                     }
                                                 });
                                         }
-                                        let is_last = i + 1 == comp_count;
+                                        let is_last = i + 1 == seg_count;
                                         let crumb_text = if is_last {
                                             egui::RichText::new(label)
                                                 .font(theme::scaled_semibold(13.5, self.prefs.font_scale))
@@ -10784,6 +11264,13 @@ impl NautixApp {
                         .clicked()
                 {
                     self.show_hidden = !self.show_hidden;
+                    self.folder_tree.set_show_hidden(self.show_hidden);
+                    if self.prefs.remember_folder_views {
+                        self.record_current_folder_view_props();
+                    } else {
+                        self.default_view_props.show_hidden = Some(self.show_hidden);
+                        self.prefs.show_hidden = self.show_hidden;
+                    }
                     self.reload_all_panes();
                     self.save_prefs();
                 }
@@ -10996,6 +11483,13 @@ impl NautixApp {
                     &pal,
                 ) {
                     self.show_hidden = !self.show_hidden;
+                    self.folder_tree.set_show_hidden(self.show_hidden);
+                    if self.prefs.remember_folder_views {
+                        self.record_current_folder_view_props();
+                    } else {
+                        self.default_view_props.show_hidden = Some(self.show_hidden);
+                        self.prefs.show_hidden = self.show_hidden;
+                    }
                     self.reload_all_panes();
                     self.save_prefs();
                     ui.close();
@@ -13418,9 +13912,8 @@ impl NautixApp {
             if let Some(payload) = bg_resp.dnd_hover_payload::<DragPayload>() {
                 let same_dir = payload
                     .paths
-                    .first()
-                    .and_then(|p| p.parent())
-                    .is_some_and(|par| par == target_dir);
+                    .iter()
+                    .all(|p| p.parent().is_some_and(|par| par == target_dir));
                 if !same_dir {
                     ui.painter().rect_stroke(
                         pane_rect.shrink(1.0),
@@ -13433,9 +13926,8 @@ impl NautixApp {
             if let Some(payload) = bg_resp.dnd_release_payload::<DragPayload>() {
                 let same_dir = payload
                     .paths
-                    .first()
-                    .and_then(|p| p.parent())
-                    .is_some_and(|par| par == target_dir);
+                    .iter()
+                    .all(|p| p.parent().is_some_and(|par| par == target_dir));
                 if !same_dir {
                     self.handle_internal_drop(ui.ctx(), payload.paths.clone(), target_dir);
                 }
@@ -14098,10 +14590,22 @@ impl NautixApp {
             .any(|e| e.is_dir && !e.is_symlink);
         let has_clip = self.clipboard.is_some();
         let multi_sel = self.pane_tab(pane).selected.len() >= 2;
+        let selected_for_actions: Vec<(PathBuf, bool)> = if multi_sel {
+            let tab_ref = self.pane_tab(pane);
+            tab_ref
+                .entries
+                .iter()
+                .chain(tab_ref.expanded_children.values().flatten())
+                .filter(|e| tab_ref.selected.contains(&e.path))
+                .map(|e| (e.path.clone(), e.is_dir))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let has_other_pane = self.split_view;
         let compare_pair = self.selected_compare_pair(pane);
         let mut toggle_expand_dir: Option<PathBuf> = None;
-        let mut toggle_select_path: Option<(PathBuf, Option<usize>)> = None;
+        let mut toggle_select_path: Option<(PathBuf, Option<usize>, bool)> = None;
 
         let row_step = row_height + ui.spacing().item_spacing.y;
         let mut visible_rects: Vec<(Option<usize>, PathBuf, egui::Rect)> = Vec::new();
@@ -14344,7 +14848,7 @@ impl NautixApp {
                             cb_hovered = cb_resp.hovered();
                             paint_selection_checkbox(ui.painter(), cb_rect, is_selected, cb_hovered, &pal);
                             if cb_resp.clicked() {
-                                toggle_select_path = Some((entry.path.clone(), root_idx_opt));
+                                toggle_select_path = Some((entry.path.clone(), root_idx_opt, false));
                                 cb_clicked = true;
                             }
                         }
@@ -14774,13 +15278,14 @@ impl NautixApp {
                     if !is_renaming_here && !cb_clicked && !cb_hovered && !chev_clicked {
                         if resp.clicked() {
                             if in_sel_mode {
-                                toggle_select_path = Some((entry.path.clone(), root_idx_opt));
+                                toggle_select_path = Some((entry.path.clone(), root_idx_opt, false));
                             } else {
                                 let mods = ui.input(|i| i.modifiers);
                                 if let Some(root_idx) = root_idx_opt {
                                     clicked_row = Some((root_idx, mods));
                                 } else {
-                                    toggle_select_path = Some((entry.path.clone(), None));
+                                    let replace = !mods.ctrl && !mods.shift;
+                                    toggle_select_path = Some((entry.path.clone(), None, replace));
                                 }
                                 if self.prefs.single_click_open && !mods.ctrl && !mods.shift {
                                     open_row = Some(entry.clone());
@@ -14823,6 +15328,7 @@ impl NautixApp {
                             tag_store,
                             cur_folder_col,
                             compare_pair.as_ref(),
+                            &selected_for_actions,
                             &pal,
                             custom_actions,
                             shortcut_store,
@@ -14853,10 +15359,16 @@ impl NautixApp {
         if let Some(dir) = toggle_expand_dir {
             self.toggle_dir_expanded(pane, &dir);
         }
-        if let Some((path, root_idx_opt)) = toggle_select_path {
+        if let Some((path, root_idx_opt, replace)) = toggle_select_path {
             self.set_active_pane(pane);
             let tab = self.pane_tab_mut(pane);
-            if !tab.selected.remove(&path) {
+            if replace {
+                tab.selected.clear();
+                tab.selected.insert(path);
+                if let Some(ridx) = root_idx_opt {
+                    tab.last_selected_idx = Some(ridx);
+                }
+            } else if !tab.selected.remove(&path) {
                 tab.selected.insert(path);
                 if let Some(ridx) = root_idx_opt {
                     tab.last_selected_idx = Some(ridx);
@@ -14985,9 +15497,11 @@ impl NautixApp {
                         tab.last_selected_idx = last_idx;
                     }
                 } else {
-                    if !ctrl {
-                        tab.selected.clear();
-                    }
+                    tab.selected = if ctrl {
+                        initial_snap
+                    } else {
+                        HashSet::new()
+                    };
                     let mut last_idx = None;
                     for (idx_opt, item_path, item_rect) in visible_rects {
                         if band.intersects(*item_rect) {
@@ -15090,14 +15604,26 @@ impl NautixApp {
         let mut middle_open_dir: Option<PathBuf> = None;
         let mut ctx_action: Option<ContextAction> = None;
         let mut drop_transfer: Option<(Vec<PathBuf>, PathBuf, bool)> = None;
-        let mut thumb_requests: Vec<(PathBuf, Option<std::time::SystemTime>)> = Vec::new();
-        let mut prefetch_requests: Vec<(PathBuf, Option<std::time::SystemTime>)> = Vec::new();
+        let mut thumb_requests: Vec<(PathBuf, Option<std::time::SystemTime>, bool)> = Vec::new();
+        let mut prefetch_requests: Vec<(PathBuf, Option<std::time::SystemTime>, bool)> = Vec::new();
         let mut last_visible_row: usize = 0;
         let mut inline_commit = false;
         let mut inline_cancel = false;
         let ctrl_held = ui.input(|i| i.modifiers.ctrl);
         let has_clip = self.clipboard.is_some();
         let multi_sel = self.pane_tab(pane).selected.len() >= 2;
+        let selected_for_actions: Vec<(PathBuf, bool)> = if multi_sel {
+            let tab_ref = self.pane_tab(pane);
+            tab_ref
+                .entries
+                .iter()
+                .chain(tab_ref.expanded_children.values().flatten())
+                .filter(|e| tab_ref.selected.contains(&e.path))
+                .map(|e| (e.path.clone(), e.is_dir))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let has_other_pane = self.split_view;
         let compare_pair = self.selected_compare_pair(pane);
 
@@ -15290,6 +15816,7 @@ impl NautixApp {
                                 };
                                 if should_reload {
                                     self.thumbs.remove(&entry.path);
+                                    self.folder_thumb_paths.remove(&entry.path);
                                 }
                                 match self.thumbs.get(&entry.path) {
                                     Some(CachedThumb {
@@ -15333,7 +15860,7 @@ impl NautixApp {
                                         );
                                     }
                                     None => {
-                                        thumb_requests.push((entry.path.clone(), entry.modified));
+                                        thumb_requests.push((entry.path.clone(), entry.modified, entry.is_dir));
                                         self.paint_grid_entry_icon_tinted(
                                             ui.painter(),
                                             thumb_box,
@@ -15503,6 +16030,7 @@ impl NautixApp {
                                     tag_store,
                                     cur_folder_col,
                                     compare_pair.as_ref(),
+                                    &selected_for_actions,
                                     &pal,
                                     custom_actions,
                                     shortcut_store,
@@ -15539,12 +16067,15 @@ impl NautixApp {
             for idx in pf_start..pf_end {
                 let e = &self.pane_tab(pane).entries[idx];
                 if self.is_entry_thumb_allowed(e) && !self.thumbs.contains_key(&e.path) {
-                    prefetch_requests.push((e.path.clone(), e.modified));
+                    prefetch_requests.push((e.path.clone(), e.modified, e.is_dir));
                 }
             }
         }
 
-        for (path, modified) in thumb_requests {
+        for (path, modified, is_dir) in thumb_requests {
+            if is_dir {
+                self.folder_thumb_paths.insert(path.clone());
+            }
             self.thumbs.insert(
                 path.clone(),
                 CachedThumb {
@@ -15554,7 +16085,10 @@ impl NautixApp {
             );
             self.thumb_worker.request(path, modified);
         }
-        for (path, modified) in prefetch_requests {
+        for (path, modified, is_dir) in prefetch_requests {
+            if is_dir {
+                self.folder_thumb_paths.insert(path.clone());
+            }
             self.thumbs.insert(
                 path.clone(),
                 CachedThumb {
@@ -15647,6 +16181,18 @@ impl NautixApp {
         let ctrl_held = ui.input(|i| i.modifiers.ctrl);
         let has_clip = self.clipboard.is_some();
         let multi_sel = self.pane_tab(pane).selected.len() >= 2;
+        let selected_for_actions: Vec<(PathBuf, bool)> = if multi_sel {
+            let tab_ref = self.pane_tab(pane);
+            tab_ref
+                .entries
+                .iter()
+                .chain(tab_ref.expanded_children.values().flatten())
+                .filter(|e| tab_ref.selected.contains(&e.path))
+                .map(|e| (e.path.clone(), e.is_dir))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let has_other_pane = self.split_view;
         let compare_pair = self.selected_compare_pair(pane);
 
@@ -15971,6 +16517,7 @@ impl NautixApp {
                                     tag_store,
                                     cur_folder_col,
                                     compare_pair.as_ref(),
+                                    &selected_for_actions,
                                     &pal,
                                     custom_actions,
                                     shortcut_store,
@@ -16051,7 +16598,9 @@ impl NautixApp {
             match action {
                 ContextAction::Open(e) => self.open_selected_or_entry(&e),
                 ContextAction::OpenInNewTab(p) => self.open_new_tab(p),
-                ContextAction::OpenInNewWindow(p) => self.open_in_new_window(p),
+                ContextAction::OpenInNewWindow(p) => {
+                    let _ = self.open_in_new_window(p);
+                }
                 ContextAction::OpenInSplitView(p) => self.open_in_split_view(p),
                 ContextAction::OpenInTerminal(p) => {
                     match fs_ops::open_terminal_in_with_override(&p, &self.prefs.custom_terminal) {
@@ -16109,8 +16658,29 @@ impl NautixApp {
                     self.ensure_path_selected(&path);
                     self.copy_selected(ClipboardMode::Cut);
                 }
-                ContextAction::Paste => self.paste_clipboard(),
-                ContextAction::PasteAsSymlink => self.paste_as_symlink(),
+                ContextAction::Paste(target) => {
+                    if target.is_dir() {
+                        if let Some(clip) = self.clipboard.as_ref() {
+                            let is_copy = clip.mode == ClipboardMode::Copy;
+                            let paths = clip.paths.clone();
+                            self.transfer_paths(&paths, &target, is_copy);
+                        } else {
+                            self.paste_clipboard();
+                        }
+                    } else {
+                        self.paste_clipboard();
+                    }
+                }
+                ContextAction::PasteAsSymlink(target) => {
+                    if target.is_dir() {
+                        if let Some(clip) = self.clipboard.as_ref() {
+                            let paths = clip.paths.clone();
+                            self.link_paths_into(&paths, &target);
+                        }
+                    } else {
+                        self.paste_as_symlink();
+                    }
+                }
                 ContextAction::Duplicate(path) => {
                     self.ensure_path_selected(&path);
                     self.duplicate_selected();
@@ -16464,6 +17034,12 @@ impl NautixApp {
             self.sort_col = col;
             self.sort_order = SortOrder::Asc;
         }
+        if !self.prefs.remember_folder_views {
+            self.default_view_props.sort_col = Some(self.sort_col.key().to_owned());
+            self.default_view_props.sort_order = Some(self.sort_order.key().to_owned());
+            self.prefs.sort_col = self.sort_col.key().to_owned();
+            self.prefs.sort_order = self.sort_order.key().to_owned();
+        }
         self.resort_all_panes();
         self.record_current_folder_view_props();
         self.save_prefs();
@@ -16538,8 +17114,16 @@ impl NautixApp {
                             if ui.button("Bulk Rename…").clicked() {
                                 do_bulk_rename = true;
                             }
-                            if ui.button("Compress…").clicked() {
+                            let can_compress =
+                                ArchiveFormat::first_available(&self.sys_caps.archives).is_some();
+                            let comp_btn =
+                                ui.add_enabled(can_compress, egui::Button::new("Compress…"));
+                            if can_compress && comp_btn.clicked() {
                                 do_compress = true;
+                            } else if !can_compress {
+                                comp_btn.on_disabled_hover_text(
+                                    "No supported archive tool detected",
+                                );
                             }
                             if ui.button("Move to Trash").clicked() {
                                 do_trash = true;
@@ -17430,8 +18014,18 @@ impl NautixApp {
         );
 
         // Strictly 3 non-overlapping horizontal regions: Left metrics | Middle status_msg | Right zoom controls
-        let slider_w: f32 = if vp_w < 680.0 { 60.0 } else { 88.0 };
-        let right_w = (slider_w + 152.0).min(bar_rect.width() * 0.48);
+        let slider_w: f32 = if vp_w < 480.0 {
+            0.0
+        } else if vp_w < 680.0 {
+            60.0
+        } else {
+            88.0
+        };
+        let right_w = if slider_w > 0.0 {
+            (slider_w + 152.0).min(bar_rect.width() * 0.48)
+        } else {
+            112.0_f32.min(bar_rect.width() * 0.48)
+        };
         let right_rect = egui::Rect::from_min_max(
             egui::pos2((bar_rect.right() - right_w).max(bar_rect.left()), bar_rect.top()),
             bar_rect.max,
@@ -17582,8 +18176,12 @@ impl NautixApp {
                     } else {
                         gs.branch.clone()
                     };
+                    let pill_font = theme::scaled_font(11.5, self.prefs.font_scale);
+                    let text_w = measure_text_glyphs(ui, &label, &pill_font);
+                    let max_chip_w = 200.0_f32.min(ui.available_width().max(64.0));
+                    let chip_w = (text_w + 30.0).clamp(64.0, max_chip_w);
                     let (chip_rect, chip_resp) = ui.allocate_exact_size(
-                        egui::vec2((label.len() as f32 * 7.2 + 28.0).clamp(64.0, 200.0), 20.0),
+                        egui::vec2(chip_w, 20.0),
                         egui::Sense::click(),
                     );
                     let bg = if gs.dirty_count > 0 {
@@ -17602,13 +18200,21 @@ impl NautixApp {
                         egui::vec2(12.0, 12.0),
                     );
                     icons::paint_ui_icon(ui.painter(), icon_rect, UiIcon::GitBranch, fg);
-                    ui.painter().text(
-                        egui::pos2(chip_rect.left() + 22.0, chip_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        theme::scaled_font(11.5, self.prefs.font_scale),
-                        fg,
+                    let (fitted_lbl, _) = fit_single_line_glyphs(
+                        ui,
+                        &label,
+                        (chip_w - 28.0).max(16.0),
+                        &pill_font,
                     );
+                    ui.painter()
+                        .with_clip_rect(chip_rect.intersect(ui.clip_rect()))
+                        .text(
+                            egui::pos2(chip_rect.left() + 22.0, chip_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            fitted_lbl,
+                            pill_font,
+                            fg,
+                        );
                     if chip_resp
                         .on_hover_text(format!(
                             "Git repo root: {} (click to jump)",
@@ -17768,22 +18374,24 @@ impl NautixApp {
                     self.step_zoom(10);
                 }
 
-                let mut slider_zoom = cur_zoom;
-                let prev_sw = ui.spacing().slider_width;
-                let prev_iy = ui.spacing().interact_size.y;
-                ui.spacing_mut().slider_width = slider_w;
-                ui.spacing_mut().interact_size.y = 18.0;
-                let resp = ui.add(
-                    egui::Slider::new(&mut slider_zoom, 50..=200)
-                        .step_by(10.0)
-                        .show_value(false)
-                        .trailing_fill(true),
-                );
-                ui.spacing_mut().slider_width = prev_sw;
-                ui.spacing_mut().interact_size.y = prev_iy;
-                if resp.changed() {
-                    self.set_zoom_percent(slider_zoom);
-                    zoom_changed = true;
+                if slider_w > 0.0 {
+                    let mut slider_zoom = cur_zoom;
+                    let prev_sw = ui.spacing().slider_width;
+                    let prev_iy = ui.spacing().interact_size.y;
+                    ui.spacing_mut().slider_width = slider_w;
+                    ui.spacing_mut().interact_size.y = 18.0;
+                    let resp = ui.add(
+                        egui::Slider::new(&mut slider_zoom, 50..=200)
+                            .step_by(10.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    );
+                    ui.spacing_mut().slider_width = prev_sw;
+                    ui.spacing_mut().interact_size.y = prev_iy;
+                    if resp.changed() {
+                        self.set_zoom_percent(slider_zoom);
+                        zoom_changed = true;
+                    }
                 }
 
                 if small_icon_button(ui, cur_zoom > 50, UiIcon::Minus, &pal)
@@ -17901,6 +18509,7 @@ impl NautixApp {
         let can_overwrite = prompt.can_overwrite;
         let can_merge = prompt.can_merge;
         if self.conflict_focus_key == 0 {
+            self.surrender_chrome_text_focus();
             self.conflict_focus_key = 1;
             self.conflict_focus_idx = if can_merge { 0 } else { 2 }; // Primary: Merge (folders) or Auto-Rename (files)
             self.conflict_opened_frame = Some(self.ui_frame_seq);
@@ -18070,8 +18679,18 @@ impl NautixApp {
     fn render_drag_overlays(&self, ctx: &egui::Context) {
         // 1. Floating tooltip when dragging internal files
         if let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(ctx) {
-            let ctrl = ctx.input(|i| i.modifiers.ctrl);
-            let verb = if ctrl { "Copy" } else { "Move" };
+            let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+            let verb = if ctrl && shift {
+                "Link"
+            } else if shift {
+                "Move"
+            } else if ctrl {
+                "Copy"
+            } else if self.prefs.confirm_dnd_action {
+                "Drop (ask)"
+            } else {
+                "Move"
+            };
             let count = payload.paths.len();
             if let Some(pos) = ctx.pointer_latest_pos() {
                 egui::Area::new(egui::Id::unique("internal_drag_tooltip"))
@@ -18081,7 +18700,7 @@ impl NautixApp {
                     .show(ctx, |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.label(format!(
-                                "{verb} {count} item(s) — hold Ctrl to copy"
+                                "{verb} {count} item(s) — Shift=move · Ctrl=copy · Ctrl+Shift=link"
                             ));
                         });
                     });
@@ -18883,7 +19502,7 @@ impl NautixApp {
                                 action = Some(ModalAction::EditPlace {
                                     idx: *idx,
                                     label: label.trim().to_owned(),
-                                    path: PathBuf::from(path_text.trim()),
+                                    path: expand_tilde(path_text.trim()),
                                     icon_key: icon_key.trim().to_owned(),
                                 });
                                 close_modal = true;
@@ -19403,8 +20022,28 @@ impl NautixApp {
                                 *focus_next = false;
                             }
                             let validation = fs_ops::validate_entry_name(filename.trim());
-                            let target_exists = validation.is_ok()
-                                && target_dir.join(filename.trim()).symlink_metadata().is_ok();
+                            let target_exists = if validation.is_ok() {
+                                let cache_id = egui::Id::unique("paste_clip_exists_cache");
+                                let trimmed_name = filename.trim().to_owned();
+                                let key = (target_dir.clone(), trimmed_name.clone());
+                                let cached = ctx
+                                    .data(|d| d.get_temp::<(PathBuf, String, bool)>(cache_id));
+                                match cached {
+                                    Some((cd, cn, ex)) if cd == key.0 && cn == key.1 => ex,
+                                    _ => {
+                                        let ex = target_dir
+                                            .join(&trimmed_name)
+                                            .symlink_metadata()
+                                            .is_ok();
+                                        ctx.data_mut(|d| {
+                                            d.insert_temp(cache_id, (key.0, key.1, ex));
+                                        });
+                                        ex
+                                    }
+                                }
+                            } else {
+                                false
+                            };
                             if let Err(err) = validation {
                                 ui.colored_label(pal.danger, err);
                             } else if target_exists {
@@ -19576,13 +20215,21 @@ impl NautixApp {
                     if *stats_running || *probing {
                         ctx.request_repaint_after(Duration::from_millis(120));
                     }
-                    if let Sha256State::Computing(rx) = sha256
-                        && let Ok(res) = rx.try_recv()
-                    {
-                        *sha256 = match res {
-                            Ok(hex) => Sha256State::Ready(Box::new(hex)),
-                            Err(e) => Sha256State::Error(e),
-                        };
+                    if let Sha256State::Computing { rx, .. } = sha256 {
+                        match rx.try_recv() {
+                            Ok(res) => {
+                                *sha256 = match res {
+                                    Ok(hex) => Sha256State::Ready(Box::new(hex)),
+                                    Err(e) => Sha256State::Error(e),
+                                };
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                *sha256 = Sha256State::Error(
+                                    "Checksum calculation stopped unexpectedly".to_owned(),
+                                );
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {}
+                        }
                     }
                     let is_archive_file = !entry.is_dir
                         && (archives::is_extractable_archive(&entry.path)
@@ -20854,6 +21501,42 @@ impl NautixApp {
                                                     "Symbolic link permissions follow the link target and cannot be modified directly.",
                                                 );
                                             } else {
+                                                #[cfg(windows)]
+                                                {
+                                                    let mut read_only = ext_info
+                                                        .as_ref()
+                                                        .map(|ei| ei.is_readonly)
+                                                        .unwrap_or((entry.mode & 0o200) == 0);
+                                                    if m3_setting_switch_row(
+                                                        ui,
+                                                        &mut read_only,
+                                                        "Read-only",
+                                                        Some("Prevents accidental modification of this item on Windows"),
+                                                        &pal,
+                                                    ) {
+                                                        let next_mode = if read_only { 0o444 } else { 0o644 };
+                                                        match fs_ops::set_unix_mode(&entry.path, next_mode) {
+                                                            Ok(()) => {
+                                                                entry.mode = (entry.mode & !0o7777) | next_mode;
+                                                                if let Some(ei) = ext_info.as_mut() {
+                                                                    ei.mode = entry.mode;
+                                                                    ei.is_readonly = read_only;
+                                                                }
+                                                                actions.push(ModalAction::RefreshAfterProps);
+                                                            }
+                                                            Err(e) => {
+                                                                self.status_msg = format!(
+                                                                    "Failed to update read-only flag: {e}"
+                                                                );
+                                                                self.push_error_toast(
+                                                                    self.status_msg.clone(),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                #[cfg(not(windows))]
+                                                {
                                                 let mut next_mode = entry.mode & 0o7777;
                                                 let mut mode_changed = false;
                                                 egui::Grid::new(("props_perm_matrix", win.id))
@@ -20961,6 +21644,7 @@ impl NautixApp {
                                                         }
                                                     }
                                                 }
+                                                }
                                             }
                                         });
                                     }
@@ -21002,17 +21686,21 @@ impl NautixApp {
                                                     {
                                                         let p = entry.path.clone();
                                                         let ctx_clone = ctx.clone();
+                                                        let cancel = Arc::new(AtomicBool::new(false));
+                                                        let cancel_bg = Arc::clone(&cancel);
                                                         let (tx, rx) = std::sync::mpsc::channel();
                                                         std::thread::spawn(move || {
-                                                            let res =
-                                                                checksum::compute_all_hashes(&p);
+                                                            let res = checksum::compute_all_hashes_cancellable(
+                                                                &p,
+                                                                &cancel_bg,
+                                                            );
                                                             let _ = tx.send(res);
                                                             ctx_clone.request_repaint();
                                                         });
-                                                        *sha256 = Sha256State::Computing(rx);
+                                                        *sha256 = Sha256State::Computing { cancel, rx };
                                                     }
                                                 }
-                                                Sha256State::Computing(_) => {
+                                                Sha256State::Computing { .. } => {
                                                     ui.horizontal(|ui| {
                                                         ui.spinner();
                                                         ui.label(
@@ -22008,6 +22696,7 @@ impl NautixApp {
                     results,
                     content_results,
                     searched,
+                    truncated,
                     loading,
                     search_gen,
                     focus_next,
@@ -22047,14 +22736,19 @@ impl NautixApp {
                                 };
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(query)
-                                        .desired_width(390.0)
+                                        .desired_width((ui.available_width() - 190.0).clamp(120.0, 390.0))
                                         .hint_text(hint),
                                 );
                                 if *focus_next {
                                     resp.request_focus();
                                     *focus_next = false;
                                 }
-                                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let enter = !blocking_modal_open
+                                    && !popup_open
+                                    && is_topmost_win
+                                    && self.active_floating_window == Some(win.id)
+                                    && resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                 let can_run = !query.trim().is_empty()
                                     || (*mode == SearchMode::Filename && !facets.is_default());
                                 if (ui.add_enabled(can_run, egui::Button::new("Search")).clicked()
@@ -22196,7 +22890,11 @@ impl NautixApp {
                                     SearchMode::Filename => results.len(),
                                     SearchMode::Content => content_results.len(),
                                 };
-                                ui.weak(format!("{count} match(es)"));
+                                if *truncated {
+                                    ui.weak(format!("{count} match(es) (truncated)"));
+                                } else {
+                                    ui.weak(format!("{count} match(es)"));
+                                }
                             }
                             egui::ScrollArea::vertical()
                                 .max_height(280.0)
@@ -22282,6 +22980,7 @@ impl NautixApp {
                         self.next_search_gen += 1;
                         *search_gen = self.next_search_gen;
                         *loading = true;
+                        *truncated = false;
                         let loader_mode = match *mode {
                             SearchMode::Filename => LoaderSearchMode::Filename,
                             SearchMode::Content => LoaderSearchMode::Content,
@@ -22605,7 +23304,8 @@ impl NautixApp {
                     let palette_keys_active = !blocking_modal_open
                         && !popup_open
                         && self.rebinding_action.is_none()
-                        && is_topmost_win;
+                        && is_topmost_win
+                        && self.active_floating_window == Some(win.id);
                     let (key_esc, key_up, key_down, key_enter) = if palette_keys_active {
                         ctx.input_mut(|i| {
                             (
@@ -22864,7 +23564,7 @@ impl NautixApp {
                             ui.horizontal(|ui| {
                                 let cmd_resp = ui.add(
                                     egui::TextEdit::singleline(custom_cmd)
-                                        .desired_width(340.0)
+                                        .desired_width((ui.available_width() - 90.0).clamp(120.0, 340.0))
                                         .hint_text("e.g. code %f  or  mpv %f"),
                                 );
                                 let cmd_enter = cmd_resp.lost_focus()
@@ -22883,6 +23583,7 @@ impl NautixApp {
                             });
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
+                                #[cfg(not(windows))]
                                 if let Some(first) = targets.first()
                                     && ui.button("System Portal Chooser…").clicked()
                                 {
@@ -23345,11 +24046,13 @@ impl NautixApp {
                                                             {
                                                                 let snapped = ((self.prefs.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
                                                                 self.prefs.zoom_percent = snapped;
-                                                                self.zoom_percent = snapped;
                                                                 self.default_view_props.zoom_percent = Some(snapped);
-                                                                self.thumb_size = (112.0 * snapped as f32 / 100.0)
-                                                                    .round()
-                                                                    .clamp(56.0, 224.0);
+                                                                if !self.prefs.per_folder_zoom {
+                                                                    self.zoom_percent = snapped;
+                                                                    self.thumb_size = (112.0 * snapped as f32 / 100.0)
+                                                                        .round()
+                                                                        .clamp(56.0, 224.0);
+                                                                }
                                                                 prefs_dirty = true;
                                                             }
                                                         });
@@ -23379,6 +24082,7 @@ impl NautixApp {
                                                             for g in GroupBy::ALL {
                                                                 if ui.selectable_label(cur_gb == g, g.label()).clicked() {
                                                                     self.prefs.group_by = g.key().to_owned();
+                                                                    self.default_view_props.group_by = Some(g.key().to_owned());
                                                                     prefs_dirty = true;
                                                                 }
                                                             }
@@ -23389,6 +24093,7 @@ impl NautixApp {
                                                         ui.label(egui::RichText::new("Sorting").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         if m3_setting_switch_row(ui, &mut self.prefs.dirs_first, "Sort folders before files", None, &pal) {
+                                                            self.default_view_props.dirs_first = Some(self.prefs.dirs_first);
                                                             reload_needed = true;
                                                             prefs_dirty = true;
                                                         }
@@ -23407,6 +24112,7 @@ impl NautixApp {
                                                             Some("Places dotfiles after regular items"),
                                                             &pal,
                                                         ) {
+                                                            self.default_view_props.sort_hidden_last = Some(self.prefs.sort_hidden_last);
                                                             reload_needed = true;
                                                             prefs_dirty = true;
                                                         }
@@ -23497,7 +24203,8 @@ impl NautixApp {
                                                             &pal,
                                                         ) {
                                                             thumbs::set_folder_previews_enabled(self.prefs.folder_previews);
-                                                            self.thumbs.retain(|p, _| !p.is_dir());
+                                                            let folder_paths = std::mem::take(&mut self.folder_thumb_paths);
+                                                            self.thumbs.retain(|p, _| !folder_paths.contains(p));
                                                             prefs_dirty = true;
                                                         }
                                                         ui.add_enabled_ui(self.prefs.thumbs_enabled, |ui| {
@@ -24019,7 +24726,9 @@ impl NautixApp {
                                                                 }
                                                             });
                                                         });
-                                                        let session = if caps.is_wayland {
+                                                        let session = if cfg!(windows) {
+                                                            "Windows"
+                                                        } else if caps.is_wayland {
                                                             "Wayland"
                                                         } else if caps.has_x11 {
                                                             "X11"
@@ -24071,6 +24780,7 @@ impl NautixApp {
                                                         });
                                                     });
 
+                                                    #[cfg(not(windows))]
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
                                                         ui.label(egui::RichText::new("GVFS & Remote Protocols").font(theme::scaled_semibold(12.5, self.prefs.font_scale)));
@@ -24118,21 +24828,27 @@ impl NautixApp {
                                                             for dt in &caps.tools.diff_tools {
                                                                 status_chip(ui, &dt.label, true, &pal);
                                                             }
-                                                            status_chip(ui, "wl-copy", caps.tools.wl_copy.is_some(), &pal);
-                                                            status_chip(ui, "xclip", caps.tools.xclip.is_some(), &pal);
-                                                            status_chip(ui, "xsel", caps.tools.xsel.is_some(), &pal);
-                                                            status_chip(ui, "xdg-open", caps.tools.xdg_open.is_some(), &pal);
-                                                            status_chip(ui, "xdg-mime", caps.tools.xdg_mime.is_some(), &pal);
+                                                            #[cfg(not(windows))]
+                                                            {
+                                                                status_chip(ui, "wl-copy", caps.tools.wl_copy.is_some(), &pal);
+                                                                status_chip(ui, "xclip", caps.tools.xclip.is_some(), &pal);
+                                                                status_chip(ui, "xsel", caps.tools.xsel.is_some(), &pal);
+                                                                status_chip(ui, "xdg-open", caps.tools.xdg_open.is_some(), &pal);
+                                                                status_chip(ui, "xdg-mime", caps.tools.xdg_mime.is_some(), &pal);
+                                                            }
                                                         });
                                                     });
 
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Fonts (Fontconfig)").font(theme::scaled_semibold(12.5, self.prefs.font_scale)));
+                                                        ui.label(egui::RichText::new(if cfg!(windows) { "Fonts" } else { "Fonts (Fontconfig)" }).font(theme::scaled_semibold(12.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         ui.horizontal_wrapped(|ui| {
-                                                            status_chip(ui, "fc-list", caps.tools.fc_list.is_some(), &pal);
-                                                            status_chip(ui, "fc-match", caps.tools.fc_match.is_some(), &pal);
+                                                            #[cfg(not(windows))]
+                                                            {
+                                                                status_chip(ui, "fc-list", caps.tools.fc_list.is_some(), &pal);
+                                                                status_chip(ui, "fc-match", caps.tools.fc_match.is_some(), &pal);
+                                                            }
                                                             status_chip(
                                                                 ui,
                                                                 &caps.fonts.auto_ui_label(),
@@ -24288,6 +25004,10 @@ impl NautixApp {
                                                     actions.push(ModalAction::DeleteCustomAction(idx));
                                                     if *editing_idx == Some(idx) {
                                                         *editing_idx = None;
+                                                    } else if let Some(cur) = editing_idx
+                                                        && *cur > idx
+                                                    {
+                                                        *cur -= 1;
                                                     }
                                                 }
                                             },
@@ -24301,13 +25021,22 @@ impl NautixApp {
                                 .spacing([8.0, 6.0])
                                 .show(ui, |ui| {
                                     ui.label("Name:");
-                                    ui.add(egui::TextEdit::singleline(name).desired_width(380.0));
+                                    ui.add(
+                                        egui::TextEdit::singleline(name)
+                                            .desired_width((ui.available_width() - 90.0).clamp(140.0, 380.0)),
+                                    );
                                     ui.end_row();
                                     ui.label("Command:");
-                                    ui.add(egui::TextEdit::singleline(command).desired_width(380.0));
+                                    ui.add(
+                                        egui::TextEdit::singleline(command)
+                                            .desired_width((ui.available_width() - 90.0).clamp(140.0, 380.0)),
+                                    );
                                     ui.end_row();
                                     ui.label("Pattern:");
-                                    ui.add(egui::TextEdit::singleline(pattern).desired_width(180.0));
+                                    ui.add(
+                                        egui::TextEdit::singleline(pattern)
+                                            .desired_width((ui.available_width() - 90.0).clamp(100.0, 180.0)),
+                                    );
                                     ui.end_row();
                                 });
                             ui.horizontal(|ui| {
@@ -24321,12 +25050,25 @@ impl NautixApp {
                                     && !name.trim().is_empty()
                                     && !command.trim().is_empty()
                                 {
-                                    let id = name
+                                    let base_id = name
                                         .trim()
                                         .to_lowercase()
                                         .chars()
                                         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
                                         .collect::<String>();
+                                    let base_id = if base_id.is_empty() {
+                                        "custom_action".to_owned()
+                                    } else {
+                                        base_id
+                                    };
+                                    let mut id = base_id.clone();
+                                    let mut suffix_n = 2usize;
+                                    while existing.iter().enumerate().any(|(i, a)| {
+                                        Some(i) != *editing_idx && a.id == id
+                                    }) {
+                                        id = format!("{base_id}_{suffix_n}");
+                                        suffix_n += 1;
+                                    }
                                     actions.push(ModalAction::SaveCustomAction {
                                         idx: *editing_idx,
                                         action: CustomAction {
@@ -24478,7 +25220,7 @@ impl NautixApp {
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(filter)
-                                            .desired_width(340.0)
+                                            .desired_width((ui.available_width() - 100.0).clamp(120.0, 340.0))
                                             .hint_text("Filter archive entries..."),
                                     );
                                     ui.weak(format!("{} entry(s)", entries.len()));
@@ -24516,7 +25258,10 @@ impl NautixApp {
                                         archive_path,
                                         &self.sys_caps.archives,
                                     );
-                                    let btn = ui.add_enabled(can_ext, egui::Button::new("Extract Here"));
+                                    let btn = ui.add_enabled(
+                                        can_ext,
+                                        egui::Button::new("Extract Here (Auto-Subfolder)"),
+                                    );
                                     if can_ext && btn.clicked() {
                                         actions.push(ModalAction::ExtractArchive(archive_path.clone()));
                                         close_this = true;
@@ -24568,7 +25313,13 @@ impl NautixApp {
                                 .inner_margin(14.0),
                         )
                         .show(ctx, |ui| {
-                            if gvfs_caps.gio.is_none() {
+                            if cfg!(windows) {
+                                ui.colored_label(
+                                    pal.warning,
+                                    r"On Windows, enter \\server\share directly in the location bar (GVFS 'gio' is Linux-only).",
+                                );
+                                ui.add_space(4.0);
+                            } else if gvfs_caps.gio.is_none() {
                                 ui.colored_label(
                                     pal.warning,
                                     "GVFS 'gio' binary not detected — install gvfs to mount remote servers.",
@@ -25102,6 +25853,21 @@ impl NautixApp {
                                     };
                                     let row_h = 18.0;
                                     let mono = egui::FontId::monospace(12.0);
+                                    let max_chars = summary
+                                        .rows
+                                        .iter()
+                                        .map(|r| {
+                                            r.left_text
+                                                .chars()
+                                                .count()
+                                                .max(r.right_text.chars().count())
+                                        })
+                                        .max()
+                                        .unwrap_or(0)
+                                        .min(1024);
+                                    let char_px = measure_text_glyphs(ui, "M", &mono).max(7.2);
+                                    let side_w = col_w.max((max_chars as f32 + 6.0) * char_px + 12.0);
+                                    let total_w = (side_w * 2.0 + 12.0).max(avail_w);
                                     egui::ScrollArea::both()
                                         .id_salt(("diff_scroll", win.id))
                                         .auto_shrink([false, false])
@@ -25109,13 +25875,13 @@ impl NautixApp {
                                             for idx in range {
                                                 let row = &summary.rows[idx];
                                                 let (rect, _) = ui.allocate_exact_size(
-                                                    egui::vec2(avail_w, row_h),
+                                                    egui::vec2(total_w, row_h),
                                                     egui::Sense::hover(),
                                                 );
-                                                let mid_x = rect.left() + col_w + 6.0;
+                                                let mid_x = rect.left() + side_w + 6.0;
                                                 let left_rect = egui::Rect::from_min_max(
                                                     rect.min,
-                                                    egui::pos2(rect.left() + col_w, rect.bottom()),
+                                                    egui::pos2(rect.left() + side_w, rect.bottom()),
                                                 );
                                                 let right_rect = egui::Rect::from_min_max(
                                                     egui::pos2(mid_x + 6.0, rect.top()),
@@ -25419,12 +26185,8 @@ impl NautixApp {
         match act {
                 ModalAction::MoveToNewFolder { targets, name } => {
                     let trimmed = name.trim();
-                    if trimmed.is_empty()
-                        || trimmed.contains('/')
-                        || trimmed == "."
-                        || trimmed == ".."
-                    {
-                        self.status_msg = format!("Invalid folder name: {name}");
+                    if let Err(msg) = fs_ops::validate_entry_name(trimmed) {
+                        self.status_msg = format!("Invalid folder name: {msg}");
                     } else {
                         let base_dir = self.tab().current_dir.clone();
                         let new_dir = base_dir.join(trimmed);
@@ -25440,8 +26202,32 @@ impl NautixApp {
                             })
                             .cloned()
                             .collect();
+                        let dup_name: Option<String> = {
+                            #[cfg(unix)]
+                            let mut seen: HashSet<OsString> = HashSet::new();
+                            #[cfg(not(unix))]
+                            let mut seen: HashSet<String> = HashSet::new();
+                            let mut found = None;
+                            for src in &pruned_targets {
+                                if let Some(fname) = src.file_name() {
+                                    #[cfg(unix)]
+                                    let key = fname.to_os_string();
+                                    #[cfg(not(unix))]
+                                    let key = fname.to_string_lossy().to_lowercase();
+                                    if !seen.insert(key) {
+                                        found = Some(fname.to_string_lossy().into_owned());
+                                        break;
+                                    }
+                                }
+                            }
+                            found
+                        };
                         if pruned_targets.is_empty() {
                             self.status_msg = "No valid items to move".to_owned();
+                        } else if let Some(dup) = dup_name {
+                            self.status_msg = format!(
+                                "Cannot move to '{trimmed}': duplicate filename '{dup}'"
+                            );
                         } else {
                             match fs::create_dir(&new_dir) {
                                 Ok(()) => {
@@ -25462,6 +26248,8 @@ impl NautixApp {
                                             match fs_ops::rename_no_replace(&src, &dst) {
                                                 Ok(()) => {
                                                     self.tag_store.rename_path(&src, &dst);
+                                                    self.metadata_store.rename_path(&src, &dst);
+                                                    self.folder_colors.rename_path(&src, &dst);
                                                     moved_pairs.push((src, dst));
                                                 }
                                                 #[cfg(unix)]
@@ -25482,6 +26270,8 @@ impl NautixApp {
                                         let any_moved = !moved_pairs.is_empty();
                                         if any_moved {
                                             self.save_tags();
+                                            self.save_metadata();
+                                            self.save_folder_colors();
                                             let n = moved_pairs.len();
                                             let created_dir_opt = if exdev_targets.is_empty() {
                                                 Some(new_dir.clone())
@@ -25657,22 +26447,30 @@ impl NautixApp {
                     }
                 }
                 ModalAction::RenameModal { target, new_name } => {
-                    if new_name.is_empty()
-                        || new_name == "."
-                        || new_name == ".."
-                        || new_name.contains('/')
-                    {
-                        self.status_msg = "Invalid filename".to_owned();
+                    let new_name = new_name.trim().to_owned();
+                    if let Err(msg) = fs_ops::validate_entry_name(&new_name) {
+                        self.status_msg = format!("Invalid filename: {msg}");
                     } else if let Some(parent) = target.parent() {
                         let dst = parent.join(&new_name);
-                        if dst != target && dst.symlink_metadata().is_ok() {
+                        let is_same_case_rename = dst.symlink_metadata().is_ok()
+                            && target
+                                .file_name()
+                                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&new_name))
+                            && fs_ops::file_id_for_path(&target, false)
+                                .zip(fs_ops::file_id_for_path(&dst, false))
+                                .is_some_and(|(a, b)| a == b);
+                        if dst != target && dst.symlink_metadata().is_ok() && !is_same_case_rename {
                             self.status_msg = format!("Cannot rename: '{new_name}' already exists");
                         } else if dst != target {
                             match fs_ops::rename_no_replace(&target, &dst) {
                                 Ok(()) => {
                                     self.invalidate_folder_sizes_for(&[target.clone(), dst.clone()]);
                                     self.tag_store.rename_path(&target, &dst);
+                                    self.metadata_store.rename_path(&target, &dst);
+                                    self.folder_colors.rename_path(&target, &dst);
                                     self.save_tags();
+                                    self.save_metadata();
+                                    self.save_folder_colors();
                                     self.push_undo(UndoAction::Rename {
                                         from: target,
                                         to: dst.clone(),
@@ -25682,7 +26480,7 @@ impl NautixApp {
                                     let tab = self.tab_mut();
                                     tab.selected.clear();
                                     tab.selected.insert(dst.clone());
-                                    self.reload_entries();
+                                    self.reload_all_panes();
                                     self.request_preview_for(dst);
                                 }
                                 Err(e) => self.status_msg = format!("Rename failed: {e}"),
@@ -25720,6 +26518,7 @@ impl NautixApp {
                 ModalAction::ClearThumbCache => match fs_ops::clear_thumbnail_cache() {
                     Ok(n) => {
                         self.thumbs.clear();
+                        self.folder_thumb_paths.clear();
                         self.status_msg = format!("Cleared {n} cached thumbnail(s)");
                     }
                     Err(e) => self.status_msg = format!("Clear cache failed: {e}"),
@@ -26035,6 +26834,12 @@ impl NautixApp {
             PaletteAction::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
                 self.folder_tree.set_show_hidden(self.show_hidden);
+                if self.prefs.remember_folder_views {
+                    self.record_current_folder_view_props();
+                } else {
+                    self.default_view_props.show_hidden = Some(self.show_hidden);
+                    self.prefs.show_hidden = self.show_hidden;
+                }
                 self.reload_all_panes();
                 self.save_prefs();
             }
@@ -26320,8 +27125,8 @@ enum ContextAction {
     CompareFilesExternal(String, PathBuf, PathBuf),
     Copy(PathBuf),
     Cut(PathBuf),
-    Paste,
-    PasteAsSymlink,
+    Paste(PathBuf),
+    PasteAsSymlink(PathBuf),
     Duplicate(PathBuf),
     Rename(FileEntry),
     BulkRename,
@@ -26773,6 +27578,7 @@ fn render_entry_context_menu(
     tag_store: &TagStore,
     folder_color: Option<FolderColor>,
     compare_pair: Option<&(PathBuf, PathBuf)>,
+    selected_for_actions: &[(PathBuf, bool)],
     pal: &theme::Palette,
     custom_actions: &[CustomAction],
     shortcuts: &ShortcutStore,
@@ -26908,13 +27714,13 @@ fn render_entry_context_menu(
         ui.close();
     }
     if dolphin_menu_row(ui, Some(UiIcon::Paste), "Paste", "Ctrl+V", has_clipboard, false, pal) {
-        *ctx_action = Some(ContextAction::Paste);
+        *ctx_action = Some(ContextAction::Paste(p.clone()));
         ui.close();
     }
     if has_clipboard
         && dolphin_menu_row(ui, Some(UiIcon::Link), "Paste as Symlink", "Ctrl+Shift+V", true, false, pal)
     {
-        *ctx_action = Some(ContextAction::PasteAsSymlink);
+        *ctx_action = Some(ContextAction::PasteAsSymlink(p.clone()));
         ui.close();
     }
 
@@ -27184,11 +27990,17 @@ fn render_entry_context_menu(
         });
     }
 
-    let sel_pair = [(p.clone(), entry.is_dir)];
+    let single_pair = [(p.clone(), entry.is_dir)];
+    let match_targets: &[(PathBuf, bool)] =
+        if entry_selected && multi_selected && !selected_for_actions.is_empty() {
+            selected_for_actions
+        } else {
+            &single_pair
+        };
     let matching: Vec<(usize, &CustomAction)> = custom_actions
         .iter()
         .enumerate()
-        .filter(|(_, a)| custom_actions::matches_selection(a, &sel_pair))
+        .filter(|(_, a)| custom_actions::matches_selection(a, match_targets))
         .collect();
     dolphin_submenu_row(ui, Some(UiIcon::CustomAction), "Actions", pal, |ui| {
         if dolphin_menu_row(ui, Some(UiIcon::Copy), "Copy Full Path", "Ctrl+Shift+C", true, false, pal) {
@@ -28088,7 +28900,7 @@ fn apply_pane_smooth_scroll(
         }
         if handled_wheel {
             ui.input_mut(|i| {
-                i.smooth_scroll_delta = egui::Vec2::ZERO;
+                i.smooth_scroll_delta.y = 0.0;
             });
         }
     }
@@ -28459,21 +29271,32 @@ impl eframe::App for NautixApp {
                 modifiers,
                 ..
             } = ev
-                && modifiers.ctrl
-                && !modifiers.alt
-                && !modifiers.shift
             {
-                match key {
-                    egui::Key::C => extra.push(egui::Event::Copy),
-                    egui::Key::X => extra.push(egui::Event::Cut),
-                    egui::Key::V => {
-                        if let Some(text) = fs_ops::read_win32_clipboard_text()
-                            && !text.is_empty()
-                        {
-                            extra.push(egui::Event::Paste(text));
+                if modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+                    match key {
+                        egui::Key::C | egui::Key::Insert => extra.push(egui::Event::Copy),
+                        egui::Key::X => extra.push(egui::Event::Cut),
+                        egui::Key::V => {
+                            if let Some(text) = fs_ops::read_win32_clipboard_text()
+                                && !text.is_empty()
+                            {
+                                extra.push(egui::Event::Paste(text));
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                } else if modifiers.shift && !modifiers.ctrl && !modifiers.alt {
+                    match key {
+                        egui::Key::Delete => extra.push(egui::Event::Cut),
+                        egui::Key::Insert => {
+                            if let Some(text) = fs_ops::read_win32_clipboard_text()
+                                && !text.is_empty()
+                            {
+                                extra.push(egui::Event::Paste(text));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -28517,6 +29340,7 @@ impl NautixApp {
         let mut switch_to_drawer = false;
         let mut pop_out_now = false;
         let mut copy_now = false;
+        #[cfg(unix)]
         let mut paste_now = false;
         let mut clear_now = false;
         let mut restart_now = false;
@@ -28536,7 +29360,7 @@ impl NautixApp {
                 switch_to_drawer = true;
             }
             ui.separator();
-            let chip_max_w = (ui.available_width() - 375.0).clamp(60.0, 260.0);
+            let chip_max_w = (ui.available_width() - 375.0).clamp(36.0, 260.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(chip_max_w, 20.0),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -28577,6 +29401,7 @@ impl NautixApp {
                 if theme::compact_button_ui(ui, "Clear").clicked() {
                     clear_now = true;
                 }
+                #[cfg(unix)]
                 if theme::compact_button_ui(ui, "Paste")
                     .on_hover_text("Paste clipboard into terminal (Ctrl+Shift+V)")
                     .clicked()
@@ -28657,12 +29482,17 @@ impl NautixApp {
             ui.ctx().copy_text(scr.all_text());
             self.status_msg = "Copied terminal output".to_owned();
         }
+        #[cfg(unix)]
         if paste_now
             && let Some(ref mut panel) = self.terminal_panel
             && let Some(fs_ops::ClipboardPayload::Text(text)) = fs_ops::read_os_clipboard_payload()
         {
-            let _ = panel.send_text(&text);
+            let sanitized = panel.send_paste(&text);
             self.terminal_scroll_offset = 0;
+            if sanitized {
+                self.status_msg =
+                    "Pasted into terminal (control/newline bytes sanitized)".to_owned();
+            }
         }
         if clear_now
             && let Some(ref mut panel) = self.terminal_panel
@@ -28797,11 +29627,29 @@ impl NautixApp {
                     .lock()
                     .map(|s| s.scrollback_len())
                     .unwrap_or(0);
+                let ctrl_v_or_shift_v = events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: egui::Key::V,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.ctrl && !modifiers.alt
+                    )
+                });
+                let mut pasted_sanitized = false;
                 for ev in events {
                     match ev {
                         egui::Event::Paste(text) => {
-                            let _ = panel.send_text(&text);
-                            self.terminal_scroll_offset = 0;
+                            // Ignore Event::Paste when Ctrl+V / Ctrl+Shift+V arrived this frame
+                            // so raw Ctrl+V sends 0x16 and Ctrl+Shift+V does not double-paste.
+                            if !ctrl_v_or_shift_v {
+                                if panel.send_paste(&text) {
+                                    pasted_sanitized = true;
+                                }
+                                self.terminal_scroll_offset = 0;
+                            }
                         }
                         egui::Event::Text(text) => {
                             if !text.is_empty() {
@@ -28832,13 +29680,16 @@ impl NautixApp {
                                 }
                                 continue;
                             }
-                            // Ctrl+Shift+V pastes clipboard into PTY
+                            // Ctrl+Shift+V pastes clipboard into PTY safely
                             if modifiers.ctrl && modifiers.shift && !modifiers.alt && key == egui::Key::V
                             {
+                                #[cfg(unix)]
                                 if let Some(fs_ops::ClipboardPayload::Text(text)) =
                                     fs_ops::read_os_clipboard_payload()
                                 {
-                                    let _ = panel.send_text(&text);
+                                    if panel.send_paste(&text) {
+                                        pasted_sanitized = true;
+                                    }
                                     self.terminal_scroll_offset = 0;
                                 }
                                 continue;
@@ -28871,6 +29722,10 @@ impl NautixApp {
                         }
                         _ => {}
                     }
+                }
+                if pasted_sanitized {
+                    self.status_msg =
+                        "Pasted into terminal (control/newline bytes sanitized)".to_owned();
                 }
             }
 
@@ -29052,12 +29907,13 @@ impl NautixApp {
                     .color(pal.accent),
             );
             let reserve_w = if running || self.cmd_drawer_last_exit.is_some() {
-                325.0
+                305.0
             } else {
-                285.0
+                265.0
             };
-            let input_w = (ui.available_width() - reserve_w).max(100.0);
+            let input_w = (ui.available_width() - reserve_w).max(60.0);
             let cmd_input_id = egui::Id::unique("cmd_drawer_input");
+            let allow_input = !self.has_blocking_dialog() && !egui::Popup::is_any_open(ui.ctx());
             let edit = ui.add_sized(
                 [input_w, 24.0],
                 egui::TextEdit::singleline(&mut self.cmd_drawer_input)
@@ -29076,11 +29932,11 @@ impl NautixApp {
                     },
                 );
             });
-            if self.cmd_drawer_focus_next {
+            if self.cmd_drawer_focus_next && allow_input {
                 edit.request_focus();
                 self.cmd_drawer_focus_next = false;
             }
-            if edit.has_focus() {
+            if allow_input && edit.has_focus() {
                 if ui.input(|i| i.key_pressed(egui::Key::ArrowUp))
                     && !self.cmd_drawer_history.is_empty()
                 {
@@ -29129,8 +29985,12 @@ impl NautixApp {
                 ui.colored_label(col, txt);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let close_tip = format!(
+                    "Close Command Drawer ({})",
+                    self.shortcut_store.label(ShortcutAction::CommandDrawer)
+                );
                 if compact_icon_button(ui, UiIcon::Close, pal.text_primary, &pal)
-                    .on_hover_text("Close Command Drawer (Ctrl+~)")
+                    .on_hover_text(close_tip)
                     .clicked()
                 {
                     self.show_cmd_drawer = false;
@@ -29446,10 +30306,11 @@ impl NautixApp {
             let (ir, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
             icons::paint_ui_icon(ui.painter(), ir, UiIcon::Filter, pal.accent);
 
-            let reserve_w = 430.0;
-            let input_w = (ui.available_width() - reserve_w).clamp(100.0, 340.0);
+            let reserve_w = if self.tab().in_trash { 220.0 } else { 370.0 };
+            let input_w = (ui.available_width() - reserve_w).clamp(64.0, 340.0);
             let mut filter_text = self.tab().filter.clone();
             let filter_input_id = egui::Id::unique("dolphin_filter_bar_input");
+            let allow_input = !self.has_blocking_dialog() && !egui::Popup::is_any_open(ui.ctx());
             let resp = ui.add_sized(
                 [input_w, 24.0],
                 egui::TextEdit::singleline(&mut filter_text)
@@ -29467,7 +30328,7 @@ impl NautixApp {
                     },
                 );
             });
-            if self.focus_filter_next {
+            if self.focus_filter_next && allow_input {
                 resp.request_focus();
                 self.focus_filter_next = false;
             }
@@ -29475,7 +30336,8 @@ impl NautixApp {
                 self.tab_mut().filter = filter_text;
                 filter_changed = true;
             }
-            if resp.has_focus()
+            if allow_input
+                && resp.has_focus()
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
                 close_bar = true;
@@ -29721,7 +30583,10 @@ impl NautixApp {
                 if icon_label_button(ui, has_sel, UiIcon::FolderNew, "Move to New Folder…", &pal).clicked() {
                     act_move_new_folder = true;
                 }
-                if icon_label_button(ui, has_sel, UiIcon::Archive, "Compress…", &pal).clicked() {
+                let can_compress =
+                    has_sel && ArchiveFormat::first_available(&self.sys_caps.archives).is_some();
+                if icon_label_button(ui, can_compress, UiIcon::Archive, "Compress…", &pal).clicked()
+                {
                     act_compress = true;
                 }
                 if split_view {
@@ -29783,8 +30648,8 @@ impl NautixApp {
                 .collect();
             let mut ok = 0usize;
             let mut last_err = None;
-            for item in &items {
-                match trash_ops::restore_trash_item(item) {
+            for res in trash_ops::restore_trash_items(&items) {
+                match res {
                     Ok(_) => ok += 1,
                     Err(e) => last_err = Some(e),
                 }
@@ -29887,7 +30752,8 @@ impl NautixApp {
             }
             let pal = theme::palette(ThemeId::Adaptive);
             thumbs::set_folder_theme_color(pal.folder_color);
-            self.thumbs.retain(|p, _| !p.is_dir());
+            let folder_paths = std::mem::take(&mut self.folder_thumb_paths);
+            self.thumbs.retain(|p, _| !folder_paths.contains(p));
         }
         self.handle_os_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);
@@ -30014,7 +30880,8 @@ impl NautixApp {
                     self.render_terminal_panel(ui);
                 });
             let cur_h = term_resp.response.rect.height().clamp(140.0, 460.0);
-            if (cur_h - self.terminal_panel_height).abs() > 1.5 {
+            let pointer_up = !ui.input(|i| i.pointer.any_down());
+            if pointer_up && cur_h < max_term_h - 1.0 && (cur_h - self.terminal_panel_height).abs() > 1.5 {
                 self.terminal_panel_height = cur_h;
             }
         }
@@ -30035,7 +30902,8 @@ impl NautixApp {
                     self.render_cmd_drawer(ui);
                 });
             let cur_h = drawer_resp.response.rect.height().clamp(110.0, 380.0);
-            if (cur_h - self.cmd_drawer_height).abs() > 1.5 {
+            let pointer_up = !ui.input(|i| i.pointer.any_down());
+            if pointer_up && cur_h < max_drawer_h - 1.0 && (cur_h - self.cmd_drawer_height).abs() > 1.5 {
                 self.cmd_drawer_height = cur_h;
             }
         }
@@ -30262,6 +31130,7 @@ impl NautixApp {
                         self.create_starter_file("sh");
                         ui.close();
                     }
+                    #[cfg(not(windows))]
                     if dolphin_menu_row(ui, Some(UiIcon::Link), "Link to URL (.desktop)", "", true, false, &pal) {
                         self.create_starter_file("desktop");
                         ui.close();
@@ -30304,7 +31173,10 @@ impl NautixApp {
                                         self.status_msg = format!("Created '{name}' from template");
                                         self.push_toast(format!("Created '{name}'"), true);
                                     }
-                                    Err(e) => self.status_msg = format!("Template failed: {e}"),
+                                    Err(e) => {
+                                        self.status_msg = format!("Template failed: {e}");
+                                        self.push_error_toast(self.status_msg.clone());
+                                    }
                                 }
                                 ui.close();
                             }
@@ -30522,7 +31394,11 @@ impl NautixApp {
                     self.open_terminal_here();
                     ui.close();
                 } else if term_opt.is_none() {
-                    term_resp.on_hover_text("No supported terminal emulator detected in $PATH");
+                    term_resp.on_hover_text(if cfg!(windows) {
+                        "No supported terminal emulator detected in PATH"
+                    } else {
+                        "No supported terminal emulator detected in $PATH"
+                    });
                 }
                 if dolphin_menu_row(ui, Some(UiIcon::Search), "Search Here…", &sc_search, true, false, &pal) {
                     self.open_search_window();
@@ -30793,12 +31669,24 @@ fn group_label_for(entry: &FileEntry, group_by: GroupBy, now: SystemTime) -> Str
                 }
             }
         }
-        GroupBy::Date => match entry.modified.and_then(|m| now.duration_since(m).ok()) {
-            Some(d) if d.as_secs() < 86_400 => "Today".to_owned(),
-            Some(d) if d.as_secs() < 2 * 86_400 => "Yesterday".to_owned(),
-            Some(d) if d.as_secs() < 7 * 86_400 => "This Week".to_owned(),
-            Some(d) if d.as_secs() < 30 * 86_400 => "This Month".to_owned(),
-            _ => "Older".to_owned(),
+        GroupBy::Date => match entry.modified {
+            Some(m) if m > now => {
+                let m_day = chrono::DateTime::<chrono::Local>::from(m).date_naive();
+                let now_day = chrono::DateTime::<chrono::Local>::from(now).date_naive();
+                if m_day == now_day {
+                    "Today".to_owned()
+                } else {
+                    "Future".to_owned()
+                }
+            }
+            Some(m) => match now.duration_since(m).ok() {
+                Some(d) if d.as_secs() < 86_400 => "Today".to_owned(),
+                Some(d) if d.as_secs() < 2 * 86_400 => "Yesterday".to_owned(),
+                Some(d) if d.as_secs() < 7 * 86_400 => "This Week".to_owned(),
+                Some(d) if d.as_secs() < 30 * 86_400 => "This Month".to_owned(),
+                _ => "Older".to_owned(),
+            },
+            None => "Older".to_owned(),
         },
         GroupBy::Size => {
             if entry.is_dir {
@@ -30956,7 +31844,9 @@ impl NautixApp {
 
 fn expand_tilde(input: &str) -> PathBuf {
     let trimmed = input.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/")
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
         && let Some(home) = dirs::home_dir()
     {
         return home.join(rest);
@@ -31229,6 +32119,7 @@ mod tests {
             preview_checksum_scroll_into_view: false,
             thumb_worker,
             thumbs: HashMap::new(),
+            folder_thumb_paths: HashSet::new(),
             scroll_to_selection: false,
             ctrl_wheel_accum: 0.0,
             templates_cache: None,
@@ -32501,6 +33392,7 @@ mod tests {
             results: Vec::new(),
             content_results: Vec::new(),
             searched: false,
+            truncated: false,
             loading: false,
             search_gen: 0,
             focus_next: false,
@@ -35189,6 +36081,7 @@ mod tests {
         }
         app.push_undo(UndoAction::Trashed {
             records: vec![(None, amb.clone())],
+            meta: HashMap::new(),
         });
         app.undo_last();
         assert!(
@@ -35770,6 +36663,7 @@ mod tests {
                             &tag_store,
                             None,
                             None,
+                            &[],
                             &pal,
                             &[],
                             &shortcuts,
@@ -40252,9 +41146,7 @@ mod tests {
 
     #[test]
     fn multi_select_open_launches_all_selected_folders_and_preserves_order() {
-        let root = std::env::temp_dir().join(format!("nautix-multi-open-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+        let root = make_app_test_dir("multi-open");
         let dir_a = root.join("Alpha");
         let dir_b = root.join("Beta");
         let f1 = root.join("中文.txt");
@@ -40297,5 +41189,409 @@ mod tests {
         assert!(ordered_files.iter().any(|e| e.path == f2));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2_cmd_drawer_and_filter_bar_ignore_keys_while_blocking_modal_open() {
+        let root = make_app_test_dir("wave2-chrome-modal");
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, root.clone());
+        app.show_cmd_drawer = true;
+        app.cmd_drawer_focus_next = true;
+        app.cmd_drawer_input = "echo SHOULD_NOT_RUN".to_owned();
+        app.tab_mut().filter_bar_open = true;
+        app.tab_mut().filter = "keep".to_owned();
+        app.focus_filter_next = true;
+        run_frame(&ctx, &mut app, 1100.0, 720.0);
+
+        // Open a blocking modal; chrome text inputs must ignore Enter/Escape and keep state.
+        app.push_modal(Modal::NewFolder {
+            name: String::new(),
+            focus_next: false,
+        });
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 720.0),
+            )),
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.render_app_ui(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.cmd_drawer_output.is_empty() && !app.cmd_runner.is_running(),
+            "Command drawer must not execute Enter while a blocking modal is open"
+        );
+        assert!(
+            app.tab().filter_bar_open && app.tab().filter == "keep",
+            "Filter bar must not close on Escape while a blocking modal is open"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2_unfocused_command_palette_does_not_hijack_keys() {
+        let root = make_app_test_dir("wave2-unfocused-palette");
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, root.clone());
+        let pal_id = app.open_floating(FloatingKind::CommandPalette {
+            query: String::new(),
+            selected_idx: 0,
+            focus_next: false,
+        });
+        run_frame(&ctx, &mut app, 1100.0, 720.0);
+        // Simulate clicking back to the main window (unfocusing CommandPalette while it stays open).
+        app.active_floating_window = None;
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 720.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.render_app_ui(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.floating_windows.iter().any(|w| w.id == pal_id),
+            "Unfocused CommandPalette must stay open and ignore Enter"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2_apply_tag_filter_bumps_dir_gen_and_clears_caches() {
+        let root = make_app_test_dir("wave2-tag-filter");
+        let tagged_file = root.join("tagged.txt");
+        fs::write(&tagged_file, "tag me").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, root.clone());
+        app.tag_store.toggle_tag(&tagged_file, "Work", TagColor::Blue);
+        run_frame(&ctx, &mut app, 1100.0, 720.0);
+
+        let prev_gen = app.tab().dir_gen;
+        app.apply_tag_filter(Some("Work".to_owned()));
+
+        assert!(app.tab().dir_gen > prev_gen, "dir_gen must bump on tag filter");
+        assert!(
+            app.tab().cached_list_rows.is_none(),
+            "cached_list_rows must clear on tag filter"
+        );
+        assert_eq!(app.tab().unfiltered_count, 1);
+        assert_eq!(app.tab().entries.len(), 1);
+        assert_eq!(app.tab().all_entries.len(), 1);
+        assert!(app.tab().expanded_dirs.is_empty());
+        assert!(app.tab().sel_summary_cache.is_none());
+        assert!(app.tab().cached_max_du.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2_collapse_dir_prunes_hidden_descendant_selections() {
+        let root = make_app_test_dir("wave2-collapse-prune");
+        let parent = root.join("folder");
+        let child = parent.join("child.txt");
+        fs::create_dir(&parent).unwrap();
+        fs::write(&child, "inside").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, root.clone());
+
+        app.toggle_dir_expanded(ActivePane::Left, &parent);
+        assert!(app.pane_tab(ActivePane::Left).expanded_dirs.contains(&parent));
+        app.pane_tab_mut(ActivePane::Left).selected.insert(parent.clone());
+        app.pane_tab_mut(ActivePane::Left).selected.insert(child.clone());
+
+        app.toggle_dir_expanded(ActivePane::Left, &parent);
+        let sel = &app.pane_tab(ActivePane::Left).selected;
+        assert!(sel.contains(&parent), "parent folder selection itself must be kept");
+        assert!(
+            !sel.contains(&child),
+            "collapsed descendant selection must be pruned"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2_custom_actions_delete_shifts_editing_idx() {
+        let root = make_app_test_dir("wave2-custom-action-del");
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, root.clone());
+        app.custom_actions = vec![
+            CustomAction {
+                id: "a".to_owned(),
+                name: "Action A".to_owned(),
+                command: "echo a".to_owned(),
+                pattern: "*".to_owned(),
+                on_dirs: true,
+                on_files: true,
+            },
+            CustomAction {
+                id: "b".to_owned(),
+                name: "Action B".to_owned(),
+                command: "echo b".to_owned(),
+                pattern: "*".to_owned(),
+                on_dirs: true,
+                on_files: true,
+            },
+            CustomAction {
+                id: "c".to_owned(),
+                name: "Action C".to_owned(),
+                command: "echo c".to_owned(),
+                pattern: "*".to_owned(),
+                on_dirs: true,
+                on_files: true,
+            },
+        ];
+        app.open_floating(FloatingKind::CustomActions {
+            editing_idx: Some(2),
+            name: "Action C".to_owned(),
+            command: "echo c".to_owned(),
+            pattern: "*".to_owned(),
+            on_dirs: true,
+            on_files: true,
+        });
+        run_frame(&ctx, &mut app, 1100.0, 720.0);
+
+        let mut delete_pos = None;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.render_app_ui(ui),
+        );
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &cs.shape
+                && t.galley.text() == "Delete"
+            {
+                let pos = t.pos + t.galley.rect.center().to_vec2();
+                if delete_pos.is_none_or(|prev: egui::Pos2| pos.y < prev.y) {
+                    delete_pos = Some(pos);
+                }
+            }
+        }
+        let pos = delete_pos.expect("first Delete button must render");
+        for pressed in [true, false] {
+            let mut click_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 720.0),
+                    )),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| app.render_app_ui(ui),
+            );
+            click_out.textures_delta.clear();
+        }
+        let editing = app.floating_windows.iter().find_map(|w| match &w.kind {
+            FloatingKind::CustomActions { editing_idx, .. } => Some(*editing_idx),
+            _ => None,
+        });
+        assert_eq!(editing, Some(Some(1)), "editing_idx must shift from 2 to 1 after deleting index 0");
+        assert_eq!(app.custom_actions.len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2_global_prefs_preserved_under_folder_view_overrides() {
+        let root = make_app_test_dir("wave2-global-prefs");
+        let custom_dir = root.join("custom");
+        fs::create_dir(&custom_dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, root.clone());
+        app.prefs.remember_folder_views = true;
+        app.prefs.show_hidden = false;
+        app.prefs.sort_col = "name".to_owned();
+        app.prefs.sort_order = "asc".to_owned();
+        app.prefs.group_by = "none".to_owned();
+        app.prefs.dirs_first = true;
+        app.prefs.sort_hidden_last = false;
+        app.sync_default_view_props_from_prefs();
+
+        app.folder_views.insert(
+            custom_dir.clone(),
+            FolderViewProps {
+                view_mode: Some("list".to_owned()),
+                sort_col: Some("size".to_owned()),
+                sort_order: Some("desc".to_owned()),
+                show_hidden: Some(true),
+                group_by: Some("type".to_owned()),
+                zoom_percent: None,
+                dirs_first: Some(false),
+                sort_hidden_last: Some(true),
+            },
+        );
+        app.navigate_to(custom_dir, true);
+
+        // Active UI reflects the folder override.
+        assert!(app.show_hidden);
+        assert_eq!(app.sort_col, SortColumn::Size);
+        assert_eq!(app.sort_order, SortOrder::Desc);
+
+        // Serialized global prefs must remain untouched!
+        let saved = app.build_current_prefs();
+        assert!(!saved.show_hidden);
+        assert_eq!(saved.sort_col, "name");
+        assert_eq!(saved.sort_order, "asc");
+        assert_eq!(saved.group_by, "none");
+        assert!(saved.dirs_first);
+        assert!(!saved.sort_hidden_last);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2_trashed_undo_restores_meta_and_redo_renames_meta() {
+        let root = make_app_test_dir("wave2-undo-meta");
+        let trash_root = root.join("Trash");
+        let target = root.join("item");
+        fs::create_dir(&target).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, root.clone());
+
+        app.tag_store.toggle_tag(&target, "KeepMe", TagColor::Green);
+        app.metadata_store.set_sidecar_rating(&target, 8);
+        app.metadata_store.set_sidecar_comment(&target, "important note");
+        app.folder_colors.set(&target, FolderColor::Blue);
+
+        let snap = TrashedMetaSnapshot {
+            tags: app.tag_store.tags_for(&target),
+            rating: app.metadata_store.get_rating(&target),
+            comment: app.metadata_store.get_comment(&target),
+            folder_color: app.folder_colors.get(&target),
+        };
+        let tid = trash_ops::trash_item_in(&target, &trash_root).unwrap();
+        app.tag_store.remove_path(&target);
+        app.metadata_store.remove_path(&target);
+        app.folder_colors.remove_path(&target);
+        let mut meta_map = HashMap::new();
+        meta_map.insert(target.clone(), snap);
+        app.push_undo(UndoAction::Trashed {
+            records: vec![(Some(tid), target.clone())],
+            meta: meta_map,
+        });
+
+        app.undo_last();
+        assert!(target.exists());
+        assert!(app.tag_store.has_tag(&target, "KeepMe"));
+        assert_eq!(app.metadata_store.get_rating(&target), 8);
+        assert_eq!(app.metadata_store.get_comment(&target), "important note");
+        assert_eq!(app.folder_colors.get(&target), Some(FolderColor::Blue));
+
+        // Now rename -> undo -> redo and verify metadata + folder_colors follow the path.
+        let renamed = root.join("item_renamed");
+        fs_ops::rename_no_replace(&target, &renamed).unwrap();
+        app.tag_store.rename_path(&target, &renamed);
+        app.metadata_store.rename_path(&target, &renamed);
+        app.folder_colors.rename_path(&target, &renamed);
+        app.push_undo(UndoAction::Rename {
+            from: target.clone(),
+            to: renamed.clone(),
+        });
+
+        app.undo_last();
+        assert_eq!(app.metadata_store.get_rating(&target), 8);
+        assert_eq!(app.folder_colors.get(&target), Some(FolderColor::Blue));
+
+        app.redo_last();
+        assert!(renamed.exists());
+        assert_eq!(app.metadata_store.get_rating(&renamed), 8);
+        assert_eq!(app.metadata_store.get_comment(&renamed), "important note");
+        assert_eq!(app.folder_colors.get(&renamed), Some(FolderColor::Blue));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2_ctrl_shift_v_and_event_paste_do_not_double_execute() {
+        let root = make_app_test_dir("wave2-paste-dedup");
+        let src = root.join("src.txt");
+        fs::write(&src, "hello").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, root.clone());
+        app.clipboard = Some(Clipboard {
+            mode: ClipboardMode::Copy,
+            paths: vec![src.clone()],
+        });
+
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 720.0),
+            )),
+            events: vec![
+                egui::Event::ModifiersChanged(ctrl_shift),
+                egui::Event::Paste("ignored".to_owned()),
+                egui::Event::Key {
+                    key: egui::Key::V,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl_shift,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.render_app_ui(ui));
+        out.textures_delta.clear();
+
+        // Only the symlink paste should have executed; no transfer job should have started!
+        assert!(
+            app.active_transfer.is_none(),
+            "Event::Paste accompanied by Ctrl+Shift+V must not also trigger file copy paste"
+        );
+        assert!(root.join("src.txt (link)").symlink_metadata().is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2_expand_tilde_handles_forward_and_backslash() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("~/docs/file.txt"), home.join("docs/file.txt"));
+        assert_eq!(expand_tilde(r"~\docs\file.txt"), home.join(r"docs\file.txt"));
     }
 }

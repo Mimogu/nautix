@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(any(unix, windows))]
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 #[cfg(unix)]
@@ -14,6 +16,7 @@ use std::thread;
 use crate::fs_ops;
 
 const PARTIAL_CHUNK_BYTES: usize = 4096;
+const MAX_VISITED_ENTRIES: usize = 500_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DuplicateGroup {
@@ -86,14 +89,14 @@ impl DuplicateWorker {
                     repaint_ctx.request_repaint();
                 }
             })
-            .expect("failed to spawn duplicate finder worker");
+            .ok();
 
         Self {
-            req_tx: Some(req_tx),
+            req_tx: handle.as_ref().map(|_| req_tx),
             res_rx,
             latest_gen,
             active_cancel,
-            handle: Some(handle),
+            handle,
         }
     }
 
@@ -143,6 +146,62 @@ fn is_pseudo_fs_path(path: &Path) -> bool {
         || path.starts_with("/dev/")
 }
 
+#[cfg(unix)]
+fn file_id(_path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path, _meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_ALL: u32 = 0x0001 | 0x0002 | 0x0004;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        _file_attributes: u32,
+        _creation_time: [u32; 2],
+        _last_access_time: [u32; 2],
+        _last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        _file_size_high: u32,
+        _file_size_low: u32,
+        _number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut std::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    // SAFETY: `file` holds a valid open Win32 handle and `info` points to aligned writable storage.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    let file_index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    Some((u64::from(info.volume_serial_number), file_index))
+}
+
 /// 3-stage duplicate file finder:
 /// 1. Group regular non-empty files by exact byte size (skipping symlinks and GVFS/pseudo-FS).
 /// 2. For size buckets with >= 2 files, compute a fast first-4KiB + last-4KiB fingerprint.
@@ -151,6 +210,15 @@ pub fn scan_duplicates_sync(
     root: &Path,
     include_hidden: bool,
     cancel: &AtomicBool,
+) -> DuplicateScanResult {
+    scan_duplicates_sync_with_cap(root, include_hidden, cancel, MAX_VISITED_ENTRIES)
+}
+
+fn scan_duplicates_sync_with_cap(
+    root: &Path,
+    include_hidden: bool,
+    cancel: &AtomicBool,
+    max_visited_entries: usize,
 ) -> DuplicateScanResult {
     if fs_ops::is_gvfs_path(root) || is_pseudo_fs_path(root) {
         return DuplicateScanResult {
@@ -163,20 +231,23 @@ pub fn scan_duplicates_sync(
     }
 
     let mut size_buckets: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    #[cfg(unix)]
-    let mut seen_file_inodes: HashSet<(u64, u64)> = HashSet::new();
-    #[cfg(unix)]
-    let mut seen_dir_inodes: HashSet<(u64, u64)> = HashSet::new();
+    #[cfg(any(unix, windows))]
+    let mut seen_file_ids: HashSet<(u64, u64)> = HashSet::new();
+    #[cfg(any(unix, windows))]
+    let mut seen_dir_ids: HashSet<(u64, u64)> = HashSet::new();
     let mut scanned_files = 0usize;
+    let mut visited = 0usize;
 
-    #[cfg(unix)]
-    if let Ok(root_meta) = fs::metadata(root) {
-        seen_dir_inodes.insert((root_meta.dev(), root_meta.ino()));
+    #[cfg(any(unix, windows))]
+    if let Ok(root_meta) = fs::metadata(root)
+        && let Some(id) = file_id(root, &root_meta)
+    {
+        seen_dir_ids.insert(id);
     }
 
     // Stage 1: walk directory tree and group by byte size.
     let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    'walk: while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return DuplicateScanResult {
                 root: root.to_path_buf(),
@@ -185,6 +256,9 @@ pub fn scan_duplicates_sync(
                 reclaimable_bytes: 0,
                 cancelled: true,
             };
+        }
+        if visited >= max_visited_entries {
+            break 'walk;
         }
         if fs_ops::is_gvfs_path(&dir) || is_pseudo_fs_path(&dir) {
             continue;
@@ -203,6 +277,10 @@ pub fn scan_duplicates_sync(
                     cancelled: true,
                 };
             }
+            if visited >= max_visited_entries {
+                break 'walk;
+            }
+            visited += 1;
             let path = entry.path();
             #[cfg(unix)]
             let (is_git, is_hidden) = {
@@ -234,13 +312,17 @@ pub fn scan_duplicates_sync(
                 continue;
             }
             if meta.is_dir() {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 {
-                    if seen_dir_inodes.insert((meta.dev(), meta.ino())) {
+                    if let Some(id) = file_id(&path, &meta) {
+                        if seen_dir_ids.insert(id) {
+                            stack.push(path);
+                        }
+                    } else {
                         stack.push(path);
                     }
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 {
                     stack.push(path);
                 }
@@ -249,9 +331,11 @@ pub fn scan_duplicates_sync(
                 if len == 0 {
                     continue;
                 }
-                // Hardlinks share the same (dev, ino) and reclaim 0 bytes; never report as duplicates.
-                #[cfg(unix)]
-                if !seen_file_inodes.insert((meta.dev(), meta.ino())) {
+                // Hardlinks share the same (dev/volume, ino/file_index) and reclaim 0 bytes.
+                #[cfg(any(unix, windows))]
+                if let Some(id) = file_id(&path, &meta)
+                    && !seen_file_ids.insert(id)
+                {
                     continue;
                 }
                 scanned_files += 1;
@@ -580,5 +664,17 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn scan_respects_max_visited_entries_cap() {
+        let dir = unique_temp_dir("visited-cap");
+        for i in 0..10 {
+            fs::write(dir.join(format!("f_{i:02}.bin")), vec![0xAAu8; 64]).unwrap();
+        }
+        let res = scan_duplicates_sync_with_cap(&dir, false, &AtomicBool::new(false), 3);
+        assert!(!res.cancelled);
+        assert_eq!(res.scanned_files, 3);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

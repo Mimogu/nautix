@@ -1,15 +1,24 @@
+#[cfg(unix)]
+use std::collections::HashSet;
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::process::Child;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const MAX_MATCHES_PER_FILE: usize = 3;
@@ -137,21 +146,44 @@ enum BoundedReadOutcome {
     Error,
 }
 
+fn build_rg_command(rg_bin: &Path, root: &Path, query: &str, include_hidden: bool) -> Command {
+    let mut cmd = Command::new(rg_bin);
+    cmd.args([
+        "--null",
+        "--no-heading",
+        "--with-filename",
+        "--line-number",
+        "--color=never",
+        "--max-count=3",
+        "--max-columns=400",
+        "--max-columns-preview",
+        "-i",
+        "--fixed-strings",
+    ]);
+    if include_hidden {
+        cmd.arg("--hidden");
+    }
+    cmd.arg("--").arg(query).arg(root);
+    cmd
+}
+
 #[cfg(unix)]
-fn read_bounded_line_nonblocking<R: BufRead>(
+fn read_bounded_until_nonblocking<R: BufRead>(
     reader: &mut R,
     fd: libc::c_int,
+    delim: u8,
     out: &mut Vec<u8>,
     max_bytes: usize,
     cancel: &AtomicBool,
     deadline: Instant,
-) -> BoundedReadOutcome {
+) -> (BoundedReadOutcome, bool) {
     out.clear();
     let mut total_read = 0usize;
+    let mut truncated = false;
 
     loop {
         if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-            return BoundedReadOutcome::CancelledOrTimedOut;
+            return (BoundedReadOutcome::CancelledOrTimedOut, truncated);
         }
 
         let buf = match reader.fill_buf() {
@@ -160,7 +192,7 @@ fn read_bounded_line_nonblocking<R: BufRead>(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let now = Instant::now();
                 if now >= deadline || cancel.load(Ordering::Relaxed) {
-                    return BoundedReadOutcome::CancelledOrTimedOut;
+                    return (BoundedReadOutcome::CancelledOrTimedOut, truncated);
                 }
                 let rem_ms = deadline
                     .saturating_duration_since(now)
@@ -174,35 +206,116 @@ fn read_bounded_line_nonblocking<R: BufRead>(
                 let _ = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
                 continue;
             }
-            Err(_) => return BoundedReadOutcome::Error,
+            Err(_) => return (BoundedReadOutcome::Error, truncated),
         };
 
         if buf.is_empty() {
             return if total_read == 0 {
-                BoundedReadOutcome::Eof
+                (BoundedReadOutcome::Eof, truncated)
             } else {
-                BoundedReadOutcome::Line
+                (BoundedReadOutcome::Line, truncated)
             };
         }
 
-        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
-            let take_len = nl_pos + 1;
-            if out.len() < max_bytes {
-                let allowed = (max_bytes - out.len()).min(take_len);
-                out.extend_from_slice(&buf[..allowed]);
+        if let Some(pos) = buf.iter().position(|&b| b == delim) {
+            if pos > 0 {
+                if out.len() < max_bytes {
+                    let allowed = (max_bytes - out.len()).min(pos);
+                    out.extend_from_slice(&buf[..allowed]);
+                    if allowed < pos {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
             }
-            reader.consume(take_len);
-            return BoundedReadOutcome::Line;
+            reader.consume(pos + 1);
+            return (BoundedReadOutcome::Line, truncated);
         }
 
         let avail = buf.len();
         if out.len() < max_bytes {
             let allowed = (max_bytes - out.len()).min(avail);
             out.extend_from_slice(&buf[..allowed]);
+            if allowed < avail {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
         }
         reader.consume(avail);
         total_read = total_read.saturating_add(avail);
     }
+}
+
+#[cfg(any(windows, test))]
+fn read_bounded_until<R: BufRead>(
+    reader: &mut R,
+    delim: u8,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<(usize, bool)> {
+    out.clear();
+    let mut total_read = 0usize;
+    let mut truncated = false;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok((total_read, truncated));
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == delim) {
+            if pos > 0 {
+                if out.len() < max_bytes {
+                    let allowed = (max_bytes - out.len()).min(pos);
+                    out.extend_from_slice(&buf[..allowed]);
+                    if allowed < pos {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            reader.consume(pos + 1);
+            total_read = total_read.saturating_add(pos + 1);
+            return Ok((total_read, truncated));
+        }
+        let avail = buf.len();
+        if out.len() < max_bytes {
+            let allowed = (max_bytes - out.len()).min(avail);
+            out.extend_from_slice(&buf[..allowed]);
+            if allowed < avail {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+        reader.consume(avail);
+        total_read = total_read.saturating_add(avail);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn read_next_rg_nul_record<R: BufRead>(
+    reader: &mut R,
+    path_buf: &mut Vec<u8>,
+    line_buf: &mut Vec<u8>,
+) -> io::Result<Option<Option<ContentMatch>>> {
+    let (pn, path_truncated) = read_bounded_until(reader, 0, path_buf, MAX_LINE_BYTES)?;
+    if pn == 0 {
+        return Ok(None);
+    }
+    let (ln, _) = read_bounded_until(reader, b'\n', line_buf, MAX_LINE_BYTES)?;
+    if ln == 0 {
+        return Ok(None);
+    }
+    if path_truncated {
+        return Ok(Some(None));
+    }
+    Ok(Some(parse_rg_nul_record(path_buf, line_buf)))
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -251,23 +364,7 @@ fn search_with_rg_bin(
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> Option<Vec<ContentMatch>> {
-    let mut cmd = Command::new(rg_bin);
-    cmd.args([
-        "--null",
-        "--no-heading",
-        "--with-filename",
-        "--line-number",
-        "--color=never",
-        "--max-count=3",
-        "--max-columns=400",
-        "--max-columns-preview",
-        "-i",
-        "--fixed-strings",
-    ]);
-    if include_hidden {
-        cmd.arg("--hidden");
-    }
-    cmd.arg("--").arg(query).arg(root);
+    let mut cmd = build_rg_command(rg_bin, root, query, include_hidden);
     cmd.process_group(0);
 
     let mut child = cmd
@@ -283,28 +380,46 @@ fn search_with_rg_bin(
     let mut guard = ChildProcessGroupGuard::new(child);
 
     let mut reader = BufReader::new(stdout);
-    let mut raw_line = Vec::with_capacity(512);
+    let mut path_buf = Vec::with_capacity(256);
+    let mut line_buf = Vec::with_capacity(512);
     let mut results = Vec::new();
     let deadline = Instant::now() + timeout;
     let mut stop_early = false;
 
     loop {
-        match read_bounded_line_nonblocking(
+        // Two-phase NUL-safe framing: read raw path bytes up to `\0` first (preserving `\n`
+        // inside filenames), then read `<line_number>:<snippet>` up to `\n`.
+        let (path_outcome, path_truncated) = read_bounded_until_nonblocking(
             &mut reader,
             stdout_fd,
-            &mut raw_line,
+            0,
+            &mut path_buf,
             MAX_LINE_BYTES,
             cancel,
             deadline,
-        ) {
+        );
+        match path_outcome {
+            BoundedReadOutcome::Line => {}
+            BoundedReadOutcome::Eof => break,
+            BoundedReadOutcome::CancelledOrTimedOut | BoundedReadOutcome::Error => {
+                stop_early = true;
+                break;
+            }
+        }
+        let (line_outcome, _) = read_bounded_until_nonblocking(
+            &mut reader,
+            stdout_fd,
+            b'\n',
+            &mut line_buf,
+            MAX_LINE_BYTES,
+            cancel,
+            deadline,
+        );
+        match line_outcome {
             BoundedReadOutcome::Line => {
-                if raw_line.last() == Some(&b'\n') {
-                    raw_line.pop();
-                }
-                if raw_line.last() == Some(&b'\r') {
-                    raw_line.pop();
-                }
-                if let Some(m) = parse_rg_nul_line(&raw_line) {
+                if !path_truncated
+                    && let Some(m) = parse_rg_nul_record(&path_buf, &line_buf)
+                {
                     results.push(m);
                     if results.len() >= max_results {
                         stop_early = true;
@@ -313,11 +428,7 @@ fn search_with_rg_bin(
                 }
             }
             BoundedReadOutcome::Eof => break,
-            BoundedReadOutcome::CancelledOrTimedOut => {
-                stop_early = true;
-                break;
-            }
-            BoundedReadOutcome::Error => {
+            BoundedReadOutcome::CancelledOrTimedOut | BoundedReadOutcome::Error => {
                 stop_early = true;
                 break;
             }
@@ -338,20 +449,21 @@ fn search_with_rg_bin(
     Some(results)
 }
 
-fn parse_rg_nul_line(raw: &[u8]) -> Option<ContentMatch> {
-    // Format from `rg --null --with-filename --line-number`:
-    // "<raw-path-bytes>\0<line_number>:<snippet>"
-    let nul_idx = raw.iter().position(|&b| b == 0)?;
-    if nul_idx == 0 {
+fn parse_rg_nul_record(path_bytes: &[u8], mut line_rest: &[u8]) -> Option<ContentMatch> {
+    if path_bytes.is_empty() {
         return None;
     }
-    let path_bytes = &raw[..nul_idx];
-    let rest = &raw[nul_idx + 1..];
-    let colon_idx = rest.iter().position(|&b| b == b':')?;
+    if line_rest.last() == Some(&b'\n') {
+        line_rest = &line_rest[..line_rest.len() - 1];
+    }
+    if line_rest.last() == Some(&b'\r') {
+        line_rest = &line_rest[..line_rest.len() - 1];
+    }
+    let colon_idx = line_rest.iter().position(|&b| b == b':')?;
     if colon_idx == 0 {
         return None;
     }
-    let line_num_bytes = &rest[..colon_idx];
+    let line_num_bytes = &line_rest[..colon_idx];
     if !line_num_bytes.iter().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -360,13 +472,19 @@ fn parse_rg_nul_line(raw: &[u8]) -> Option<ContentMatch> {
     let path = PathBuf::from(OsStr::from_bytes(path_bytes));
     #[cfg(not(unix))]
     let path = PathBuf::from(String::from_utf8_lossy(path_bytes).into_owned());
-    let snippet_raw = String::from_utf8_lossy(&rest[colon_idx + 1..]);
+    let snippet_raw = String::from_utf8_lossy(&line_rest[colon_idx + 1..]);
     let snippet = clean_snippet(&snippet_raw);
     Some(ContentMatch {
         path,
         line_number,
         snippet,
     })
+}
+
+#[cfg(all(test, unix))]
+fn parse_rg_nul_line(raw: &[u8]) -> Option<ContentMatch> {
+    let nul_idx = raw.iter().position(|&b| b == 0)?;
+    parse_rg_nul_record(&raw[..nul_idx], &raw[nul_idx + 1..])
 }
 
 fn is_pseudo_fs_path(path: &Path) -> bool {
@@ -399,6 +517,13 @@ fn search_file_contents_fallback_with_cancel(
         return results;
     }
 
+    #[cfg(unix)]
+    let mut seen_dir_inodes: HashSet<(u64, u64)> = HashSet::new();
+    #[cfg(unix)]
+    if let Ok(root_meta) = std::fs::metadata(root) {
+        seen_dir_inodes.insert((root_meta.dev(), root_meta.ino()));
+    }
+
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
@@ -414,7 +539,20 @@ fn search_file_contents_fallback_with_cancel(
         let Ok(read_dir) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in read_dir {
+            if cancel.load(Ordering::Relaxed)
+                || visited.saturating_add(entries.len()) >= FALLBACK_MAX_VISITED_ENTRIES
+            {
+                break;
+            }
+            if let Ok(e) = entry {
+                entries.push(e.path());
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         entries.sort();
 
         for path in entries {
@@ -455,6 +593,10 @@ fn search_file_contents_fallback_with_cancel(
                 continue;
             }
             if meta.is_dir() {
+                #[cfg(unix)]
+                if !seen_dir_inodes.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
                 stack.push(path);
             } else if meta.is_file() && meta.len() <= FALLBACK_MAX_FILE_BYTES {
                 search_single_file(&path, &needle, max_results, cancel, &mut results);
@@ -544,7 +686,83 @@ fn clean_snippet(raw: &str) -> String {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn search_with_rg_bin(
+    rg_bin: &Path,
+    root: &Path,
+    query: &str,
+    include_hidden: bool,
+    max_results: usize,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Option<Vec<ContentMatch>> {
+    use std::os::windows::process::CommandExt;
+
+    let mut cmd = build_rg_command(rg_bin, root, query, include_hidden);
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+
+    let (tx, rx) = mpsc::sync_channel::<ContentMatch>(max_results.clamp(1, 1024));
+    let _reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut path_buf = Vec::with_capacity(256);
+        let mut line_buf = Vec::with_capacity(512);
+        while let Ok(Some(maybe_match)) =
+            read_next_rg_nul_record(&mut reader, &mut path_buf, &mut line_buf)
+        {
+            if let Some(m) = maybe_match
+                && tx.send(m).is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let mut results = Vec::new();
+    let deadline = Instant::now() + timeout;
+    let mut eof = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(m) => {
+                results.push(m);
+                if results.len() >= max_results {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                eof = true;
+                break;
+            }
+        }
+    }
+
+    drop(rx);
+    if !eof {
+        let _ = child.kill();
+        let _ = child.wait();
+        if cancel.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
+        return Some(results);
+    }
+
+    let _ = child.wait();
+    Some(results)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn search_with_rg_bin(
     _rg_bin: &Path,
     _root: &Path,
@@ -780,6 +998,46 @@ mod tests {
             "cancelled rg must be killed promptly, elapsed: {:?}",
             started.elapsed()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rg_nul_framing_preserves_newlines_inside_filenames() {
+        let stream = b"dir/line1\nline2.txt\x0012:needle inside\nother.txt\x003:second hit\n";
+        let mut reader = BufReader::new(Cursor::new(&stream[..]));
+        let mut path_buf = Vec::new();
+        let mut line_buf = Vec::new();
+
+        let first = read_next_rg_nul_record(&mut reader, &mut path_buf, &mut line_buf)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.path, PathBuf::from("dir/line1\nline2.txt"));
+        assert_eq!(first.line_number, 12);
+        assert_eq!(first.snippet, "needle inside");
+
+        let second = read_next_rg_nul_record(&mut reader, &mut path_buf, &mut line_buf)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.path, PathBuf::from("other.txt"));
+        assert_eq!(second.line_number, 3);
+        assert_eq!(second.snippet, "second hit");
+
+        assert!(
+            read_next_rg_nul_record(&mut reader, &mut path_buf, &mut line_buf)
+                .unwrap()
+                .is_none()
+        );
+
+        let dir = unique_temp_dir("rg-newline-name");
+        let nl_file = dir.join("has\nnewline.txt");
+        std::fs::write(&nl_file, "alpha\nunique_nl_token\n").unwrap();
+        let hits = search_file_contents(&dir, "unique_nl_token", false, 10);
+        assert_eq!(hits.len(), 1, "newline filename must match cleanly: {hits:?}");
+        assert_eq!(hits[0].path, nl_file);
+        assert_eq!(hits[0].line_number, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

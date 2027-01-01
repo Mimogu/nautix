@@ -2,6 +2,24 @@
 
 Test only in a fresh disposable directory and isolated user profile. Names below are relative to that directory. Keep the existing data set for inspection after a failure. These are release criteria, not promises about the current binary.
 
+## Full-app security, cross-platform & Issue #3 hardening · 01 January 2027 (v0.1.3)
+
+Environment: Linux, isolated temporary `HOME`, `TMPDIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR` (isolated outside `dbus-run-session`, `WAYLAND_DISPLAY` unset), plus pure-X11 `Xvfb` visual verification (`1280×800`, `LIBGL_ALWAYS_SOFTWARE=1`, no DRI3/Vulkan) and Windows CI + WinApps VM verification.
+
+Commands and results:
+- `rg -n 'allow\(dead_code\)' src/`: **0 matches**.
+- `cargo clippy --offline --locked --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+- `RUSTFLAGS="-D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code" cargo check --offline --locked --all-targets`: **0 warnings, 0 errors**.
+- Isolated test suite (`dbus-run-session -- cargo test --offline --locked -- --test-threads=4`): **503 passed, 0 failed, 0 ignored** (+65 new regression tests).
+- `ldd target/debug/nautix`: hard-links only `libc`, `libm`, `libgcc_s` (zero hard-linked X11/Wayland).
+- Pure X11 `Xvfb` live render (`Adaptive` theme + CJK/Arabic/Korean/Emoji/leading-`-` filenames): visually verified crisp via `glow` OpenGL fallback.
+
+Key P0/P1/P2 fixes verified:
+- **Archive & extraction hardening (`src/archives.rs`)**: Single-open `O_NOFOLLOW` private `0700` snapshot used for both validation and extraction (closes TOCTOU swap); multi-hop symlink chain resolver (`d/a -> ..` + `d/b -> a/../../outside` rejected); Windows drive-prefix (`C:\`, `C:rel`) & NTFS ADS (`:`) rejection; ASCII control-char rejection; fail-closed `zipinfo`/`7z`/`unrar` parsers & duplicate ZIP member check; random-suffix `0700` staging dirs + atomic `rename_no_replace` archive creation; `-p-` / `-n` / `C.UTF-8` locale / shell-quoted `tar -I`.
+- **FS safety, durability & non-UTF-8 (`src/fs_ops.rs`, `src/transfer.rs`, `src/trash_ops.rs`, `src/places.rs`, `src/metadata.rs`, `src/image_tools.rs`)**: Real Windows `(volume_serial, file_index)` file IDs, `CreateFileW` `open_nosymlink`/`fd_matches_expected`, `MoveFileExW` `rename_no_replace` + same-file case-only rename; `copy_recursive` `sync_all` + checked `close(2)` + size check before cross-device source deletion; `atomic_write_file` preserving `0600` mode, symlinked dotfiles, and parent-dir `fsync`; lossless non-UTF-8 round-trips in Trash/Restore, `places.ini`, `MetadataStore`, `FolderColorStore`, `duplicate_item`, and `build_terminal_argv`; `image_tools` atomic `rename_no_replace` + `sync_all`.
+- **Windows native APIs (`src/fs_ops.rs`, `src/drives.rs`, `src/sys_caps.rs`, `src/cmd_drawer.rs`, `src/theme.rs`, `src/main.rs`, `src/git_status.rs`, `packaging/windows/nautix.iss`)**: Replaced PowerShell clipboard with native Win32 `CF_HDROP`/`CF_UNICODETEXT`/`PNG` (eliminates Unicode-quote injection & OEM mojibake); `GetLogicalDrives`/`GetDriveTypeW`/`GetVolumeInformationW`/`GetDiskFreeSpaceExW`/eject; `PATHEXT` capability scanning + `tar.exe` -> `bsdtar` detection; Job Object process-tree kill in `cmd_drawer` & `run_command_*_with_timeout`; `ColorizationColor` ARGB fix + Windows font dirs; UNC `file://` decoding; verbatim `\\?\` normalization in `git_status`/`thumbs`/`preview`; `nautix.iss` `"%V."` drive-root fix.
+- **UI, terminal, search & Open With (`src/app.rs`, `src/terminal_panel.rs`, `src/open_with.rs`, `src/custom_actions.rs`, `src/remote.rs`, `src/dir_loader.rs`)**: DEC `?2004` bracketed paste + `fish` `\` sync escaping; blocking-dialog/popup guards on Command Drawer, Filter Bar, and unfocused Command Palette; global prefs isolation under `remember_folder_views`; Undo/Redo metadata/tag/folder-color snapshots & partial-failure preservation; `.desktop` 1 MiB cap, symlink-dir skip, multi-file `%f`/`%u` & composite `%F`/`%U`; `/proc`/`/sys`/`/dev` skip + search truncation indicator; `remote.rs` bare-host `@`-in-path routing & multi-byte UTF-8 whitespace panic fix; `theme.rs` `parse_hex_color` ASCII guard & cheap wallpaper fingerprint cache.
+
 ## Nautix rebrand, dynamic capabilities, folder Merge, per-folder zoom & visual polish · 01 January 2027
 
 Environment: Linux, isolated temporary `HOME`, `TMPDIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` (`mktemp -d` + `EXIT` trap; `CARGO_HOME`/`RUSTUP_HOME` pointed at local offline cache).

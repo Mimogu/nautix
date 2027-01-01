@@ -2,7 +2,7 @@
 
 **01 Jan 2027 · Nautix rebrand, zero-data-loss config migration, dynamic Linux `SystemCapabilities` UI, non-destructive folder `Merge`, toggleable `per_folder_zoom`, and full visual/layout/typography polish verified (headless), pending live Wayland sign-off.** [Behavior matrix](docs/FEATURE_MATRIX.md) · [Controls inventory](docs/CONTROLS.md) · [Safety & verification log](docs/SAFETY.md)
 
-**Verification status (01 Jan 2027):** Isolated test suite (`432 passed, 0 failed, 0 ignored` in disposable `HOME`/`TMPDIR`/`XDG_*`), `cargo clippy --offline --locked --all-targets -- -D warnings` (`0 warnings`), and strict dead-code/unused checks (`RUSTFLAGS="-D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code" cargo check --offline --locked --bin nautix` and `--all-targets`, `0 warnings`, `0` `#[allow(dead_code)]`) all pass. Live Wayland desktop integration checks remain open before public release.
+**Verification status (01 Jan 2027, v0.1.3):** Isolated test suite (`503 passed, 0 failed, 0 ignored` in disposable `HOME`/`TMPDIR`/`XDG_*`/`XDG_RUNTIME_DIR` with `WAYLAND_DISPLAY` unset), `cargo clippy --offline --locked --all-targets -- -D warnings` (`0 warnings`), strict dead-code/unused checks (`0 warnings`, `0` `#[allow(dead_code)]`), and pure-X11 `Xvfb` (`glow` fallback, `Adaptive` theme, CJK/Arabic/Korean/Emoji) all pass. Live Wayland desktop integration checks remain open.
 
 ## Work in order
 

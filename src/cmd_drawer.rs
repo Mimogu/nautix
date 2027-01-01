@@ -1,5 +1,6 @@
 #[cfg(unix)]
-use std::io::{self, Read};
+use std::io;
+use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
@@ -55,10 +56,155 @@ struct CmdJob {
     cancel: Arc<AtomicBool>,
 }
 
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(
+            lp_job_attributes: *mut c_void,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_info_class: u32,
+            lp_job_object_info: *const c_void,
+            cb_job_object_info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(
+            h_job: *mut c_void,
+            h_process: *mut c_void,
+        ) -> i32;
+        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(super) struct WinJobObject(*mut c_void);
+
+    // SAFETY: Windows kernel job object handles are process-global and thread-safe
+    // for `TerminateJobObject` and `CloseHandle`.
+    unsafe impl Send for WinJobObject {}
+    unsafe impl Sync for WinJobObject {}
+
+    impl WinJobObject {
+        pub(super) fn new() -> Option<Self> {
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(Self(handle))
+        }
+
+        pub(super) fn assign(&self, process_handle: *mut c_void) -> bool {
+            if process_handle.is_null() {
+                return false;
+            }
+            unsafe { AssignProcessToJobObject(self.0, process_handle) != 0 }
+        }
+
+        pub(super) fn terminate(&self) {
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for WinJobObject {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn format_windows_cmd_arg(trimmed: &str) -> String {
+    format!("/S /C \"{trimmed}\"")
+}
+
+#[cfg(windows)]
+fn resolve_windows_comspec() -> PathBuf {
+    std::env::var_os("ComSpec")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+}
+
+fn clear_active_pgid(guard: &mut ActiveJobState, pid: u32) {
+    if guard.pgid == Some(pid) {
+        guard.pgid = None;
+        #[cfg(windows)]
+        {
+            guard.win_job = None;
+        }
+    }
+}
+
 #[derive(Default)]
 struct ActiveJobState {
     job_id: u64,
     pgid: Option<u32>,
+    #[cfg(windows)]
+    win_job: Option<Arc<win_job::WinJobObject>>,
     cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -69,6 +215,7 @@ pub struct CmdRunner {
     latest_job_id: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    startup_error: Mutex<Option<String>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -100,7 +247,7 @@ impl CmdRunner {
         let run_ref = Arc::clone(&running);
         let shutdown_ref = Arc::clone(&shutdown);
 
-        let handle = thread::Builder::new()
+        let (handle, cmd_tx, startup_error) = match thread::Builder::new()
             .name("nautix-cmd-drawer".to_owned())
             .spawn(move || {
                 while let Ok(mut job) = cmd_rx.recv() {
@@ -325,11 +472,10 @@ impl CmdRunner {
                             drop(stderr);
 
                             // Clear PGID BEFORE reaping `child.wait()` so the OS cannot recycle
-                            // `pid` while `cancel()` still holds it.
-                            if let Ok(mut guard) = active_ref.lock()
-                                && guard.job_id == job.id
-                            {
-                                guard.pgid = None;
+                            // `pid` while `cancel()` still holds it. Match on `guard.pgid == Some(pid)`
+                            // rather than `job_id` so a superseded job never leaves a stale PID behind.
+                            if let Ok(mut guard) = active_ref.lock() {
+                                clear_active_pgid(&mut guard, pid);
                             }
                             let exit_code = child.wait().ok().and_then(|s| s.code());
 
@@ -381,23 +527,29 @@ impl CmdRunner {
                     }
                 }
             })
-            .expect("failed to spawn cmd drawer runner thread");
+        {
+            Ok(h) => (Some(h), Some(cmd_tx), None),
+            Err(e) => (
+                None,
+                None,
+                Some(format!("Failed to start command drawer worker: {e}")),
+            ),
+        };
 
         Self {
-            cmd_tx: Some(cmd_tx),
+            cmd_tx,
             ev_rx: Some(ev_rx),
             active_job,
             latest_job_id,
             running,
             shutdown,
-            handle: Some(handle),
+            startup_error: Mutex::new(startup_error),
+            handle,
         }
     }
 
     #[cfg(not(unix))]
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
-        use std::io::{BufRead, BufReader};
-
         let (cmd_tx, cmd_rx) = mpsc::channel::<CmdJob>();
         let (ev_tx, ev_rx) = mpsc::sync_channel::<(u64, CmdEvent)>(EVENT_CHANNEL_CAP);
         let active_job = Arc::new(Mutex::new(ActiveJobState::default()));
@@ -410,7 +562,7 @@ impl CmdRunner {
         let run_ref = Arc::clone(&running);
         let shutdown_ref = Arc::clone(&shutdown);
 
-        let handle = thread::Builder::new()
+        let (handle, cmd_tx, startup_error) = match thread::Builder::new()
             .name("nautix-cmd-drawer".to_owned())
             .spawn(move || {
                 while let Ok(mut job) = cmd_rx.recv() {
@@ -420,25 +572,48 @@ impl CmdRunner {
                     if shutdown_ref.load(Ordering::SeqCst) {
                         break;
                     }
+                    if job.cancel.load(Ordering::SeqCst)
+                        || latest_ref.load(Ordering::SeqCst) != job.id
+                    {
+                        if latest_ref.load(Ordering::SeqCst) == job.id {
+                            run_ref.store(false, Ordering::SeqCst);
+                            let _ = send_finished_bounded(
+                                &ev_tx,
+                                job.id,
+                                CmdEvent::Finished(None),
+                                &repaint_ctx,
+                                &shutdown_ref,
+                                &latest_ref,
+                            );
+                        }
+                        continue;
+                    }
                     let trimmed = job.command.trim();
-                    if trimmed.is_empty() || job.cancel.load(Ordering::SeqCst) {
+                    if trimmed.is_empty() {
                         if latest_ref.load(Ordering::SeqCst) == job.id {
                             run_ref.store(false, Ordering::SeqCst);
                         }
                         continue;
                     }
                     run_ref.store(true, Ordering::SeqCst);
-                    let mut cmd = Command::new("cmd");
-                    cmd.args(["/C", trimmed])
-                        .current_dir(&job.dir)
+                    #[cfg(windows)]
+                    let mut cmd = {
+                        use std::os::windows::process::CommandExt;
+                        let mut c = Command::new(resolve_windows_comspec());
+                        c.raw_arg(format_windows_cmd_arg(trimmed))
+                            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                        c
+                    };
+                    #[cfg(not(windows))]
+                    let mut cmd = {
+                        let mut c = Command::new("cmd");
+                        c.args(["/C", trimmed]);
+                        c
+                    };
+                    cmd.current_dir(&job.dir)
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-                    }
                     let spawn_res = cmd.spawn();
                     match spawn_res {
                         Err(e) => {
@@ -456,60 +631,114 @@ impl CmdRunner {
                             );
                         }
                         Ok(mut child) => {
-                            if let Ok(mut guard) = active_ref.lock() {
-                                guard.job_id = job.id;
-                                guard.pgid = Some(child.id());
+                            let pid = child.id();
+                            #[cfg(windows)]
+                            let win_job_obj = {
+                                use std::os::windows::io::AsRawHandle;
+                                let job_obj = win_job::WinJobObject::new().map(Arc::new);
+                                if let Some(ref jo) = job_obj {
+                                    let _ = jo.assign(child.as_raw_handle());
+                                }
+                                job_obj
+                            };
+
+                            let aborted_at_spawn = {
+                                if let Ok(mut guard) = active_ref.lock() {
+                                    if job.cancel.load(Ordering::SeqCst)
+                                        || shutdown_ref.load(Ordering::SeqCst)
+                                        || latest_ref.load(Ordering::SeqCst) != job.id
+                                    {
+                                        true
+                                    } else {
+                                        guard.job_id = job.id;
+                                        guard.pgid = Some(pid);
+                                        #[cfg(windows)]
+                                        {
+                                            guard.win_job = win_job_obj.clone();
+                                        }
+                                        false
+                                    }
+                                } else {
+                                    true
+                                }
+                            };
+
+                            if aborted_at_spawn {
+                                #[cfg(windows)]
+                                if let Some(ref jo) = win_job_obj {
+                                    jo.terminate();
+                                }
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                if latest_ref.load(Ordering::SeqCst) == job.id {
+                                    run_ref.store(false, Ordering::SeqCst);
+                                    let _ = send_finished_bounded(
+                                        &ev_tx,
+                                        job.id,
+                                        CmdEvent::Finished(None),
+                                        &repaint_ctx,
+                                        &shutdown_ref,
+                                        &latest_ref,
+                                    );
+                                }
+                                continue;
                             }
-                            let out_handle = child.stdout.take().map(|out| {
+
+                            let out_handle = child.stdout.take().map(|mut out| {
                                 let tx = ev_tx.clone();
                                 let ctx = repaint_ctx.clone();
                                 let cancel = Arc::clone(&job.cancel);
                                 let sd = Arc::clone(&shutdown_ref);
                                 let latest = Arc::clone(&latest_ref);
                                 let jid = job.id;
-                                thread::spawn(move || {
-                                    for line in BufReader::new(out).lines().map_while(Result::ok) {
-                                        if cancel.load(Ordering::Relaxed) || sd.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                        let _ = send_event_bounded(
-                                            &tx,
+                                thread::Builder::new()
+                                    .name("nautix-cmd-out".to_owned())
+                                    .spawn(move || {
+                                        drain_reader_lossy(
+                                            &mut out,
+                                            false,
                                             jid,
-                                            CmdEvent::Line(CmdOutputLine { text: line, is_stderr: false }),
+                                            &tx,
                                             &ctx,
                                             &cancel,
                                             &sd,
                                             &latest,
                                         );
-                                    }
-                                })
+                                    })
+                                    .ok()
                             });
-                            let err_handle = child.stderr.take().map(|err| {
+                            let err_handle = child.stderr.take().map(|mut err| {
                                 let tx = ev_tx.clone();
                                 let ctx = repaint_ctx.clone();
                                 let cancel = Arc::clone(&job.cancel);
                                 let sd = Arc::clone(&shutdown_ref);
                                 let latest = Arc::clone(&latest_ref);
                                 let jid = job.id;
-                                thread::spawn(move || {
-                                    for line in BufReader::new(err).lines().map_while(Result::ok) {
-                                        if cancel.load(Ordering::Relaxed) || sd.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                        let _ = send_event_bounded(
-                                            &tx,
+                                thread::Builder::new()
+                                    .name("nautix-cmd-err".to_owned())
+                                    .spawn(move || {
+                                        drain_reader_lossy(
+                                            &mut err,
+                                            true,
                                             jid,
-                                            CmdEvent::Line(CmdOutputLine { text: line, is_stderr: true }),
+                                            &tx,
                                             &ctx,
                                             &cancel,
                                             &sd,
                                             &latest,
                                         );
-                                    }
-                                })
+                                    })
+                                    .ok()
                             });
                             let code = loop {
-                                if job.cancel.load(Ordering::SeqCst) || shutdown_ref.load(Ordering::SeqCst) {
+                                if job.cancel.load(Ordering::SeqCst)
+                                    || shutdown_ref.load(Ordering::SeqCst)
+                                    || latest_ref.load(Ordering::SeqCst) != job.id
+                                {
+                                    #[cfg(windows)]
+                                    if let Some(ref jo) = win_job_obj {
+                                        jo.terminate();
+                                    }
                                     let _ = child.kill();
                                     let _ = child.wait();
                                     break None;
@@ -520,38 +749,56 @@ impl CmdRunner {
                                     Err(_) => break None,
                                 }
                             };
-                            if let Some(h) = out_handle { let _ = h.join(); }
-                            if let Some(h) = err_handle { let _ = h.join(); }
-                            if let Ok(mut guard) = active_ref.lock()
-                                && guard.job_id == job.id
-                            {
-                                guard.pgid = None;
+                            #[cfg(windows)]
+                            if let Some(ref jo) = win_job_obj {
+                                // Kill any lingering grandchildren holding stdout/stderr handles so
+                                // joining reader threads cannot deadlock Drop or hang `is_running()`.
+                                jo.terminate();
+                            }
+                            if let Ok(mut guard) = active_ref.lock() {
+                                clear_active_pgid(&mut guard, pid);
+                            }
+                            if let Some(Some(h)) = out_handle {
+                                let _ = h.join();
+                            }
+                            if let Some(Some(h)) = err_handle {
+                                let _ = h.join();
                             }
                             if latest_ref.load(Ordering::SeqCst) == job.id {
                                 run_ref.store(false, Ordering::SeqCst);
-                                let _ = send_finished_bounded(
-                                    &ev_tx,
-                                    job.id,
-                                    CmdEvent::Finished(code),
-                                    &repaint_ctx,
-                                    &shutdown_ref,
-                                    &latest_ref,
-                                );
+                                if !shutdown_ref.load(Ordering::SeqCst) {
+                                    let _ = send_finished_bounded(
+                                        &ev_tx,
+                                        job.id,
+                                        CmdEvent::Finished(code),
+                                        &repaint_ctx,
+                                        &shutdown_ref,
+                                        &latest_ref,
+                                    );
+                                }
                             }
                         }
                     }
                 }
             })
-            .expect("failed to spawn command drawer worker");
+        {
+            Ok(h) => (Some(h), Some(cmd_tx), None),
+            Err(e) => (
+                None,
+                None,
+                Some(format!("Failed to start command drawer worker: {e}")),
+            ),
+        };
 
         Self {
-            cmd_tx: Some(cmd_tx),
+            cmd_tx,
             ev_rx: Some(ev_rx),
             active_job,
             latest_job_id,
             running,
             shutdown,
-            handle: Some(handle),
+            startup_error: Mutex::new(startup_error),
+            handle,
         }
     }
 
@@ -559,6 +806,10 @@ impl CmdRunner {
         if command.trim().is_empty() {
             return;
         }
+        let Some(tx) = &self.cmd_tx else {
+            self.running.store(false, Ordering::SeqCst);
+            return;
+        };
         let job_cancel = Arc::new(AtomicBool::new(false));
         let job_id = {
             let mut guard = self
@@ -567,6 +818,10 @@ impl CmdRunner {
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(prev_cancel) = &guard.cancel {
                 prev_cancel.store(true, Ordering::SeqCst);
+            }
+            #[cfg(windows)]
+            if let Some(ref jo) = guard.win_job {
+                jo.terminate();
             }
             if let Some(pid) = guard.pgid {
                 kill_process_group(pid);
@@ -578,20 +833,22 @@ impl CmdRunner {
             next_id
         };
 
-        if let Some(tx) = &self.cmd_tx {
-            let _ = tx.send(CmdJob {
-                id: job_id,
-                dir,
-                command,
-                cancel: job_cancel,
-            });
-        }
+        let _ = tx.send(CmdJob {
+            id: job_id,
+            dir,
+            command,
+            cancel: job_cancel,
+        });
     }
 
     pub fn cancel(&self) {
         if let Ok(guard) = self.active_job.lock() {
             if let Some(cancel) = &guard.cancel {
                 cancel.store(true, Ordering::SeqCst);
+            }
+            #[cfg(windows)]
+            if let Some(ref jo) = guard.win_job {
+                jo.terminate();
             }
             if let Some(pid) = guard.pgid {
                 kill_process_group(pid);
@@ -606,6 +863,11 @@ impl CmdRunner {
     pub fn drain(&self) -> Vec<CmdEvent> {
         let current = self.latest_job_id.load(Ordering::SeqCst);
         let mut out = Vec::new();
+        if let Ok(mut err) = self.startup_error.lock()
+            && let Some(msg) = err.take()
+        {
+            out.push(CmdEvent::Error(msg));
+        }
         if let Some(rx) = &self.ev_rx {
             while let Ok((job_id, ev)) = rx.try_recv() {
                 if job_id == current {
@@ -748,6 +1010,51 @@ impl LineAccumulator {
             self.buf.pop();
         }
         Some(self.take_line())
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+fn drain_reader_lossy<R: Read>(
+    stream: &mut R,
+    is_stderr: bool,
+    job_id: u64,
+    tx: &SyncSender<(u64, CmdEvent)>,
+    ctx: &egui::Context,
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+    latest_job_id: &AtomicU64,
+) {
+    let mut acc = LineAccumulator::new(is_stderr);
+    let mut chunk = [0u8; 8192];
+    let mut lines = Vec::new();
+    loop {
+        if cancel.load(Ordering::Relaxed)
+            || shutdown.load(Ordering::Relaxed)
+            || latest_job_id.load(Ordering::Relaxed) != job_id
+        {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                acc.push_bytes(&chunk[..n], &mut lines);
+                for line in lines.drain(..) {
+                    if !send_event_bounded(tx, job_id, CmdEvent::Line(line), ctx, cancel, shutdown, latest_job_id) {
+                        return;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !cancel.load(Ordering::Relaxed)
+        && !shutdown.load(Ordering::Relaxed)
+        && latest_job_id.load(Ordering::Relaxed) == job_id
+        && let Some(tail) = acc.finish()
+    {
+        let _ = send_event_bounded(tx, job_id, CmdEvent::Line(tail), ctx, cancel, shutdown, latest_job_id);
     }
 }
 
@@ -1147,5 +1454,32 @@ mod tests {
         assert!(lines.iter().any(|l| l.text == "after_ok"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_active_pgid_matches_pid_even_when_job_id_has_advanced() {
+        let mut state = ActiveJobState {
+            job_id: 2,
+            pgid: Some(4242),
+            cancel: None,
+        };
+        clear_active_pgid(&mut state, 9999);
+        assert_eq!(state.pgid, Some(4242));
+        clear_active_pgid(&mut state, 4242);
+        assert_eq!(state.pgid, None);
+    }
+
+    #[test]
+    fn windows_cmd_arg_uses_s_c_outer_quotes_and_line_acc_handles_oem_bytes() {
+        assert_eq!(
+            format_windows_cmd_arg(r#""C:\Program Files\app.exe" "a b""#),
+            r#"/S /C ""C:\Program Files\app.exe" "a b"""#
+        );
+        let mut acc = LineAccumulator::new(false);
+        let mut out = Vec::new();
+        acc.push_bytes(b"OEM\x82\xffline\r\n", &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].text.starts_with("OEM") && out[0].text.ends_with("line"));
+        assert!(out[0].text.contains('\u{FFFD}'));
     }
 }

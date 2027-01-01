@@ -38,20 +38,44 @@ use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 
 fn print_usage() {
     println!("Usage: nautix [OPTIONS] [--] [DIRECTORY|URI]");
     println!();
-    println!("Nautix — lightweight native Linux GUI file manager written in Rust with egui/eframe.");
+    println!(
+        "Nautix — lightweight native Linux & Windows GUI file manager written in Rust with egui/eframe."
+    );
     println!();
     println!("Arguments:");
-    println!("  DIRECTORY|URI    Start directory, file, or remote/device URI (sftp://, smb://, mtp://, ...) (default: $HOME)");
+    println!(
+        "  DIRECTORY|URI    Start directory, file, or remote/device URI (sftp://, smb://, mtp://, ...) (default: home directory)"
+    );
     println!();
     println!("Options:");
     println!("  -h, --help       Print this help and exit");
     println!("  -V, --version    Print version and exit");
+}
+
+fn platform_root_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(drive) = std::env::var_os("SystemDrive")
+            .and_then(|v| v.into_string().ok())
+            .map(|s| s.trim().trim_end_matches(['\\', '/']).to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(format!("{drive}\\"));
+        }
+        PathBuf::from(r"C:\")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/")
+    }
 }
 
 enum CliOutcome {
@@ -91,13 +115,22 @@ fn decode_file_uri_bytes(raw: &[u8]) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_vec(decoded)))
 }
 
-#[cfg(not(unix))]
-fn decode_file_uri_bytes(raw: &[u8]) -> Option<PathBuf> {
-    let rest = if let Some(r) = raw.strip_prefix(b"file://localhost") {
-        r
-    } else {
-        raw.strip_prefix(b"file://")?
-    };
+#[cfg(any(not(unix), test))]
+fn decode_windows_file_uri_bytes(raw: &[u8]) -> Option<String> {
+    let localhost_prefix = b"file://localhost/";
+    let (is_unc, rest) =
+        if raw.len() >= localhost_prefix.len() && raw[..localhost_prefix.len()].eq_ignore_ascii_case(localhost_prefix) {
+            (false, &raw[localhost_prefix.len()..])
+        } else if let Some(r) = raw.strip_prefix(b"file:///") {
+            (false, r)
+        } else {
+            let r = raw.strip_prefix(b"file://")?;
+            if r.is_empty() || r.starts_with(b"/") {
+                return None;
+            }
+            (true, r)
+        };
+
     let mut decoded = Vec::with_capacity(rest.len());
     let mut i = 0usize;
     while i < rest.len() {
@@ -114,16 +147,26 @@ fn decode_file_uri_bytes(raw: &[u8]) -> Option<PathBuf> {
         i += 1;
     }
     let s = String::from_utf8(decoded).ok()?;
-    let trimmed = if s.len() >= 3
-        && s.as_bytes()[0] == b'/'
-        && s.as_bytes()[1].is_ascii_alphabetic()
-        && s.as_bytes()[2] == b':'
-    {
-        &s[1..]
-    } else {
-        s.as_str()
-    };
-    Some(PathBuf::from(trimmed))
+    if s.is_empty() {
+        return None;
+    }
+    let normalized = s.replace('/', "\\");
+    if is_unc {
+        if !s.contains('/') {
+            return None;
+        }
+        return Some(format!("\\\\{normalized}"));
+    }
+    if normalized.starts_with('\\') {
+        // `file:////server/share/dir` -> `\\server\share\dir`
+        return Some(format!("\\{normalized}"));
+    }
+    Some(normalized)
+}
+
+#[cfg(not(unix))]
+fn decode_file_uri_bytes(raw: &[u8]) -> Option<PathBuf> {
+    decode_windows_file_uri_bytes(raw).map(PathBuf::from)
 }
 
 fn resolve_cli_path(arg: &OsStr, cwd: &Path) -> Option<PathBuf> {
@@ -282,8 +325,12 @@ fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
+fn should_fallback_to_glow(primary_renderer: eframe::Renderer, creator_ran: bool) -> bool {
+    primary_renderer != eframe::Renderer::Glow && !creator_ran
+}
+
 fn main() -> eframe::Result {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| platform_root_dir());
     let (outcome, warnings) = parse_cli_args(std::env::args_os().skip(1), &cwd);
     for w in warnings {
         eprintln!("{w}");
@@ -303,7 +350,7 @@ fn main() -> eframe::Result {
             remote_uri,
         } => (start_dir, remote_uri),
     };
-    let fallback_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let fallback_dir = dirs::home_dir().unwrap_or_else(platform_root_dir);
 
     let build_options = |renderer: eframe::Renderer| {
         let mut viewport = egui::ViewportBuilder::default()
@@ -335,39 +382,62 @@ fn main() -> eframe::Result {
     let fallback_dir_fb = fallback_dir.clone();
     let remote_uri_fb = startup_remote_uri.clone();
 
-    let first_res = eframe::run_native(
+    let creator_ran = Arc::new(AtomicBool::new(false));
+    let creator_ran_primary = Arc::clone(&creator_ran);
+
+    let first_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native(
+            "Nautix",
+            build_options(primary_renderer),
+            Box::new(move |cc| {
+                creator_ran_primary.store(true, Ordering::SeqCst);
+                Ok(Box::new(app::NautixApp::new(
+                    cc,
+                    explicit_start_dir,
+                    fallback_dir,
+                    startup_remote_uri,
+                )))
+            }),
+        )
+    }));
+
+    let fallback_reason = match first_res {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(err)) => {
+            if should_fallback_to_glow(primary_renderer, creator_ran.load(Ordering::SeqCst)) {
+                err.to_string()
+            } else {
+                return Err(err);
+            }
+        }
+        Err(payload) => {
+            if should_fallback_to_glow(primary_renderer, creator_ran.load(Ordering::SeqCst)) {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "panic during wgpu initialization".to_owned())
+            } else {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    };
+
+    eprintln!(
+        "nautix: wgpu initialization failed ({fallback_reason}); falling back to OpenGL (glow)"
+    );
+    eframe::run_native(
         "Nautix",
-        build_options(primary_renderer),
+        build_options(eframe::Renderer::Glow),
         Box::new(move |cc| {
             Ok(Box::new(app::NautixApp::new(
                 cc,
-                explicit_start_dir,
-                fallback_dir,
-                startup_remote_uri,
+                start_dir_fb,
+                fallback_dir_fb,
+                remote_uri_fb,
             )))
         }),
-    );
-
-    if let Err(err) = first_res {
-        if primary_renderer != eframe::Renderer::Glow {
-            eprintln!("nautix: wgpu initialization failed ({err}); falling back to OpenGL (glow)");
-            return eframe::run_native(
-                "Nautix",
-                build_options(eframe::Renderer::Glow),
-                Box::new(move |cc| {
-                    Ok(Box::new(app::NautixApp::new(
-                        cc,
-                        start_dir_fb,
-                        fallback_dir_fb,
-                        remote_uri_fb,
-                    )))
-                }),
-            );
-        }
-        return Err(err);
-    }
-
-    Ok(())
+    )
 }
 
 #[cfg(test)]
@@ -518,5 +588,39 @@ mod tests {
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
         assert!(icon.rgba.iter().skip(3).step_by(4).any(|&a| a == 255));
         assert!(icon.rgba.iter().skip(3).step_by(4).any(|&a| a == 0));
+    }
+
+    #[test]
+    fn windows_file_uri_decodes_local_localhost_and_unc_paths() {
+        assert_eq!(
+            decode_windows_file_uri_bytes(b"file:///C:/Users/Alice/My%20Docs").as_deref(),
+            Some(r"C:\Users\Alice\My Docs")
+        );
+        assert_eq!(
+            decode_windows_file_uri_bytes(b"file://localhost/C:/Projects/rust-fm").as_deref(),
+            Some(r"C:\Projects\rust-fm")
+        );
+        assert_eq!(
+            decode_windows_file_uri_bytes(b"file://server/share/My%20Dir").as_deref(),
+            Some(r"\\server\share\My Dir")
+        );
+        assert_eq!(
+            decode_windows_file_uri_bytes(b"file://localhostname/share/dir").as_deref(),
+            Some(r"\\localhostname\share\dir")
+        );
+        assert_eq!(
+            decode_windows_file_uri_bytes(b"file:////nas/media/photos").as_deref(),
+            Some(r"\\nas\media\photos")
+        );
+        assert_eq!(decode_windows_file_uri_bytes(b"file://server"), None);
+        assert_eq!(decode_windows_file_uri_bytes(b"file://"), None);
+    }
+
+    #[test]
+    fn glow_fallback_guard_prevents_double_init() {
+        assert!(should_fallback_to_glow(eframe::Renderer::Wgpu, false));
+        assert!(!should_fallback_to_glow(eframe::Renderer::Wgpu, true));
+        assert!(!should_fallback_to_glow(eframe::Renderer::Glow, false));
+        assert!(!should_fallback_to_glow(eframe::Renderer::Glow, true));
     }
 }

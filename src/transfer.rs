@@ -309,7 +309,7 @@ fn scan_source_bytes(
     let Ok(root_meta) = fs::symlink_metadata(src) else {
         return 0;
     };
-    if root_meta.file_type().is_symlink() {
+    if fs_ops::is_symlink_or_junction(&root_meta) {
         return 0;
     }
     if !root_meta.is_dir() {
@@ -326,10 +326,10 @@ fn scan_source_bytes(
     }
 
     let mut total = 0u64;
-    #[cfg(unix)]
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
-    #[cfg(unix)]
-    visited_dirs.insert((root_meta.dev(), root_meta.ino()));
+    if let Some(root_key) = fs_ops::dir_cycle_key(src, &root_meta) {
+        visited_dirs.insert(root_key);
+    }
     let mut stack = vec![src.to_path_buf()];
     let mut checked = 0usize;
 
@@ -355,16 +355,11 @@ fn scan_source_bytes(
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if fs_ops::is_symlink_or_junction(&meta) {
                 continue;
             }
             if meta.is_dir() {
-                #[cfg(unix)]
-                if visited_dirs.insert((meta.dev(), meta.ino())) {
-                    stack.push(p);
-                }
-                #[cfg(not(unix))]
-                {
+                if fs_ops::dir_cycle_key(&p, &meta).is_none_or(|k| visited_dirs.insert(k)) {
                     stack.push(p);
                 }
             } else {
@@ -504,6 +499,7 @@ fn resolve_conflict_action(
                     policies.sticky_dir_merge = true;
                 } else if res.action != ConflictAction::Cancel {
                     policies.sticky_policy = Some(res.action);
+                    policies.sticky_dir_merge = false;
                 }
             }
             res.action
@@ -547,6 +543,8 @@ fn is_strict_descendant(ancestor: &Path, candidate: &Path) -> bool {
 }
 
 /// Removes an empty directory without ever recursively deleting contents (`SAFE-04`).
+/// Temporarily grants owner write/search bits when `PermissionDenied`, then restores
+/// original parent permissions (and path permissions if removal still fails).
 fn remove_empty_dir(path: &Path) -> io::Result<()> {
     match fs::remove_dir(path) {
         Ok(()) => Ok(()),
@@ -557,20 +555,42 @@ fn remove_empty_dir(path: &Path) -> io::Result<()> {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-                    if let Some(parent) = path.parent()
-                        && let Ok(pm) = fs::symlink_metadata(parent)
+                    let orig_path_mode = fs::symlink_metadata(path)
+                        .ok()
+                        .map(|m| m.permissions().mode() & 0o7777);
+                    let orig_parent_mode = path.parent().and_then(|p| {
+                        fs::symlink_metadata(p)
+                            .ok()
+                            .map(|m| (p, m.permissions().mode() & 0o7777))
+                    });
+                    if let Some(pm) = orig_path_mode
+                        && (pm & 0o700) != 0o700
                     {
-                        let mode = pm.permissions().mode();
-                        if (mode & 0o200) == 0 {
-                            let _ = fs::set_permissions(
-                                parent,
-                                fs::Permissions::from_mode(mode | 0o700),
-                            );
-                        }
+                        let _ = fs::set_permissions(path, fs::Permissions::from_mode(pm | 0o700));
                     }
+                    let mut parent_changed = None;
+                    if let Some((parent, pmode)) = orig_parent_mode
+                        && (pmode & 0o200) == 0
+                        && fs::set_permissions(parent, fs::Permissions::from_mode(pmode | 0o700))
+                            .is_ok()
+                    {
+                        parent_changed = Some((parent, pmode));
+                    }
+                    let rm_res = fs::remove_dir(path);
+                    if let Some((parent, pmode)) = parent_changed {
+                        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(pmode));
+                    }
+                    if rm_res.is_err()
+                        && let Some(pm) = orig_path_mode
+                    {
+                        let _ = fs::set_permissions(path, fs::Permissions::from_mode(pm));
+                    }
+                    rm_res
                 }
-                fs::remove_dir(path)
+                #[cfg(not(unix))]
+                {
+                    fs::remove_dir(path)
+                }
             } else {
                 Err(err)
             }
@@ -599,6 +619,7 @@ fn restore_unmerged_stage(
     orig_src: &Path,
     dst: &Path,
     hooks: TransferHooks,
+    errors: &mut Vec<String>,
 ) {
     if remove_empty_dir(staged).is_ok() {
         return;
@@ -606,12 +627,28 @@ fn restore_unmerged_stage(
     if (hooks.rename_no_replace)(staged, orig_src).is_ok() {
         return;
     }
-    let orig_name = orig_src
+    let orig_name_os = orig_src
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "folder".to_owned());
-    let visible = fs_ops::unique_destination(dst, &format!("{orig_name} (unmerged)"));
-    let _ = (hooks.rename_no_replace)(staged, &visible);
+        .unwrap_or_else(|| std::ffi::OsStr::new("folder"));
+    let mut unmerged_name = orig_name_os.to_os_string();
+    unmerged_name.push(" (unmerged)");
+    let visible = fs_ops::unique_destination_os(dst, &unmerged_name);
+    match (hooks.rename_no_replace)(staged, &visible) {
+        Ok(()) => {
+            errors.push(format!(
+                "Could not restore unmerged folder to {}; preserved at {}",
+                orig_src.display(),
+                visible.display()
+            ));
+        }
+        Err(e) => {
+            errors.push(format!(
+                "Could not restore unmerged folder to {} ({e}); staged contents remain at {}",
+                orig_src.display(),
+                staged.display()
+            ));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -626,6 +663,7 @@ fn merge_dir_recursive(
     skipped: &mut usize,
     errors: &mut Vec<String>,
     partial: &mut PartialDirState,
+    unremoved_move_sources: &mut Vec<UnremovedMoveSource>,
     event_tx: &Sender<WorkerEvent>,
     resolve_rx: &Receiver<ConflictResolution>,
     repaint_ctx: &egui::Context,
@@ -669,7 +707,7 @@ fn merge_dir_recursive(
         Ok(e) => e,
         Err(err) => {
             if let Some((ref staged, ref orig)) = staged_from {
-                restore_unmerged_stage(staged, orig, dst, hooks);
+                restore_unmerged_stage(staged, orig, dst, hooks, errors);
             }
             return Err(err);
         }
@@ -681,6 +719,10 @@ fn merge_dir_recursive(
         let child_src = entry.path();
         let child_name_os = entry.file_name();
         let child_name = child_name_os.to_string_lossy().into_owned();
+        let logical_child_src = match &staged_from {
+            Some((_, orig)) => orig.join(&child_name_os),
+            None => child_src.clone(),
+        };
         let mut child_dst = dst.join(&child_name_os);
 
         if cancel.load(Ordering::Relaxed) {
@@ -688,7 +730,7 @@ fn merge_dir_recursive(
                 partial.cancelled_child = Some(child_dst);
             }
             if let Some((ref staged, ref orig)) = staged_from {
-                restore_unmerged_stage(staged, orig, dst, hooks);
+                restore_unmerged_stage(staged, orig, dst, hooks, errors);
             }
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
         }
@@ -708,17 +750,15 @@ fn merge_dir_recursive(
         if let Ok(dst_meta) = fs::symlink_metadata(&child_dst) {
             let src_meta = fs::symlink_metadata(&child_src).ok();
             let can_overwrite = dst_meta.is_file()
-                && src_meta.as_ref().is_some_and(|m| {
-                    let (sd, si) = meta_dev_ino(m);
-                    let (dd, di) = meta_dev_ino(&dst_meta);
-                    can_overwrite_metadata(op, m.is_file(), sd, si, dst_meta.is_file(), dd, di)
-                });
+                && src_meta
+                    .as_ref()
+                    .is_some_and(|m| can_overwrite_pair(op, &child_src, m, &child_dst, &dst_meta));
             let can_merge = src_meta
                 .as_ref()
                 .is_some_and(|m| can_merge_metadata(&child_src, m, &child_dst, &dst_meta));
 
             let action = resolve_conflict_action(
-                &child_src,
+                &logical_child_src,
                 &child_dst,
                 src_meta.as_ref(),
                 &dst_meta,
@@ -737,7 +777,7 @@ fn merge_dir_recursive(
                         partial.cancelled_child = Some(child_dst);
                     }
                     if let Some((ref staged, ref orig)) = staged_from {
-                        restore_unmerged_stage(staged, orig, dst, hooks);
+                        restore_unmerged_stage(staged, orig, dst, hooks, errors);
                     }
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
                 }
@@ -747,7 +787,7 @@ fn merge_dir_recursive(
                     continue;
                 }
                 ConflictAction::AutoRename => {
-                    child_dst = fs_ops::unique_destination(dst, &child_name);
+                    child_dst = fs_ops::unique_destination_os(dst, &child_name_os);
                 }
                 ConflictAction::Overwrite => {
                     if !can_overwrite {
@@ -784,6 +824,7 @@ fn merge_dir_recursive(
                 skipped,
                 errors,
                 partial,
+                unremoved_move_sources,
                 event_tx,
                 resolve_rx,
                 repaint_ctx,
@@ -803,7 +844,7 @@ fn merge_dir_recursive(
                         && cancel.load(Ordering::Relaxed) =>
                 {
                     if let Some((ref staged, ref orig)) = staged_from {
-                        restore_unmerged_stage(staged, orig, dst, hooks);
+                        restore_unmerged_stage(staged, orig, dst, hooks, errors);
                     }
                     return Err(e);
                 }
@@ -851,19 +892,21 @@ fn merge_dir_recursive(
             Ok(MoveOutcome::Completed) => {
                 result.had_child_success = true;
                 if child_replacement.is_some() {
-                    let logical_src = match &staged_from {
-                        Some((_, orig)) => orig.join(&child_name),
-                        None => child_src,
-                    };
-                    replacements.push((logical_src, child_dst.clone()));
+                    replacements.push((logical_child_src, child_dst.clone()));
                 }
                 partial.completed_children.push(child_dst);
             }
             Ok(MoveOutcome::CopiedSourceNotRemoved(rm_err)) => {
+                let err_str = rm_err.to_string();
                 errors.push(format!(
-                    "{child_name}: Copied to {}, but original source could not be removed ({rm_err}); kept both copies",
+                    "{child_name}: Copied to {}, but original source could not be removed ({err_str}); kept both copies",
                     child_dst.display()
                 ));
+                unremoved_move_sources.push(UnremovedMoveSource {
+                    src: logical_child_src,
+                    dst: child_dst,
+                    error: err_str,
+                });
                 result.had_child_error = true;
             }
             Err(e)
@@ -873,7 +916,7 @@ fn merge_dir_recursive(
                     partial.cancelled_child = Some(child_dst);
                 }
                 if let Some((ref staged, ref orig)) = staged_from {
-                    restore_unmerged_stage(staged, orig, dst, hooks);
+                    restore_unmerged_stage(staged, orig, dst, hooks, errors);
                 }
                 return Err(e);
             }
@@ -888,13 +931,13 @@ fn merge_dir_recursive(
         if !result.had_child_skip && !result.had_child_error {
             if let Err(err) = remove_empty_dir(&effective_src) {
                 if let Some((ref staged, ref orig)) = staged_from {
-                    restore_unmerged_stage(staged, orig, dst, hooks);
+                    restore_unmerged_stage(staged, orig, dst, hooks, errors);
                 }
                 return Err(err);
             }
             result.src_removed = true;
         } else if let Some((ref staged, ref orig)) = staged_from {
-            restore_unmerged_stage(staged, orig, dst, hooks);
+            restore_unmerged_stage(staged, orig, dst, hooks, errors);
         }
     }
 
@@ -965,7 +1008,7 @@ fn run_transfer_with_hooks(
 
         // Same-folder copy always receives a distinct sibling name before conflict handling.
         let mut dst = if op == TransferOp::Copy && is_same_dir {
-            fs_ops::unique_destination(&target_dir, &file_name)
+            fs_ops::unique_destination_os(&target_dir, name)
         } else {
             target_dir.join(name)
         };
@@ -985,11 +1028,9 @@ fn run_transfer_with_hooks(
         if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
             let src_meta = fs::symlink_metadata(src).ok();
             let can_overwrite = dst_meta.is_file()
-                && src_meta.as_ref().is_some_and(|m| {
-                    let (sd, si) = meta_dev_ino(m);
-                    let (dd, di) = meta_dev_ino(&dst_meta);
-                    can_overwrite_metadata(op, m.is_file(), sd, si, dst_meta.is_file(), dd, di)
-                });
+                && src_meta
+                    .as_ref()
+                    .is_some_and(|m| can_overwrite_pair(op, src, m, &dst, &dst_meta));
             let can_merge = src_meta
                 .as_ref()
                 .is_some_and(|m| can_merge_metadata(src, m, &dst, &dst_meta));
@@ -1018,7 +1059,7 @@ fn run_transfer_with_hooks(
                     continue;
                 }
                 ConflictAction::AutoRename => {
-                    dst = fs_ops::unique_destination(&target_dir, &file_name);
+                    dst = fs_ops::unique_destination_os(&target_dir, name);
                 }
                 ConflictAction::Overwrite => {
                     if !can_overwrite {
@@ -1055,6 +1096,7 @@ fn run_transfer_with_hooks(
                 &mut skipped,
                 &mut errors,
                 &mut partial_state,
+                &mut unremoved_move_sources,
                 &event_tx,
                 &resolve_rx,
                 &repaint_ctx,
@@ -1225,20 +1267,40 @@ fn same_directory(src: &Path, target_dir: &Path) -> bool {
     }
 }
 
+fn can_overwrite_pair(
+    op: TransferOp,
+    src: &Path,
+    src_meta: &fs::Metadata,
+    dst: &Path,
+    dst_meta: &fs::Metadata,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = (src, dst);
+        let (sd, si) = meta_dev_ino(src_meta);
+        let (dd, di) = meta_dev_ino(dst_meta);
+        can_overwrite_metadata(op, src_meta.is_file(), sd, si, dst_meta.is_file(), dd, di)
+    }
+    #[cfg(not(unix))]
+    {
+        let (Some((sd, si)), Some((dd, di))) = (path_dev_ino(src), path_dev_ino(dst)) else {
+            return false;
+        };
+        can_overwrite_metadata(op, src_meta.is_file(), sd, si, dst_meta.is_file(), dd, di)
+    }
+}
+
 #[cfg(unix)]
 fn meta_dev_ino(m: &fs::Metadata) -> (u64, u64) {
     (m.dev(), m.ino())
 }
 
-#[cfg(not(unix))]
-fn meta_dev_ino(m: &fs::Metadata) -> (u64, u64) {
-    let mtime = m
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    (mtime, m.len())
+fn path_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    fs_ops::file_id_for_path(path, false)
+}
+
+fn file_dev_ino(file: &File) -> Option<(u64, u64)> {
+    fs_ops::file_id_for_file(file)
 }
 
 // Exchange changes ctime, so only check it before the swap.
@@ -1267,24 +1329,46 @@ fn check_unchanged(path: &Path, expected: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-fn replace_file(
+fn replace_file_with_ids(
     incoming: &Path,
     new: &fs::Metadata,
+    incoming_id: Option<(u64, u64)>,
     dst: &Path,
     old: &fs::Metadata,
+    dst_id: Option<(u64, u64)>,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
-    // Hold `O_NOFOLLOW` fds on both endpoints to verify they still refer to the
-    // approved inodes right before the exchange. This closes the path-substitution
-    // window between conflict checking and the atomic renameat2 exchange.
+    #[cfg(not(windows))]
+    let _ = (incoming_id, dst_id);
+    // Hold `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` handles on both endpoints to verify
+    // they still refer to the approved files right before the exchange.
     let incoming_fd = fs_ops::open_nosymlink(incoming)?;
-    let dst_fd = fs_ops::open_nosymlink(dst)?;
+    let dst_fd = match fs_ops::open_nosymlink(dst) {
+        Ok(fd) => fd,
+        Err(err) => {
+            fs_ops::close_fd(incoming_fd);
+            return Err(err);
+        }
+    };
     let result = (|| {
         if !fs_ops::fd_matches_expected(incoming_fd, new)? {
             return Err(io::Error::other("Incoming file changed before overwrite"));
         }
         if !fs_ops::fd_matches_expected(dst_fd, old)? {
             return Err(io::Error::other("Destination changed; retry the transfer"));
+        }
+        #[cfg(windows)]
+        {
+            if let Some(id) = incoming_id
+                && !fs_ops::fd_matches_file_id(incoming_fd, id)?
+            {
+                return Err(io::Error::other("Incoming file identity changed before overwrite"));
+            }
+            if let Some(id) = dst_id
+                && !fs_ops::fd_matches_file_id(dst_fd, id)?
+            {
+                return Err(io::Error::other("Destination identity changed; retry the transfer"));
+            }
         }
 
         if cancel.load(Ordering::Relaxed) {
@@ -1295,11 +1379,15 @@ fn replace_file(
         // no other process can interleave between removing and inserting entries.
         fs_ops::rename_exchange(incoming, dst)?;
 
-        // Post-exchange, verify the paths hold the expected inodes. If a path was
-        // substituted between fd verification and the exchange, this catches it.
+        // Post-exchange, verify the paths hold the expected inodes/file IDs.
         let current_incoming = fs::symlink_metadata(incoming)?;
         let current_dst = fs::symlink_metadata(dst)?;
-        if !same_version(&current_incoming, old) || !same_version(&current_dst, new) {
+        #[cfg(windows)]
+        let ids_swapped = (incoming_id.is_none() || path_dev_ino(dst) == incoming_id)
+            && (dst_id.is_none() || path_dev_ino(incoming) == dst_id);
+        #[cfg(not(windows))]
+        let ids_swapped = true;
+        if !same_version(&current_incoming, old) || !same_version(&current_dst, new) || !ids_swapped {
             // Roll back: swap again to restore both endpoints.
             let _ = fs_ops::rename_exchange(incoming, dst);
             return Err(io::Error::other("File changed; overwrite rolled back"));
@@ -1311,6 +1399,7 @@ fn replace_file(
     fs_ops::close_fd(dst_fd);
     if result.is_ok() {
         let _ = fs::remove_file(incoming);
+        fs_ops::sync_parent_dir(dst)?;
     }
     result
 }
@@ -1339,7 +1428,6 @@ fn close_file_checked(file: File) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn close_file_checked(file: File) -> io::Result<()> {
-    file.sync_all()?;
     drop(file);
     Ok(())
 }
@@ -1409,7 +1497,7 @@ fn copy_file_chunked_with(
     if !meta.is_file() {
         return Err(io::Error::other("Expected a regular file"));
     }
-    let is_gvfs_dst = fs_ops::is_gvfs_path(dst);
+    let old_id = old.and_then(|_| path_dev_ino(dst));
     // Only publish a replacement after every write has succeeded. Exclusive creation
     // also protects an unoccupied destination that appeared after conflict checking.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1427,17 +1515,12 @@ fn copy_file_chunked_with(
     #[cfg(unix)]
     open_opts.mode(0o600);
     let mut writer = open_opts.open(&output)?;
-    let owned_id = writer.metadata().ok().map(|m| meta_dev_ino(&m));
+    let owned_id = file_dev_ino(&writer);
     let write_res = (|| -> io::Result<u64> {
         let bytes_written =
             stream_contents(src, &mut reader, &mut writer, cancel, bytes_done, on_progress)?;
         if bytes_written != meta.len() || reader.metadata()?.len() != meta.len() {
             return Err(io::Error::other("Source size changed during copy"));
-        }
-        if let Err(err) = (ops.set_permissions)(&writer, meta.permissions())
-            && !fs_ops::is_nonfatal_fs_attr_error(&err)
-        {
-            return Err(err);
         }
         if let Ok(mtime) = meta.modified()
             && let Err(err) = (ops.set_modified)(&writer, mtime)
@@ -1446,8 +1529,12 @@ fn copy_file_chunked_with(
             return Err(err);
         }
         writer.flush()?;
-        if (old.is_some() || is_gvfs_dst)
-            && let Err(err) = (ops.sync_all)(&writer)
+        if let Err(err) = (ops.sync_all)(&writer)
+            && !fs_ops::is_nonfatal_fs_attr_error(&err)
+        {
+            return Err(err);
+        }
+        if let Err(err) = (ops.set_permissions)(&writer, meta.permissions())
             && !fs_ops::is_nonfatal_fs_attr_error(&err)
         {
             return Err(err);
@@ -1467,16 +1554,18 @@ fn copy_file_chunked_with(
         if let Some(old) = old {
             check_unchanged(src, &meta)?;
             let output_meta = fs::symlink_metadata(&output)?;
-            replace_file(&output, &output_meta, dst, old, cancel)?;
-            // `replace_file` exchanged output with dst; output now holds the old content,
+            replace_file_with_ids(&output, &output_meta, owned_id, dst, old, old_id, cancel)?;
+            // `replace_file_with_ids` exchanged output with dst; output now holds the old content,
             // so remove it to complete the replacement.
             let _ = fs::remove_file(&output);
+        } else {
+            fs_ops::sync_parent_dir(dst)?;
         }
         Ok(())
     })();
     if result.is_err()
-        && let (Some(owned), Ok(current)) = (owned_id, fs::symlink_metadata(&output))
-        && owned == meta_dev_ino(&current)
+        && let Some(owned) = owned_id
+        && path_dev_ino(&output) == Some(owned)
     {
         let _ = fs::remove_file(&output);
     }
@@ -1617,13 +1706,21 @@ fn move_chunked_with(
         ));
     }
     let moved = if let Some(old) = old {
+        let src_id = path_dev_ino(src);
+        let dst_id = path_dev_ino(dst);
         let new = fs::symlink_metadata(src)?;
         if !new.is_file() {
             return Err(io::Error::other("Move source changed; retry the transfer"));
         }
-        replace_file(src, &new, dst, old, cancel)
+        replace_file_with_ids(src, &new, src_id, dst, old, dst_id, cancel)
     } else {
-        (hooks.rename_no_replace)(src, dst)
+        (hooks.rename_no_replace)(src, dst).and_then(|()| {
+            fs_ops::sync_parent_dir(dst)?;
+            if src.parent() != dst.parent() {
+                let _ = fs_ops::sync_parent_dir(src);
+            }
+            Ok(())
+        })
     };
     match moved {
         Ok(()) => {
@@ -3235,6 +3332,252 @@ mod tests {
         assert_eq!(fs::read(bar_outer.join("item.txt")).unwrap(), b"bar-item");
         assert_eq!(fs::read(bar_inner.join("item.txt")).unwrap(), b"bar-item");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sticky_policy_clears_sticky_dir_merge() {
+        let base = temp_dir("sticky-clear");
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        fs::create_dir(&src_dir).unwrap();
+        fs::create_dir(&dst_dir).unwrap();
+        let src_meta = fs::metadata(&src_dir).unwrap();
+        let dst_meta = fs::metadata(&dst_dir).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let (rtx, rrx) = mpsc::channel();
+        let mut policies = ConflictPolicies {
+            sticky_policy: None,
+            sticky_dir_merge: true,
+        };
+        // First confirm sticky_dir_merge returns Merge when no override occurred.
+        let a1 = resolve_conflict_action(
+            &src_dir,
+            &dst_dir,
+            Some(&src_meta),
+            &dst_meta,
+            false,
+            true,
+            &mut policies,
+            &tx,
+            &rrx,
+            &egui::Context::default(),
+        );
+        assert_eq!(a1, ConflictAction::Merge);
+
+        // Now reset to prompt once with apply_to_all Skip -> must clear sticky_dir_merge.
+        policies.sticky_dir_merge = false;
+        rtx.send(ConflictResolution {
+            action: ConflictAction::Merge,
+            apply_to_all: true,
+        })
+        .unwrap();
+        let _ = resolve_conflict_action(
+            &src_dir,
+            &dst_dir,
+            Some(&src_meta),
+            &dst_meta,
+            false,
+            true,
+            &mut policies,
+            &tx,
+            &rrx,
+            &egui::Context::default(),
+        );
+        assert!(policies.sticky_dir_merge);
+        // Applying a non-Merge policy to all (e.g. via a file conflict prompt) clears sticky_dir_merge.
+        rtx.send(ConflictResolution {
+            action: ConflictAction::Skip,
+            apply_to_all: true,
+        })
+        .unwrap();
+        let a2 = resolve_conflict_action(
+            &src_dir,
+            &dst_dir,
+            Some(&src_meta),
+            &dst_meta,
+            true,
+            false,
+            &mut policies,
+            &tx,
+            &rrx,
+            &egui::Context::default(),
+        );
+        assert_eq!(a2, ConflictAction::Skip);
+        assert!(!policies.sticky_dir_merge);
+        assert_eq!(policies.sticky_policy, Some(ConflictAction::Skip));
+        drop(rx);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_empty_dir_restores_parent_and_path_permissions() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir("rm-empty-perms");
+        let ro_parent = base.join("ro_parent");
+        let empty_child = ro_parent.join("empty");
+        fs::create_dir_all(&empty_child).unwrap();
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+        remove_empty_dir(&empty_child).unwrap();
+        assert!(!empty_child.exists());
+        assert_eq!(
+            fs::symlink_metadata(&ro_parent).unwrap().permissions().mode() & 0o777,
+            0o555,
+            "parent permissions must be restored after remove_empty_dir succeeds"
+        );
+
+        let nonempty_child = ro_parent.join("nonempty");
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir(&nonempty_child).unwrap();
+        fs::write(nonempty_child.join("keep.txt"), b"x").unwrap();
+        fs::set_permissions(&nonempty_child, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+        assert!(remove_empty_dir(&nonempty_child).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&ro_parent).unwrap().permissions().mode() & 0o777,
+            0o555,
+            "parent permissions must be restored after remove_empty_dir fails"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&nonempty_child).unwrap().permissions().mode() & 0o777,
+            0o555,
+            "child permissions must be restored after remove_empty_dir fails"
+        );
+
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&nonempty_child, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn merge_self_nested_conflict_prompt_shows_logical_src_path() {
+        let base = temp_dir("merge-logical-prompt");
+        let outer = base.join("foo");
+        let inner = outer.join("foo");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(outer.join("dup.txt"), b"outer").unwrap();
+        fs::write(inner.join("dup.txt"), b"inner").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let (rtx, rrx) = mpsc::channel();
+        let inner_clone = inner.clone();
+        let base_clone = base.clone();
+        let worker = thread::spawn(move || {
+            run_transfer_with_hooks(
+                TransferOp::Move,
+                vec![inner_clone],
+                base_clone,
+                Arc::new(AtomicBool::new(false)),
+                tx,
+                rrx,
+                egui::Context::default(),
+                TransferHooks::real(),
+            );
+        });
+
+        let mut saw_child_prompt = false;
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                WorkerEvent::Conflict(prompt) => {
+                    let s = prompt.src.to_string_lossy();
+                    assert!(
+                        !s.contains(".nautix-merge-src-"),
+                        "conflict prompt leaked internal staging path: {s}"
+                    );
+                    if prompt.dst == outer.join("dup.txt") {
+                        assert_eq!(prompt.src, inner.join("dup.txt"));
+                        saw_child_prompt = true;
+                        rtx.send(ConflictResolution {
+                            action: ConflictAction::Skip,
+                            apply_to_all: false,
+                        })
+                        .unwrap();
+                    } else {
+                        rtx.send(ConflictResolution {
+                            action: ConflictAction::Merge,
+                            apply_to_all: false,
+                        })
+                        .unwrap();
+                    }
+                }
+                WorkerEvent::Progress(_) => {}
+                WorkerEvent::Finished { .. } => break,
+            }
+        }
+        worker.join().unwrap();
+        assert!(saw_child_prompt, "expected child conflict prompt");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn merge_exdev_unremoved_child_source_recorded_in_report() {
+        let base = temp_dir("merge-unremoved");
+        let src_dir = base.join("src/proj");
+        let dst_dir = base.join("dst/proj");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let child_src = src_dir.join("file.txt");
+        fs::write(&child_src, b"payload").unwrap();
+
+        fn exdev_rename(_src: &Path, _dst: &Path) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EXDEV))
+        }
+        fn fail_remove(_path: &Path) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let (rtx, rrx) = mpsc::channel();
+        let src_clone = src_dir.clone();
+        let target = base.join("dst");
+        let worker = thread::spawn(move || {
+            run_transfer_with_hooks(
+                TransferOp::Move,
+                vec![src_clone],
+                target,
+                Arc::new(AtomicBool::new(false)),
+                tx,
+                rrx,
+                egui::Context::default(),
+                TransferHooks {
+                    rename_no_replace: exdev_rename,
+                    remove_source: fail_remove,
+                    on_progress: noop_progress,
+                },
+            );
+        });
+
+        let mut report_out = None;
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                WorkerEvent::Conflict(_) => {
+                    rtx.send(ConflictResolution {
+                        action: ConflictAction::Merge,
+                        apply_to_all: false,
+                    })
+                    .unwrap();
+                }
+                WorkerEvent::Progress(_) => {}
+                WorkerEvent::Finished { report, .. } => {
+                    report_out = Some(report);
+                    break;
+                }
+            }
+        }
+        worker.join().unwrap();
+        let report = report_out.expect("expected transfer report");
+        assert_eq!(report.unremoved_move_sources.len(), 1);
+        assert_eq!(report.unremoved_move_sources[0].src, child_src);
+        assert_eq!(report.unremoved_move_sources[0].dst, dst_dir.join("file.txt"));
+        assert!(child_src.exists());
+        assert_eq!(fs::read(dst_dir.join("file.txt")).unwrap(), b"payload");
         let _ = fs::remove_dir_all(&base);
     }
 }

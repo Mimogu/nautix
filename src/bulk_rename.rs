@@ -313,6 +313,101 @@ fn split_words_join(input: &str, sep: char) -> String {
     out
 }
 
+fn error_plan(targets: &[PathBuf], error: String) -> BulkRenamePlan {
+    let rows = targets
+        .iter()
+        .map(|p| {
+            let old = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            RenamePreviewRow {
+                src: p.clone(),
+                new_name: old.clone(),
+                old_name: old,
+                changed: false,
+                conflict: None,
+            }
+        })
+        .collect();
+    BulkRenamePlan {
+        rows,
+        regex_error: Some(error),
+        has_conflicts: true,
+        changed_count: 0,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn validate_windows_filename(name: &str) -> Option<&'static str> {
+    if name.chars().any(|c| {
+        matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) <= 0x1F
+    }) {
+        return Some("Name contains forbidden Windows character");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Some("Name cannot end with '.' or space on Windows");
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let is_dos_reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_dos_reserved {
+        return Some("Name is reserved on Windows");
+    }
+    if name.encode_utf16().count() > 255 {
+        return Some("Name exceeds 255 UTF-16 code units");
+    }
+    None
+}
+
+fn validate_platform_filename(name: &str) -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        validate_windows_filename(name)
+    }
+    #[cfg(not(windows))]
+    {
+        if name.len() > 255 {
+            Some("Name exceeds 255 bytes")
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn path_collision_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+#[cfg(not(windows))]
+fn path_collision_key(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 /// Computes a live preview of all bulk renames with collision & validation checks.
 pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePlan {
     let compiled_regex = if !cfg.find.is_empty() && cfg.use_regex {
@@ -321,30 +416,7 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
             .build()
         {
             Ok(re) => Some(re),
-            Err(err) => {
-                let rows = targets
-                    .iter()
-                    .map(|p| {
-                        let old = p
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        RenamePreviewRow {
-                            src: p.clone(),
-                            new_name: old.clone(),
-                            old_name: old,
-                            changed: false,
-                            conflict: None,
-                        }
-                    })
-                    .collect();
-                return BulkRenamePlan {
-                    rows,
-                    regex_error: Some(err.to_string()),
-                    has_conflicts: true,
-                    changed_count: 0,
-                };
-            }
+            Err(err) => return error_plan(targets, err.to_string()),
         }
     } else {
         None
@@ -352,23 +424,36 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
 
     // Precompile case-insensitive literal finder once per compute_plan instead of per file.
     let compiled_ci_literal = if !cfg.find.is_empty() && !cfg.use_regex && !cfg.case_sensitive {
-        RegexBuilder::new(&regex::escape(&cfg.find))
+        match RegexBuilder::new(&regex::escape(&cfg.find))
             .case_insensitive(true)
             .build()
-            .ok()
+        {
+            Ok(re) => Some(re),
+            Err(err) => return error_plan(targets, format!("Search pattern error: {err}")),
+        }
     } else {
         None
     };
 
-    let src_set: HashSet<PathBuf> = targets.iter().cloned().collect();
+    let src_set: HashSet<_> = targets.iter().map(|p| path_collision_key(p)).collect();
     let mut rows = Vec::with_capacity(targets.len());
-    let mut target_counts: HashMap<PathBuf, usize> = HashMap::new();
+    let mut target_counts: HashMap<_, usize> = HashMap::new();
 
     for (idx, src) in targets.iter().enumerate() {
-        let old_name = src
-            .file_name()
+        let raw_name = src.file_name();
+        let old_name = raw_name
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if raw_name.is_some_and(|n| n.to_str().is_none()) {
+            rows.push(RenamePreviewRow {
+                src: src.clone(),
+                new_name: old_name.clone(),
+                old_name,
+                changed: false,
+                conflict: Some("Non-UTF-8 filename is not supported in bulk rename".to_owned()),
+            });
+            continue;
+        }
         // Use symlink_metadata so a symlink pointing to a directory is NOT treated as a directory.
         let sym_meta = fs::symlink_metadata(src).ok();
         let is_dir = sym_meta.as_ref().is_some_and(|m| m.is_dir());
@@ -455,12 +540,13 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
             conflict = Some("Invalid filename".to_owned());
         } else if new_name.contains('/') || new_name.contains('\0') {
             conflict = Some("Name cannot contain '/' or NUL".to_owned());
-        } else if new_name.len() > 255 {
-            conflict = Some("Name exceeds 255 bytes".to_owned());
+        } else if let Some(err) = validate_platform_filename(&new_name) {
+            conflict = Some(err.to_owned());
         } else if let Some(parent) = src.parent() {
             let dst = parent.join(&new_name);
-            *target_counts.entry(dst.clone()).or_insert(0) += 1;
-            if changed && !src_set.contains(&dst) && (dst.exists() || fs::symlink_metadata(&dst).is_ok()) {
+            let dst_key = path_collision_key(&dst);
+            *target_counts.entry(dst_key.clone()).or_insert(0) += 1;
+            if changed && !src_set.contains(&dst_key) && (dst.exists() || fs::symlink_metadata(&dst).is_ok()) {
                 conflict = Some("Already exists on disk".to_owned());
             }
         }
@@ -479,8 +565,8 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
         if row.conflict.is_none()
             && let Some(parent) = row.src.parent()
         {
-            let dst = parent.join(&row.new_name);
-            if target_counts.get(&dst).copied().unwrap_or(0) > 1 {
+            let dst_key = path_collision_key(&parent.join(&row.new_name));
+            if target_counts.get(&dst_key).copied().unwrap_or(0) > 1 {
                 row.conflict = Some("Duplicate target name".to_owned());
             }
         }
@@ -560,20 +646,21 @@ where
     }
 
     // Validate no destination outside the moving set already exists on disk (prevents silent clobber).
-    let src_set: HashSet<&Path> = pairs
+    let src_set: HashSet<_> = pairs
         .iter()
         .filter(|(s, d)| s != d)
-        .map(|(s, _)| s.as_path())
+        .map(|(s, _)| path_collision_key(s))
         .collect();
-    let mut dst_seen: HashSet<&Path> = HashSet::with_capacity(pairs.len());
+    let mut dst_seen: HashSet<_> = HashSet::with_capacity(pairs.len());
     for (src, dst) in pairs {
         if src == dst {
             continue;
         }
-        if !dst_seen.insert(dst.as_path()) {
+        let dst_key = path_collision_key(dst);
+        if !dst_seen.insert(dst_key.clone()) {
             return Err(format!("Duplicate destination in rename batch: {}", dst.display()));
         }
-        if !src_set.contains(dst.as_path())
+        if !src_set.contains(&dst_key)
             && (dst.exists() || fs::symlink_metadata(dst).is_ok())
         {
             return Err(format!("Destination already exists: {}", dst.display()));
@@ -1003,5 +1090,81 @@ mod tests {
         assert!(!available_pattern_tokens().is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_filename_validation_and_non_utf8_and_ci_literal_error() {
+        for bad in [
+            r"a\b.txt",
+            "a:b.txt",
+            "a*b.txt",
+            "a?b.txt",
+            "a\"b.txt",
+            "a<b.txt",
+            "a>b.txt",
+            "a|b.txt",
+            "a\x01b.txt",
+            "a\x1fb.txt",
+            "foo.",
+            "foo ",
+            "CON",
+            "con.txt",
+            "prn.tar.gz",
+            "AUX",
+            "nul.log",
+            "COM1",
+            "com9.txt",
+            "LPT1",
+            "lpt9.dat",
+        ] {
+            assert!(
+                validate_windows_filename(bad).is_some(),
+                "expected Windows filename rejection for {bad:?}"
+            );
+        }
+        assert!(validate_windows_filename("normal_file.txt").is_none());
+        // 130 emoji = 260 UTF-16 code units (> 255), whereas 120 emoji = 240 UTF-16 units (<= 255)
+        // even though 120 emoji is 480 UTF-8 bytes!
+        let emoji_ok = "😀".repeat(120);
+        let emoji_too_long = "😀".repeat(130);
+        assert!(validate_windows_filename(&emoji_ok).is_none());
+        assert!(validate_windows_filename(&emoji_too_long).is_some());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let dir = temp_dir("non-utf8-conflict");
+            let raw = dir.join(OsStr::from_bytes(b"bad_\xff_name.txt"));
+            fs::write(&raw, b"data").unwrap();
+            let cfg = BulkRenameConfig {
+                prefix: "p_".to_owned(),
+                ..Default::default()
+            };
+            let plan = compute_plan(std::slice::from_ref(&raw), &cfg);
+            assert!(plan.has_conflicts);
+            assert!(!plan.rows[0].changed);
+            assert!(
+                plan.rows[0]
+                    .conflict
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Non-UTF-8"))
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case-insensitive literal search exceeding regex compile limit surfaces error instead of silent no-op.
+        let sample = vec![PathBuf::from("/tmp/sample.txt")];
+        let huge_find = "ab".repeat(600_000);
+        let huge_cfg = BulkRenameConfig {
+            find: huge_find,
+            replace: "b".to_owned(),
+            use_regex: false,
+            case_sensitive: false,
+            ..Default::default()
+        };
+        let huge_plan = compute_plan(&sample, &huge_cfg);
+        assert!(huge_plan.has_conflicts);
+        assert!(huge_plan.regex_error.is_some());
     }
 }

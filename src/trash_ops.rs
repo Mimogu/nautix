@@ -35,6 +35,10 @@ pub struct TrashEntryId {
     pub trash_root: PathBuf,
     /// Exact entry filename inside `<trash_root>/files/<trash_name>`
     pub trash_name: String,
+    #[cfg(unix)]
+    trash_name_os: std::ffi::OsString,
+    #[cfg(windows)]
+    recycle_id: Option<std::ffi::OsString>,
     /// Original location before deletion (decoded from `.trashinfo`)
     pub original_path: PathBuf,
     /// Normalized deletion date string from `.trashinfo` (`YYYY-MM-DD HH:MM:SS`)
@@ -343,11 +347,14 @@ pub fn list_trash_items_in(trash_root: &Path) -> Vec<TrashItem> {
     let mut items = Vec::new();
     for entry in rd.flatten() {
         let trashed_path = entry.path();
-        let trash_name = entry.file_name().to_string_lossy().into_owned();
-        let info_path = info_dir.join(format!("{trash_name}.trashinfo"));
+        let entry_name_os = entry.file_name();
+        let trash_name = entry_name_os.to_string_lossy().into_owned();
+        let mut info_name = entry_name_os;
+        info_name.push(".trashinfo");
+        let info_path = info_dir.join(info_name);
 
         let (original_path, deletion_date) = parse_trashinfo_with_base(&info_path, rel_base.as_deref())
-            .unwrap_or_else(|| (PathBuf::from(&trash_name), String::new()));
+            .unwrap_or_else(|| (PathBuf::from(trashed_path.file_name().unwrap_or_default()), String::new()));
 
         let meta = fs::symlink_metadata(&trashed_path).ok();
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
@@ -380,43 +387,80 @@ fn parse_trashinfo_with_base(
     info_path: &Path,
     relative_base: Option<&Path>,
 ) -> Option<(PathBuf, String)> {
-    let content = fs::read_to_string(info_path).ok()?;
-    let mut raw_path = None;
+    let raw_bytes = fs::read(info_path).ok()?;
+    let mut raw_path: Option<Vec<u8>> = None;
     let mut del_date = String::new();
 
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("Path=") {
-            raw_path = Some(percent_decode(rest.trim()));
-        } else if let Some(rest) = line.strip_prefix("DeletionDate=") {
-            del_date = rest.trim().replace('T', " ");
+    for raw_line in raw_bytes.split(|&b| b == b'\n') {
+        let line = raw_line
+            .strip_suffix(b"\r")
+            .unwrap_or(raw_line);
+        if let Some(rest) = line.strip_prefix(b"Path=") {
+            let trimmed = rest
+                .iter()
+                .copied()
+                .skip_while(|b| b.is_ascii_whitespace())
+                .collect::<Vec<u8>>();
+            let end = trimmed
+                .iter()
+                .rposition(|b| !b.is_ascii_whitespace())
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            raw_path = Some(percent_decode_bytes_slice(&trimmed[..end]));
+        } else if let Some(rest) = line.strip_prefix(b"DeletionDate=") {
+            del_date = String::from_utf8_lossy(rest).trim().replace('T', " ");
         }
     }
 
-    let path_str = raw_path?;
-    if path_str.is_empty() || path_str.contains('\0') {
+    let path_bytes = raw_path?;
+    if path_bytes.is_empty() || path_bytes.contains(&0u8) {
         return None;
     }
-    let path = if path_str.starts_with('/') {
-        PathBuf::from(path_str)
-    } else {
-        let rel = Path::new(&path_str);
-        if rel
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-        {
-            return None;
-        }
-        if let Some(base) = relative_base {
-            base.join(rel)
+    #[cfg(unix)]
+    let path = {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let is_abs = path_bytes.starts_with(b"/");
+        let p = PathBuf::from(OsString::from_vec(path_bytes));
+        if is_abs {
+            p
         } else {
-            rel.to_path_buf()
+            if p.components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            {
+                return None;
+            }
+            if let Some(base) = relative_base {
+                base.join(p)
+            } else {
+                p
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let path = {
+        let path_str = String::from_utf8_lossy(&path_bytes).into_owned();
+        if path_str.starts_with('/') {
+            PathBuf::from(path_str)
+        } else {
+            let rel = Path::new(&path_str);
+            if rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            {
+                return None;
+            }
+            if let Some(base) = relative_base {
+                base.join(rel)
+            } else {
+                rel.to_path_buf()
+            }
         }
     };
     Some((path, del_date))
 }
 
-pub fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
+fn percent_decode_bytes_slice(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -431,7 +475,15 @@ pub fn percent_decode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+pub fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    percent_decode_bytes_slice(input.as_bytes())
+}
+
+pub fn percent_decode(input: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(input)).into_owned()
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -477,7 +529,7 @@ fn canonical_original_path(path: &Path) -> Result<PathBuf, String> {
 
 fn entry_id_from_disk(
     trash_root: &Path,
-    trash_name: String,
+    trash_name_os: std::ffi::OsString,
     original_path: PathBuf,
     deletion_date: String,
     trashed_path: &Path,
@@ -491,9 +543,16 @@ fn entry_id_from_disk(
     let (dev, ino) = (meta.dev(), meta.ino());
     #[cfg(not(unix))]
     let (dev, ino) = (0u64, 0u64);
+    let trash_name = trash_name_os.to_string_lossy().into_owned();
+    #[cfg(not(unix))]
+    let _ = trash_name_os;
     Ok(TrashEntryId {
         trash_root: trash_root.to_path_buf(),
         trash_name,
+        #[cfg(unix)]
+        trash_name_os,
+        #[cfg(windows)]
+        recycle_id: None,
         original_path,
         deletion_date,
         is_dir,
@@ -504,6 +563,56 @@ fn entry_id_from_disk(
     })
 }
 
+fn make_trash_candidate_name(base_name: &std::ffi::OsStr, attempt: u32) -> std::ffi::OsString {
+    const MAX_TRASH_NAME_BYTES: usize = 255 - ".trashinfo".len();
+    let suffix = if attempt == 0 {
+        String::new()
+    } else {
+        format!(".{}", attempt + 1)
+    };
+    let max_stem = MAX_TRASH_NAME_BYTES.saturating_sub(suffix.len());
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let raw = base_name.as_bytes();
+        let stem_bytes: &[u8] = if raw.len() <= max_stem {
+            raw
+        } else if let Some(s) = base_name.to_str() {
+            let mut end = 0usize;
+            for ch in s.chars() {
+                if end + ch.len_utf8() > max_stem {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            &s.as_bytes()[..end]
+        } else {
+            &raw[..max_stem]
+        };
+        let mut out = Vec::with_capacity(stem_bytes.len() + suffix.len());
+        out.extend_from_slice(stem_bytes);
+        out.extend_from_slice(suffix.as_bytes());
+        OsString::from_vec(out)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut s = base_name.to_string_lossy().into_owned();
+        if s.len() > max_stem {
+            let mut end = 0usize;
+            for ch in s.chars() {
+                if end + ch.len_utf8() > max_stem {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            s.truncate(end);
+        }
+        s.push_str(&suffix);
+        std::ffi::OsString::from(s)
+    }
+}
+
 /// Moves `path` into an explicit FreeDesktop Trash root (`<trash_root>/{files,info}`)
 /// atomically and returns the exact [`TrashEntryId`] for unambiguous restoration.
 pub fn trash_item_in(path: &Path, trash_root: &Path) -> Result<TrashEntryId, String> {
@@ -511,11 +620,10 @@ pub fn trash_item_in(path: &Path, trash_root: &Path) -> Result<TrashEntryId, Str
         return Err(format!("Cannot trash {}: {e}", path.display()));
     }
     let original_path = canonical_original_path(path)?;
-    let base_name = path
+    let base_name_os = path
         .file_name()
         .ok_or_else(|| format!("Invalid file name: {}", path.display()))?
-        .to_string_lossy()
-        .into_owned();
+        .to_os_string();
 
     let files_dir = trash_root.join("files");
     let info_dir = trash_root.join("info");
@@ -539,19 +647,17 @@ pub fn trash_item_in(path: &Path, trash_root: &Path) -> Result<TrashEntryId, Str
     );
 
     // Per FreeDesktop Trash spec, atomically create `.trashinfo` with O_CREAT|O_EXCL
-    // before moving the payload into `files/<trash_name>` to eliminate races.
+    // (clamped so `{candidate}.trashinfo` never overflows NAME_MAX) before moving the payload.
     let mut allocated = None;
     for attempt in 0u32..100_000 {
-        let candidate = if attempt == 0 {
-            base_name.clone()
-        } else {
-            format!("{base_name}.{}", attempt + 1)
-        };
+        let candidate = make_trash_candidate_name(&base_name_os, attempt);
         let candidate_files = files_dir.join(&candidate);
         if fs::symlink_metadata(&candidate_files).is_ok() {
             continue;
         }
-        let candidate_info = info_dir.join(format!("{candidate}.trashinfo"));
+        let mut info_name = candidate.clone();
+        info_name.push(".trashinfo");
+        let candidate_info = info_dir.join(info_name);
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -565,6 +671,13 @@ pub fn trash_item_in(path: &Path, trash_root: &Path) -> Result<TrashEntryId, Str
                     let _ = fs::remove_file(&candidate_info);
                     return Err(format!("Failed writing {}: {e}", candidate_info.display()));
                 }
+                if let Err(e) = fs_ops::sync_parent_dir(&candidate_info) {
+                    let _ = fs::remove_file(&candidate_info);
+                    return Err(format!(
+                        "Failed syncing {}: {e}",
+                        info_dir.display()
+                    ));
+                }
                 allocated = Some((candidate, candidate_files, candidate_info));
                 break;
             }
@@ -575,20 +688,25 @@ pub fn trash_item_in(path: &Path, trash_root: &Path) -> Result<TrashEntryId, Str
         }
     }
 
-    let Some((trash_name, trashed_path, info_path)) = allocated else {
+    let Some((trash_name_os, trashed_path, info_path)) = allocated else {
         return Err(format!(
-            "Could not allocate unique Trash name for {base_name}"
+            "Could not allocate unique Trash name for {}",
+            base_name_os.to_string_lossy()
         ));
     };
 
     match fs_ops::rename_no_replace(path, &trashed_path) {
-        Ok(()) => entry_id_from_disk(
-            trash_root,
-            trash_name,
-            original_path,
-            deletion_date,
-            &trashed_path,
-        ),
+        Ok(()) => {
+            let _ = fs_ops::sync_parent_dir(&trashed_path);
+            let _ = fs_ops::sync_parent_dir(path);
+            entry_id_from_disk(
+                trash_root,
+                trash_name_os,
+                original_path,
+                deletion_date,
+                &trashed_path,
+            )
+        }
         Err(e) => {
             let _ = fs::remove_file(&info_path);
             Err(format!("Failed moving {} to Trash: {e}", path.display()))
@@ -606,7 +724,57 @@ pub fn trash_item_with_id(path: &Path) -> Result<Option<TrashEntryId>, String> {
     }
     #[cfg(windows)]
     {
+        let clean_orig = fs_ops::strip_windows_verbatim_path(canonical_original_path(path)?);
+        let orig_lower = clean_orig.to_string_lossy().to_lowercase();
+        let before_ids: HashSet<std::ffi::OsString> = trash::os_limited::list()
+            .map(|items| items.into_iter().map(|ti| ti.id).collect())
+            .unwrap_or_default();
         fs_ops::trash_item(path)?;
+        let Ok(after_items) = trash::os_limited::list() else {
+            return Ok(None);
+        };
+        let mut new_matches: Vec<_> = after_items
+            .into_iter()
+            .filter(|ti| {
+                !before_ids.contains(&ti.id)
+                    && fs_ops::strip_windows_verbatim_path(ti.original_path())
+                        .to_string_lossy()
+                        .to_lowercase()
+                        == orig_lower
+            })
+            .collect();
+        if new_matches.len() == 1 {
+            let ti = new_matches.remove(0);
+            let deletion_date = chrono::DateTime::from_timestamp(ti.time_deleted, 0)
+                .map(|dt| {
+                    dt.with_timezone(&Local)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let meta = trash::os_limited::metadata(&ti).ok();
+            let is_dir = meta
+                .as_ref()
+                .is_some_and(|m| matches!(m.size, trash::TrashItemSize::Entries(_)));
+            let size = meta
+                .map(|m| match m.size {
+                    trash::TrashItemSize::Bytes(b) => b,
+                    trash::TrashItemSize::Entries(_) => 0,
+                })
+                .unwrap_or(0);
+            return Ok(Some(TrashEntryId {
+                trash_root: PathBuf::new(),
+                trash_name: ti.name.to_string_lossy().into_owned(),
+                recycle_id: Some(ti.id),
+                original_path: fs_ops::strip_windows_verbatim_path(ti.original_path()),
+                deletion_date,
+                is_dir,
+                is_symlink: false,
+                size,
+                dev: 0,
+                ino: 0,
+            }));
+        }
         return Ok(None);
     }
     #[cfg(not(windows))]
@@ -640,9 +808,14 @@ pub fn trash_item_with_id(path: &Path) -> Result<Option<TrashEntryId>, String> {
                 .collect();
             if new_matches.len() == 1 {
                 let (matched_root, item) = &new_matches[0];
+                let name_os = item
+                    .trashed_path
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_else(|| std::ffi::OsString::from(&item.trash_name));
                 let id = entry_id_from_disk(
                     matched_root,
-                    item.trash_name.clone(),
+                    name_os,
                     item.original_path.clone(),
                     item.deletion_date.clone(),
                     &item.trashed_path,
@@ -659,11 +832,22 @@ pub fn trash_item_with_id(path: &Path) -> Result<Option<TrashEntryId>, String> {
 /// Restores ONLY the exact Trash record identified by `id`, verifying that `.trashinfo`
 /// metadata and the trashed payload's type, size, and inode still match before moving.
 pub fn restore_trash_entry(id: &TrashEntryId) -> Result<PathBuf, String> {
-    let trashed_path = id.trash_root.join("files").join(&id.trash_name);
-    let info_path = id
-        .trash_root
-        .join("info")
-        .join(format!("{}.trashinfo", id.trash_name));
+    #[cfg(unix)]
+    let (trashed_path, info_path) = {
+        let mut info_name = id.trash_name_os.clone();
+        info_name.push(".trashinfo");
+        (
+            id.trash_root.join("files").join(&id.trash_name_os),
+            id.trash_root.join("info").join(info_name),
+        )
+    };
+    #[cfg(not(unix))]
+    let (trashed_path, info_path) = (
+        id.trash_root.join("files").join(&id.trash_name),
+        id.trash_root
+            .join("info")
+            .join(format!("{}.trashinfo", id.trash_name)),
+    );
     let rel_base = relative_base_for_trash_root(&id.trash_root);
 
     let (parsed_orig, parsed_date) =
@@ -763,13 +947,30 @@ pub fn restore_trashed_record(
 ) -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
-        let _ = id;
         let clean_orig = fs_ops::strip_windows_verbatim_path(original_path.to_path_buf());
+        let clean_orig_lower = clean_orig.to_string_lossy().to_lowercase();
         let list = trash::os_limited::list()
             .map_err(|e| format!("Failed to read Recycle Bin: {e}"))?;
+        if let Some(entry_id) = id
+            && let Some(ref rid) = entry_id.recycle_id
+        {
+            let target = list
+                .into_iter()
+                .find(|ti| &ti.id == rid)
+                .ok_or_else(|| format!("Recycle Bin item '{}' no longer exists", entry_id.trash_name))?;
+            let dst = fs_ops::strip_windows_verbatim_path(target.original_path());
+            trash::os_limited::restore_all([target])
+                .map_err(|e| format!("Restore failed for {}: {e}", entry_id.trash_name))?;
+            return Ok(dst);
+        }
         let mut matches: Vec<_> = list
             .into_iter()
-            .filter(|ti| fs_ops::strip_windows_verbatim_path(ti.original_path()) == clean_orig)
+            .filter(|ti| {
+                fs_ops::strip_windows_verbatim_path(ti.original_path())
+                    .to_string_lossy()
+                    .to_lowercase()
+                    == clean_orig_lower
+            })
             .collect();
         if matches.is_empty() {
             return Err(format!("Cannot find {} in Recycle Bin", clean_orig.display()));
@@ -815,7 +1016,7 @@ pub fn restore_trash_item(item: &TrashItem) -> Result<PathBuf, String> {
             .into_iter()
             .find(|ti| PathBuf::from(&ti.id) == item.trashed_path)
             .ok_or_else(|| format!("Recycle Bin item '{}' no longer exists", item.trash_name))?;
-        let dst = target.original_path();
+        let dst = fs_ops::strip_windows_verbatim_path(target.original_path());
         trash::os_limited::restore_all([target])
             .map_err(|e| format!("Restore failed for {}: {e}", item.trash_name))?;
         return Ok(dst);
@@ -835,17 +1036,61 @@ pub fn restore_trash_item(item: &TrashItem) -> Result<PathBuf, String> {
     fs::create_dir_all(parent)
         .map_err(|e| format!("Cannot recreate {}: {e}", parent.display()))?;
 
-    let file_name = item
+    let fallback_name = std::ffi::OsString::from(&item.trash_name);
+    let file_name_os = item
         .original_path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| item.trash_name.clone());
+        .unwrap_or(fallback_name.as_os_str());
 
-    let dst = fs_ops::unique_destination(parent, &file_name);
+    let dst = fs_ops::unique_destination_os(parent, file_name_os);
     fs_ops::move_item(&item.trashed_path, &dst)
         .map_err(|e| format!("Restore failed for {}: {e}", item.trash_name))?;
+    fs_ops::sync_parent_dir(&dst)
+        .map_err(|e| format!("Restore failed syncing {}: {e}", parent.display()))?;
     let _ = fs::remove_file(&item.info_path);
+    let _ = fs_ops::sync_parent_dir(&item.info_path);
     Ok(dst)
+    }
+}
+
+/// Batch-restores multiple trashed items, calling `trash::os_limited::list()` only once on Windows.
+pub fn restore_trash_items(items: &[TrashItem]) -> Vec<Result<PathBuf, String>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(windows)]
+    {
+        let list = match trash::os_limited::list() {
+            Ok(list) => list,
+            Err(e) => {
+                let msg = format!("Failed to read Recycle Bin: {e}");
+                return vec![Err(msg); items.len()];
+            }
+        };
+        let mut by_id: std::collections::HashMap<PathBuf, trash::TrashItem> = list
+            .into_iter()
+            .map(|ti| (PathBuf::from(&ti.id), ti))
+            .collect();
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(target) = by_id.remove(&item.trashed_path) else {
+                results.push(Err(format!(
+                    "Recycle Bin item '{}' no longer exists",
+                    item.trash_name
+                )));
+                continue;
+            };
+            let dst = fs_ops::strip_windows_verbatim_path(target.original_path());
+            match trash::os_limited::restore_all([target]) {
+                Ok(()) => results.push(Ok(dst)),
+                Err(e) => results.push(Err(format!("Restore failed for {}: {e}", item.trash_name))),
+            }
+        }
+        return results;
+    }
+    #[cfg(not(windows))]
+    {
+        items.iter().map(restore_trash_item).collect()
     }
 }
 
@@ -943,6 +1188,19 @@ pub fn empty_trash_in(trash_root: &Path) -> Result<usize, String> {
         for entry in rd.flatten() {
             let p = entry.path();
             let name = entry.file_name();
+            #[cfg(unix)]
+            let keep = {
+                use std::os::unix::ffi::OsStringExt;
+                name.as_bytes()
+                    .strip_suffix(b".trashinfo")
+                    .is_some_and(|stem| {
+                        fs::symlink_metadata(
+                            files_dir.join(std::ffi::OsString::from_vec(stem.to_vec())),
+                        )
+                        .is_ok()
+                    })
+            };
+            #[cfg(not(unix))]
             let keep = name
                 .to_str()
                 .and_then(|s| s.strip_suffix(".trashinfo"))
@@ -1372,6 +1630,55 @@ mod tests {
         let emptied = empty_trash_in_roots(&discovered).unwrap();
         assert_eq!(emptied, 2);
         assert_eq!(trash_item_count_in_roots(&discovered), 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_utf8_unix_filename_and_max_len_survive_trash_and_restore() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let base = temp_dir("raw-bytes-trash");
+        let trash_root = base.join("Trash");
+        let work_dir = base.join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // 1. Non-UTF-8 raw Unix filename roundtrips through trash_item_in, list, and restore.
+        let raw_name = OsString::from_vec(b"latin1_caf\xe9.txt".to_vec());
+        let raw_file = work_dir.join(&raw_name);
+        fs::write(&raw_file, b"raw-payload").unwrap();
+        let id = trash_item_in(&raw_file, &trash_root).unwrap();
+        assert!(!raw_file.exists());
+        assert_eq!(id.original_path, raw_file);
+
+        let listed = list_trash_items_in(&trash_root);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].original_path, raw_file);
+
+        // Ensure orphan cleanup in empty_trash_in preserves non-UTF-8 trashinfo when payload exists.
+        let restored = restore_trash_entry(&id).unwrap();
+        assert_eq!(restored, raw_file);
+        assert_eq!(restored.file_name().unwrap().as_bytes(), b"latin1_caf\xe9.txt");
+        assert_eq!(fs::read(&restored).unwrap(), b"raw-payload");
+
+        // 2. 255-byte filename does not overflow NAME_MAX when appending `.trashinfo`.
+        let max_name = format!("{}.txt", "z".repeat(251));
+        assert_eq!(max_name.len(), 255);
+        let max_file = work_dir.join(&max_name);
+        fs::write(&max_file, b"max-len-v1").unwrap();
+        let max_id1 = trash_item_in(&max_file, &trash_root).unwrap();
+        assert!(max_id1.trash_name_os.as_bytes().len() <= 245);
+
+        fs::write(&max_file, b"max-len-v2").unwrap();
+        let max_id2 = trash_item_in(&max_file, &trash_root).unwrap();
+        assert!(max_id2.trash_name_os.as_bytes().len() <= 245);
+        assert_ne!(max_id1.trash_name_os, max_id2.trash_name_os);
+
+        let max_restored = restore_trash_entry(&max_id2).unwrap();
+        assert_eq!(max_restored, max_file);
+        assert_eq!(fs::read(&max_restored).unwrap(), b"max-len-v2");
+        let _ = restore_trash_entry(&max_id1).unwrap();
 
         let _ = fs::remove_dir_all(&base);
     }

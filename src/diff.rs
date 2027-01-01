@@ -272,7 +272,8 @@ fn read_bounded_text_lines(
     // Stream lines from the sniffed prefix chained with the bounded remainder of the file,
     // stopping immediately once either `max_lines` or `max_bytes` is reached.
     let remaining_budget = max_bytes.saturating_sub(sniff_buf.len()) as u64;
-    let chained = std::io::Cursor::new(sniff_buf).chain(reader.take(remaining_budget + 1));
+    let chained =
+        std::io::Cursor::new(sniff_buf).chain(reader.take(remaining_budget.saturating_add(1)));
     let mut line_reader = BufReader::new(chained);
 
     let mut lines = Vec::new();
@@ -337,9 +338,11 @@ fn read_bounded_text_lines(
             }
         };
 
-        let trimmed = text.strip_suffix('\n').unwrap_or(text);
-        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-        lines.push(trimmed.to_owned());
+        if !valid_slice.is_empty() || !hit_byte_cap_here {
+            let trimmed = text.strip_suffix('\n').unwrap_or(text);
+            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+            lines.push(trimmed.to_owned());
+        }
 
         if hit_byte_cap_here {
             break;
@@ -848,6 +851,34 @@ mod tests {
         )
         .unwrap_err();
         assert!(gvfs_err.contains("GVFS"), "unexpected GVFS error: {gvfs_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn byte_cap_cutting_multibyte_char_at_line_start_does_not_push_empty_line() {
+        let dir = unique_temp_dir("utf8-line-start-cap");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        // Line 1 is "ab\n" (3 bytes). Line 2 starts with 3-byte '日' (E6 97 A5).
+        // With max_bytes = 4, only the first byte of '日' fits in line 2, trimming to empty.
+        fs::write(&a, "ab\n日\n").unwrap();
+        fs::write(&b, "ab\n日\n").unwrap();
+
+        let summary = compute_file_diff_with_options(
+            &a,
+            &b,
+            DiffOptions {
+                max_lines: 100,
+                max_bytes: 4,
+                ..DiffOptions::default()
+            },
+        )
+        .expect("diff should truncate cleanly without spurious empty line");
+        assert!(summary.truncated_by_bytes);
+        assert!(!summary.is_binary());
+        assert_eq!(summary.rows.len(), 1);
+        assert_eq!(summary.rows[0].left_text, "ab");
 
         let _ = fs::remove_dir_all(&dir);
     }

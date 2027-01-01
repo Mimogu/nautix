@@ -24,8 +24,11 @@ use ashpd::desktop::open_uri::OpenFileRequest;
 use crate::fs_ops;
 
 const MAX_CONCURRENT_PORTAL_OPENS: usize = 8;
+const MAX_CONCURRENT_ASK_OPENS: usize = 4;
 #[cfg(unix)]
 const PORTAL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
+const PORTAL_ASK_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub enum PortalCommand {
     OpenFile { path: PathBuf, ask: bool },
@@ -55,16 +58,23 @@ impl PortalWorker {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PortalCommand>();
         let (res_tx, res_rx) = mpsc::channel::<PortalStatus>();
         let active_opens = Arc::new(AtomicUsize::new(0));
+        let active_ask_opens = Arc::new(AtomicUsize::new(0));
 
         let _ = thread::Builder::new()
             .name("nautix-portals".to_owned())
             .spawn(move || {
                 while let Ok(cmd) = cmd_rx.recv() {
-                    // Enforce a hard concurrency cap so stalled D-Bus portals can never leak
-                    // unbounded threads or file descriptors.
-                    let prev = active_opens.fetch_add(1, Ordering::AcqRel);
-                    if prev >= MAX_CONCURRENT_PORTAL_OPENS {
-                        active_opens.fetch_sub(1, Ordering::AcqRel);
+                    let is_ask = matches!(&cmd, PortalCommand::OpenFile { ask: true, .. });
+                    let (counter, cap) = if is_ask {
+                        (&active_ask_opens, MAX_CONCURRENT_ASK_OPENS)
+                    } else {
+                        (&active_opens, MAX_CONCURRENT_PORTAL_OPENS)
+                    };
+                    // Enforce separate concurrency caps so stalled interactive "Open With"
+                    // choosers can never starve normal file opens or leak unbounded threads/fds.
+                    let prev = counter.fetch_add(1, Ordering::AcqRel);
+                    if prev >= cap {
+                        counter.fetch_sub(1, Ordering::AcqRel);
                         let _ = res_tx.send(PortalStatus {
                             message: "Too many pending open requests; please wait a moment"
                                 .to_owned(),
@@ -73,7 +83,7 @@ impl PortalWorker {
                         continue;
                     }
 
-                    let guard = ActiveSlotGuard(Arc::clone(&active_opens));
+                    let guard = ActiveSlotGuard(Arc::clone(counter));
                     let open_tx = res_tx.clone();
                     let open_ctx = repaint_ctx.clone();
                     if thread::Builder::new()
@@ -223,12 +233,13 @@ fn run_portal_open_request(file: File, ask: bool) -> PortalOpenOutcome {
         })
     };
 
-    if ask {
-        // Interactive "Open With" chooser can legitimately stay open while the user chooses.
-        return call();
-    }
-
-    // Non-interactive fallback open: bound wait time so a stalled D-Bus portal never hangs forever.
+    // Bound wait time for both interactive (5 min) and fallback (15 s) D-Bus portal calls
+    // so a stalled portal daemon can never permanently exhaust concurrency slots.
+    let timeout = if ask {
+        PORTAL_ASK_TIMEOUT
+    } else {
+        PORTAL_OPEN_TIMEOUT
+    };
     let (tx, rx) = mpsc::channel();
     if thread::Builder::new()
         .name("nautix-portal-open-req".to_owned())
@@ -240,7 +251,7 @@ fn run_portal_open_request(file: File, ask: bool) -> PortalOpenOutcome {
         return PortalOpenOutcome::Failed("Failed to start portal request thread".to_owned());
     }
 
-    match rx.recv_timeout(PORTAL_OPEN_TIMEOUT) {
+    match rx.recv_timeout(timeout) {
         Ok(outcome) => outcome,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             PortalOpenOutcome::Failed("Portal OpenURI timed out".to_owned())
@@ -248,6 +259,19 @@ fn run_portal_open_request(file: File, ask: bool) -> PortalOpenOutcome {
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             PortalOpenOutcome::Failed("Portal OpenURI request aborted".to_owned())
         }
+    }
+}
+
+#[cfg(unix)]
+fn verify_regular_opened_file(name: &str, file: &File) -> Result<(), PortalOpenOutcome> {
+    match file.metadata() {
+        Ok(fd_meta) if fd_meta.is_file() => Ok(()),
+        Ok(_) => Err(PortalOpenOutcome::Failed(format!(
+            "Cannot open {name}: not a regular file"
+        ))),
+        Err(e) => Err(PortalOpenOutcome::Failed(format!(
+            "Cannot verify {name}: {e}"
+        ))),
     }
 }
 
@@ -279,7 +303,12 @@ fn open_file_via_portal(path: &Path, ask: bool) -> String {
             .open(path)
         {
             Err(e) => PortalOpenOutcome::Failed(format!("Cannot open {name}: {e}")),
-            Ok(file) => run_portal_open_request(file, ask),
+            Ok(file) => {
+                if let Err(outcome) = verify_regular_opened_file(&name, &file) {
+                    return outcome;
+                }
+                run_portal_open_request(file, ask)
+            }
         },
     )
 }
@@ -290,8 +319,13 @@ fn open_file_via_portal(path: &Path, _ask: bool) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return format!("Cannot open {name}: file does not exist");
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return format!("Cannot open {name}: not a regular file"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return format!("Cannot open {name}: file does not exist");
+        }
+        Err(e) => return format!("Cannot open {name}: {e}"),
     }
     match fs_ops::open_with_default_app(path) {
         Ok(()) => format!("Opened {name}"),
@@ -562,8 +596,36 @@ mod tests {
                 trash_err.contains("non-regular"),
                 "unexpected trash error: {trash_err}"
             );
+
+            // Post-open fd verification must also reject a FIFO opened directly (TOCTOU guard).
+            let fifo_fd = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&fifo)
+                .unwrap();
+            let err = verify_regular_opened_file("pipe.fifo", &fifo_fd).unwrap_err();
+            assert_eq!(
+                err,
+                PortalOpenOutcome::Failed("Cannot open pipe.fifo: not a regular file".to_owned())
+            );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_timeout_and_separate_slot_caps_are_configured() {
+        assert!(PORTAL_ASK_TIMEOUT > PORTAL_OPEN_TIMEOUT);
+        const {
+            assert!(MAX_CONCURRENT_ASK_OPENS > 0);
+            assert!(MAX_CONCURRENT_PORTAL_OPENS > 0);
+        }
+        let dir = unique_temp_dir("regcheck");
+        let reg = dir.join("ok.txt");
+        fs::write(&reg, b"data").unwrap();
+        let f = fs::File::open(&reg).unwrap();
+        assert!(verify_regular_opened_file("ok.txt", &f).is_ok());
+        assert!(verify_regular_opened_file("dir", &fs::File::open(&dir).unwrap()).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

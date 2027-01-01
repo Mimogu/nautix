@@ -193,6 +193,8 @@ pub struct TerminalScreen {
     cursor_col: usize,
     saved_cursor: (usize, usize),
     cursor_visible: bool,
+    #[cfg(any(unix, test))]
+    bracketed_paste: bool,
     pending_wrap: bool,
     scroll_top: usize,
     scroll_bottom: usize,
@@ -224,6 +226,8 @@ impl TerminalScreen {
             cursor_col: 0,
             saved_cursor: (0, 0),
             cursor_visible: true,
+            #[cfg(any(unix, test))]
+            bracketed_paste: false,
             pending_wrap: false,
             scroll_top: 0,
             scroll_bottom: rows - 1,
@@ -258,6 +262,11 @@ impl TerminalScreen {
 
     pub fn cursor_visible(&self) -> bool {
         self.cursor_visible
+    }
+
+    #[cfg(any(unix, test))]
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
     }
 
     #[cfg(test)]
@@ -382,9 +391,13 @@ impl TerminalScreen {
     }
 
     fn process_byte(&mut self, b: u8) {
-        // Flush incomplete UTF-8 sequence if we receive an ASCII control/escape byte.
+        // Flush incomplete UTF-8 sequence if we receive an ASCII control/escape byte
+        // or a new UTF-8 lead byte, emitting U+FFFD when in Normal mode.
         if !self.utf8_buf.is_empty() && (b < 0x80 || (b & 0xC0) != 0x80) {
             self.utf8_buf.clear();
+            if matches!(self.state, ParserState::Normal) {
+                self.put_char('\u{FFFD}');
+            }
         }
 
         match &mut self.state {
@@ -393,15 +406,19 @@ impl TerminalScreen {
                     self.process_normal_ascii(b);
                 } else {
                     self.utf8_buf.push(b);
-                    if let Ok(s) = std::str::from_utf8(&self.utf8_buf) {
-                        let ch = s.chars().next();
-                        self.utf8_buf.clear();
-                        if let Some(ch) = ch {
-                            self.put_char(ch);
+                    match std::str::from_utf8(&self.utf8_buf) {
+                        Ok(s) => {
+                            let ch = s.chars().next();
+                            self.utf8_buf.clear();
+                            if let Some(ch) = ch {
+                                self.put_char(ch);
+                            }
                         }
-                    } else if self.utf8_buf.len() >= 4 {
-                        self.utf8_buf.clear();
-                        self.put_char('\u{FFFD}');
+                        Err(e) if e.error_len().is_some() || self.utf8_buf.len() >= 4 => {
+                            self.utf8_buf.clear();
+                            self.put_char('\u{FFFD}');
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -480,13 +497,13 @@ impl TerminalScreen {
                     self.dispatch_osc(&raw);
                 } else if b == 0x1B {
                     *saw_esc = true;
-                } else {
-                    if *saw_esc {
-                        *saw_esc = false;
-                    }
-                    if buf.len() < 4096 {
-                        buf.push(b);
-                    }
+                } else if *saw_esc {
+                    // An unrecognised byte after ESC interrupts the OSC (e.g. `ESC [` starts CSI)
+                    // rather than getting swallowed as literal OSC payload.
+                    self.state = ParserState::Esc;
+                    self.process_byte(b);
+                } else if buf.len() < 4096 {
+                    buf.push(b);
                 }
             }
             ParserState::Dcs { saw_esc } => {
@@ -616,6 +633,10 @@ impl TerminalScreen {
         self.cursor_col = 0;
         self.saved_cursor = (0, 0);
         self.cursor_visible = true;
+        #[cfg(any(unix, test))]
+        {
+            self.bracketed_paste = false;
+        }
         self.pending_wrap = false;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
@@ -676,6 +697,8 @@ impl TerminalScreen {
                     for &mode in &nums {
                         match mode {
                             25 => self.cursor_visible = enable,
+                            #[cfg(any(unix, test))]
+                            2004 => self.bracketed_paste = enable,
                             47 | 1047 | 1049 => {
                                 if enable {
                                     self.enter_alt_screen();
@@ -1040,20 +1063,79 @@ fn parse_extended_sgr_color(rest: &[usize]) -> Option<(TermColor, usize)> {
     }
 }
 
+fn local_hostname() -> Option<&'static str> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            let mut buf = [0u8; 256];
+            let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+            if rc != 0 {
+                return None;
+            }
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let s = std::str::from_utf8(&buf[..len]).ok()?.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_owned())
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        }
+    })
+    .as_deref()
+}
+
+fn is_allowed_osc7_host(host: &str) -> bool {
+    host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || local_hostname().is_some_and(|local| host.eq_ignore_ascii_case(local))
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_uri_leading_slash(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.len() >= 4
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b':'
+        && (b[3] == b'/' || b[3] == b'\\')
+    {
+        &s[1..]
+    } else {
+        s
+    }
+}
+
 /// Parses an OSC-7 `file://[host]/percent-encoded/path` URI into a local `PathBuf`.
 pub fn parse_osc7_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    if !is_allowed_osc7_host(host) {
+        return None;
+    }
     let encoded_path = &rest[slash..];
     let bytes = encoded_path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(v) = u8::from_str_radix(hex, 16)
-        {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let v = u8::from_str_radix(hex, 16).ok()?;
             decoded.push(v);
             i += 3;
             continue;
@@ -1065,25 +1147,29 @@ pub fn parse_osc7_uri(uri: &str) -> Option<PathBuf> {
         return None;
     }
     #[cfg(unix)]
-    use std::ffi::OsString;
-    #[cfg(unix)]
-    use std::os::unix::ffi::OsStringExt;
-    #[cfg(unix)]
     {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
         Some(PathBuf::from(OsString::from_vec(decoded)))
     }
     #[cfg(not(unix))]
     {
-        String::from_utf8(decoded).ok().map(PathBuf::from)
+        let s = String::from_utf8(decoded).ok()?;
+        #[cfg(windows)]
+        let s = strip_windows_uri_leading_slash(&s).to_owned();
+        Some(PathBuf::from(s))
     }
 }
 
-/// Builds the idle-prompt `cd` command byte sequence:
-/// Ctrl+U (`\x15`) clears any stray prompt text, leading space avoids shell history,
-/// and `--` protects paths starting with `-`.
-/// Rejects paths containing any ASCII control bytes (`0x00..0x20` or `0x7F`) so legal Linux
-/// filenames with embedded Ctrl+U / Ctrl+C / newlines / ESC / DEL can never inject PTY commands.
-pub fn build_sync_cd_command(dir: &Path) -> Option<Vec<u8>> {
+#[cfg(any(unix, test))]
+fn is_fish_shell_program(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("fish"))
+}
+
+fn build_sync_cd_command_for_shell(dir: &Path, is_fish: bool) -> Option<Vec<u8>> {
     #[cfg(unix)]
     let raw_bytes: std::borrow::Cow<'_, [u8]> =
         std::borrow::Cow::Borrowed(dir.as_os_str().as_bytes());
@@ -1098,7 +1184,16 @@ pub fn build_sync_cd_command(dir: &Path) -> Option<Vec<u8>> {
     out.push(0x15); // Ctrl+U
     out.extend_from_slice(b" cd -- '");
     for &b in raw {
-        if b == b'\'' {
+        if is_fish {
+            // In fish single-quoted strings, both `\` and `'` are escape-interpreted.
+            if b == b'\\' {
+                out.extend_from_slice(b"\\\\");
+            } else if b == b'\'' {
+                out.extend_from_slice(b"\\'");
+            } else {
+                out.push(b);
+            }
+        } else if b == b'\'' {
             out.extend_from_slice(b"'\\''");
         } else {
             out.push(b);
@@ -1106,6 +1201,16 @@ pub fn build_sync_cd_command(dir: &Path) -> Option<Vec<u8>> {
     }
     out.extend_from_slice(b"'\n");
     Some(out)
+}
+
+/// Builds the idle-prompt `cd` command byte sequence:
+/// Ctrl+U (`\x15`) clears any stray prompt text, leading space avoids shell history,
+/// and `--` protects paths starting with `-`.
+/// Rejects paths containing any ASCII control bytes (`0x00..0x20` or `0x7F`) so legal Linux
+/// filenames with embedded Ctrl+U / Ctrl+C / newlines / ESC / DEL can never inject PTY commands.
+#[cfg(test)]
+pub fn build_sync_cd_command(dir: &Path) -> Option<Vec<u8>> {
+    build_sync_cd_command_for_shell(dir, false)
 }
 
 /// Translates an `egui::Key` + `egui::Modifiers` into VT100/xterm escape bytes.
@@ -1253,6 +1358,7 @@ pub struct TerminalPanel {
     master_write: Arc<Mutex<Option<fs::File>>>,
     pub(super) child: Option<Child>,
     pub(super) child_pid: i32,
+    is_fish: bool,
     shutdown: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     reader_handle: Option<JoinHandle<()>>,
@@ -1353,7 +1459,7 @@ impl TerminalPanel {
             });
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn shell '{program}': {e}"))?;
         let child_pid = child.id() as i32;
@@ -1372,7 +1478,7 @@ impl TerminalPanel {
         let reader_shutdown = Arc::clone(&shutdown);
         let reader_exited = Arc::clone(&exited);
 
-        let reader_handle = thread::Builder::new()
+        let reader_handle = match thread::Builder::new()
             .name("nautix-pty-reader".to_owned())
             .spawn(move || {
                 pty_reader_loop(
@@ -1383,14 +1489,28 @@ impl TerminalPanel {
                     reader_exited,
                     repaint_ctx,
                 );
-            })
-            .map_err(|e| format!("Failed to spawn PTY reader thread: {e}"))?;
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                // Kill and reap the just-spawned shell so no orphan/zombie leaks.
+                if child_pid > 0 {
+                    unsafe {
+                        libc::kill(-child_pid, libc::SIGHUP);
+                        libc::kill(-child_pid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to spawn PTY reader thread: {e}"));
+            }
+        };
 
         Ok(Self {
             screen,
             master_write,
             child: Some(child),
             child_pid,
+            is_fish: is_fish_shell_program(program),
             shutdown,
             exited,
             reader_handle: Some(reader_handle),
@@ -1426,7 +1546,8 @@ impl TerminalPanel {
         false
     }
 
-    /// Resizes both the PTY kernel window (`TIOCSWINSZ`) and the VT100 screen grid.
+    /// Resizes the VT100 screen grid before updating the PTY kernel window (`TIOCSWINSZ`)
+    /// so any immediate `SIGWINCH` redraw renders against the new dimensions.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.max(2);
         let rows = rows.max(2);
@@ -1436,6 +1557,9 @@ impl TerminalPanel {
         self.cols = cols;
         self.rows = rows;
 
+        if let Ok(mut scr) = self.screen.lock() {
+            scr.resize(cols as usize, rows as usize);
+        }
         if let Ok(guard) = self.master_write.lock()
             && let Some(ref writer) = *guard
         {
@@ -1448,9 +1572,6 @@ impl TerminalPanel {
             unsafe {
                 libc::ioctl(writer.as_raw_fd(), libc::TIOCSWINSZ, &ws);
             }
-        }
-        if let Ok(mut scr) = self.screen.lock() {
-            scr.resize(cols as usize, rows as usize);
         }
     }
 
@@ -1466,12 +1587,86 @@ impl TerminalPanel {
         write_all_pty_fd(writer.as_raw_fd(), bytes, &self.shutdown)
     }
 
+    /// Formats clipboard paste text for the PTY.
+    /// In bracketed paste mode (`?2004`), strips any `\x1b[201~` end markers (iteratively so
+    /// nested markers cannot smuggle an escape out) and wraps with `\x1b[200~...\x1b[201~`.
+    /// Otherwise, strips `\x1b` bytes and collapses `\r\n`/`\r`/`\n` to `' '` so pasted
+    /// snippets cannot execute shell commands silently without Enter.
+    /// Returns `(bytes, sanitized)`.
+    #[cfg(any(unix, test))]
+    pub(crate) fn format_paste_bytes(text: &str, bracketed: bool) -> (Vec<u8>, bool) {
+        if bracketed {
+            let mut body = text.to_owned();
+            let mut stripped = false;
+            loop {
+                let next = body.replace("\x1b[201~", "");
+                if next.len() == body.len() {
+                    break;
+                }
+                stripped = true;
+                body = next;
+            }
+            let mut out = Vec::with_capacity(body.len() + 12);
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(body.as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+            (out, stripped)
+        } else {
+            let mut out = Vec::with_capacity(text.len());
+            let mut stripped = false;
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                match bytes[i] {
+                    0x1B => {
+                        stripped = true;
+                        i += 1;
+                    }
+                    b'\r' => {
+                        stripped = true;
+                        out.push(b' ');
+                        if bytes.get(i + 1) == Some(&b'\n') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    b'\n' => {
+                        stripped = true;
+                        out.push(b' ');
+                        i += 1;
+                    }
+                    b => {
+                        out.push(b);
+                        i += 1;
+                    }
+                }
+            }
+            (out, stripped)
+        }
+    }
+
     /// Sends UTF-8 text input to the PTY.
     pub fn send_text(&mut self, text: &str) -> io::Result<()> {
         if text.is_empty() {
             return Ok(());
         }
         self.send_bytes(text.as_bytes())
+    }
+
+    /// Safely pastes clipboard text respecting DEC private mode `?2004`.
+    /// Returns `true` if control/newline bytes or bracketed-paste end markers were stripped.
+    pub fn send_paste(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let bracketed = self
+            .screen
+            .lock()
+            .is_ok_and(|s| s.bracketed_paste());
+        let (bytes, sanitized) = Self::format_paste_bytes(text, bracketed);
+        let _ = self.send_bytes(&bytes);
+        sanitized
     }
 
     /// Translates and sends an `egui::Key` press to the PTY. Returns `true` if handled.
@@ -1545,7 +1740,7 @@ impl TerminalPanel {
         if !self.is_shell_idle() {
             return false;
         }
-        let Some(cmd) = build_sync_cd_command(dir) else {
+        let Some(cmd) = build_sync_cd_command_for_shell(dir, self.is_fish) else {
             return false;
         };
         if self.send_bytes(&cmd).is_ok() {
@@ -1828,6 +2023,10 @@ impl TerminalPanel {
 
     pub fn send_text(&mut self, _text: &str) -> io::Result<()> {
         Ok(())
+    }
+
+    pub fn send_paste(&mut self, _text: &str) -> bool {
+        false
     }
 
     pub fn send_key(&mut self, _key: egui::Key, _mods: egui::Modifiers) -> bool {
@@ -2254,5 +2453,86 @@ mod tests {
 
         drop(panel);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fish_sync_cd_osc7_validation_osc_esc_interrupt_and_truncated_utf8() {
+        // Fish single-quote escaping must double `\` and escape `'` as `\'`.
+        let fish_cmd =
+            build_sync_cd_command_for_shell(Path::new(r"/tmp/a\b'c"), true).unwrap();
+        assert_eq!(fish_cmd, br#" cd -- '/tmp/a\\b\'c'"#.iter().copied().fold(vec![0x15], |mut v, b| { v.push(b); v }).into_iter().chain(std::iter::once(b'\n')).collect::<Vec<u8>>());
+        assert!(is_fish_shell_program("/usr/bin/fish"));
+        assert!(!is_fish_shell_program("/bin/bash"));
+
+        // OSC-7 must reject foreign hosts and malformed `%+1`, while accepting empty/localhost/local host.
+        assert_eq!(
+            parse_osc7_uri("file:///tmp/dir%20one"),
+            Some(PathBuf::from("/tmp/dir one"))
+        );
+        assert_eq!(
+            parse_osc7_uri("file://localhost/tmp/ok"),
+            Some(PathBuf::from("/tmp/ok"))
+        );
+        assert!(parse_osc7_uri("file://evil.example/etc").is_none());
+        assert!(parse_osc7_uri("file://localhost/tmp/%+1").is_none());
+        if let Some(host) = local_hostname() {
+            assert_eq!(
+                parse_osc7_uri(&format!("file://{host}/tmp/local")),
+                Some(PathBuf::from("/tmp/local"))
+            );
+        }
+        assert_eq!(strip_windows_uri_leading_slash("/C:/Users/me"), "C:/Users/me");
+        assert_eq!(strip_windows_uri_leading_slash("/tmp/unix"), "/tmp/unix");
+
+        // OSC interrupted by `ESC [` must dispatch the CSI sequence rather than swallowing it.
+        let mut scr = TerminalScreen::new(20, 4);
+        scr.process_bytes(b"\x1b]0;title\x1b[31mHi");
+        assert_eq!(scr.row_text(0), "Hi");
+        assert_eq!(scr.visible_rows()[0][0].attrs.fg, TermColor::Indexed(1));
+
+        // Truncated UTF-8 lead byte followed by ASCII or invalid continuation emits U+FFFD.
+        let mut scr2 = TerminalScreen::new(20, 4);
+        scr2.process_bytes(&[0xC3, b'A']);
+        assert_eq!(scr2.row_text(0), "\u{FFFD}A");
+        scr2.process_bytes(&[0xE0, 0x80, b'B']);
+        assert_eq!(scr2.row_text(0), "\u{FFFD}A\u{FFFD}B");
+    }
+
+    #[test]
+    fn vt100_bracketed_paste_mode_and_sanitization() {
+        let mut scr = TerminalScreen::new(20, 4);
+        assert!(!scr.bracketed_paste());
+
+        scr.process_bytes(b"\x1b[?2004h");
+        assert!(scr.bracketed_paste());
+
+        scr.process_bytes(b"\x1b[?2004l");
+        assert!(!scr.bracketed_paste());
+
+        scr.process_bytes(b"\x1b[?2004h\x1bc");
+        assert!(
+            !scr.bracketed_paste(),
+            "RIS hard reset must clear DEC private mode ?2004"
+        );
+
+        let (wrapped, sanitized) = TerminalPanel::format_paste_bytes("echo hi\n", true);
+        assert!(!sanitized);
+        assert_eq!(wrapped, b"\x1b[200~echo hi\n\x1b[201~");
+
+        // Strip embedded and nested bracketed-paste end markers so pasted text cannot escape.
+        let (safe_nested, stripped_nested) =
+            TerminalPanel::format_paste_bytes("a\x1b[\x1b[201~201~b", true);
+        assert!(stripped_nested);
+        assert_eq!(safe_nested, b"\x1b[200~ab\x1b[201~");
+
+        // Non-bracketed paste strips ESC and collapses CRLF/CR/LF to single spaces.
+        let (clean, clean_sanitized) = TerminalPanel::format_paste_bytes("ls -la", false);
+        assert!(!clean_sanitized);
+        assert_eq!(clean, b"ls -la");
+
+        let (flat, flat_sanitized) =
+            TerminalPanel::format_paste_bytes("echo 1\r\necho 2\n\x1b[31mhi\rbye", false);
+        assert!(flat_sanitized);
+        assert_eq!(flat, b"echo 1 echo 2 [31mhi bye");
     }
 }

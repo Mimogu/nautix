@@ -1,7 +1,8 @@
 #[cfg(unix)]
 mod unix_impl {
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,6 +17,7 @@ const HOTPLUG_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const SPACE_REFRESH_INTERVAL: Duration = Duration::from_secs(12);
 const USB_FOLLOWUP_RESCAN_DELAY: Duration = Duration::from_millis(800);
 const MAX_MOUNT_BLOCKERS: usize = 8;
+const MAX_MOUNT_BLOCKERS_PER_PID: usize = 2;
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_CMD_OUTPUT_BYTES: usize = 256 * 1024;
 const UDISKS_CMD_TIMEOUT: Duration = Duration::from_secs(15);
@@ -272,8 +274,7 @@ impl DriveWorker {
                                         let cached = find_cached_drive(&last_drives, &object_path);
                                         match mount_gvfs_portable(&object_path, cached) {
                                             Ok((mp, label)) => {
-                                                last_usb_fp = usb_snapshot_fingerprint();
-                                                last_fp = storage_fingerprint();
+                                                (last_usb_fp, last_fp) = storage_fingerprints();
                                                 let (list, failed) =
                                                     scan_drives_checked(udisks.as_ref());
                                                 if failed {
@@ -298,8 +299,7 @@ impl DriveWorker {
                                             match pollster::block_on(mount_object(u, &object_path))
                                             {
                                                 Ok((mp, label)) => {
-                                                    last_usb_fp = usb_snapshot_fingerprint();
-                                                    last_fp = storage_fingerprint();
+                                                    (last_usb_fp, last_fp) = storage_fingerprints();
                                                     let (list, failed) =
                                                         scan_drives_checked(Some(u));
                                                     if failed {
@@ -329,8 +329,7 @@ impl DriveWorker {
                                         let cached = find_cached_drive(&last_drives, &object_path);
                                         match unmount_gvfs_portable(&object_path, false, cached) {
                                             UnmountOutcome::Ok(label) => {
-                                                last_usb_fp = usb_snapshot_fingerprint();
-                                                last_fp = storage_fingerprint();
+                                                (last_usb_fp, last_fp) = storage_fingerprints();
                                                 let (list, failed) =
                                                     scan_drives_checked(udisks.as_ref());
                                                 if failed {
@@ -370,8 +369,7 @@ impl DriveWorker {
                                                 false,
                                             )) {
                                                 UnmountOutcome::Ok(label) => {
-                                                    last_usb_fp = usb_snapshot_fingerprint();
-                                                    last_fp = storage_fingerprint();
+                                                    (last_usb_fp, last_fp) = storage_fingerprints();
                                                     let (list, failed) =
                                                         scan_drives_checked(Some(u));
                                                     if failed {
@@ -414,8 +412,7 @@ impl DriveWorker {
                                         let cached = find_cached_drive(&last_drives, &object_path);
                                         match unmount_gvfs_portable(&object_path, true, cached) {
                                             UnmountOutcome::Ok(label) => {
-                                                last_usb_fp = usb_snapshot_fingerprint();
-                                                last_fp = storage_fingerprint();
+                                                (last_usb_fp, last_fp) = storage_fingerprints();
                                                 let (list, failed) =
                                                     scan_drives_checked(udisks.as_ref());
                                                 if failed {
@@ -445,8 +442,7 @@ impl DriveWorker {
                                                 true,
                                             )) {
                                                 UnmountOutcome::Ok(label) => {
-                                                    last_usb_fp = usb_snapshot_fingerprint();
-                                                    last_fp = storage_fingerprint();
+                                                    (last_usb_fp, last_fp) = storage_fingerprints();
                                                     let (list, failed) =
                                                         scan_drives_checked(Some(u));
                                                     if failed {
@@ -489,8 +485,7 @@ impl DriveWorker {
                                             false,
                                         )) {
                                             PowerOffOutcome::Ok(label) => {
-                                                last_usb_fp = usb_snapshot_fingerprint();
-                                                last_fp = storage_fingerprint();
+                                                (last_usb_fp, last_fp) = storage_fingerprints();
                                                 let (list, failed) = scan_drives_checked(Some(u));
                                                 if failed {
                                                     udisks = None;
@@ -540,8 +535,7 @@ impl DriveWorker {
                                             true,
                                         )) {
                                             PowerOffOutcome::Ok(label) => {
-                                                last_usb_fp = usb_snapshot_fingerprint();
-                                                last_fp = storage_fingerprint();
+                                                (last_usb_fp, last_fp) = storage_fingerprints();
                                                 let (list, failed) = scan_drives_checked(Some(u));
                                                 if failed {
                                                     udisks = None;
@@ -2121,10 +2115,24 @@ pub fn translate_portable_mount_error_with_context(
     }
 }
 
+fn strip_synthetic_usb_fragment(uri: &str) -> &str {
+    if let Some((base, frag)) = uri.rsplit_once("#usb=")
+        && let Some((bus, dev)) = frag.split_once(',')
+        && !bus.is_empty()
+        && !dev.is_empty()
+        && bus.bytes().all(|b| b.is_ascii_digit())
+        && dev.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base;
+    }
+    uri
+}
+
 fn fallback_label_for_uri(uri: &str) -> String {
-    uri_scheme_and_authority(uri)
+    let base = strip_synthetic_usb_fragment(uri);
+    uri_scheme_and_authority(base)
         .map(|(_, a)| crate::trash_ops::percent_decode(&a).replace('_', " "))
-        .unwrap_or_else(|| uri.to_owned())
+        .unwrap_or_else(|| base.to_owned())
 }
 
 fn mount_gvfs_portable(
@@ -2195,10 +2203,12 @@ fn mount_gvfs_portable_with(
         ));
     }
 
-    if let Some(missing_pkg) = check_gvfs_backend_installed_in(mounts_dir, uri) {
+    let gio_uri = strip_synthetic_usb_fragment(uri);
+
+    if let Some(missing_pkg) = check_gvfs_backend_installed_in(mounts_dir, gio_uri) {
         return Err(translate_portable_mount_error_with_context(
             &label,
-            uri,
+            gio_uri,
             "",
             &[],
             None,
@@ -2208,7 +2218,7 @@ fn mount_gvfs_portable_with(
 
     let run_gio_mount = || {
         let mut cmd = Command::new(gio_bin);
-        cmd.env("LC_ALL", "C").args(["mount", "--", uri]);
+        cmd.env("LC_ALL", "C").args(["mount", "--", gio_uri]);
         run_command_with_timeout(cmd, Duration::from_secs(12))
     };
 
@@ -2381,13 +2391,14 @@ fn unmount_gvfs_portable_with(
     }
     cmd.arg("--");
     // Prefer the resolved FUSE mount_point when present on disk so multi-device/ambiguous
-    // portable URIs always unmount the exact mounted instance; fall back to URI for no-fuse mounts.
+    // portable URIs always unmount the exact mounted instance; fall back to URI (minus any
+    // synthetic `#usb=bus,dev` disambiguation fragment) for no-fuse mounts.
     if let Some(ref mp) = mount_point
         && mp.is_dir()
     {
         cmd.arg(mp);
     } else {
-        cmd.arg(uri);
+        cmd.arg(strip_synthetic_usb_fragment(uri));
     }
 
     let output = match run_command_with_timeout(cmd, UMOUNT_CMD_TIMEOUT) {
@@ -2833,6 +2844,7 @@ fn find_mount_blockers_in(proc_root: &Path, mount_point: &Path, include_self: bo
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("pid-{pid}"));
+        let mut pid_count = 0usize;
 
         // Check /proc/<pid>/cwd
         if let Ok(cwd) = std::fs::read_link(pid_dir.join("cwd"))
@@ -2841,6 +2853,7 @@ fn find_mount_blockers_in(proc_root: &Path, mount_point: &Path, include_self: bo
             let desc = format!("{comm} (PID {pid}) — working directory");
             if seen.insert(desc.clone()) {
                 blockers.push(desc);
+                pid_count += 1;
                 if blockers.len() >= MAX_MOUNT_BLOCKERS {
                     break;
                 }
@@ -2848,13 +2861,16 @@ fn find_mount_blockers_in(proc_root: &Path, mount_point: &Path, include_self: bo
         }
 
         // Check /proc/<pid>/exe (running binary located on the mounted filesystem)
-        if let Ok(exe) = std::fs::read_link(pid_dir.join("exe")) {
+        if pid_count < MAX_MOUNT_BLOCKERS_PER_PID
+            && let Ok(exe) = std::fs::read_link(pid_dir.join("exe"))
+        {
             let exe_raw = exe.to_string_lossy();
             let exe_clean = Path::new(exe_raw.strip_suffix(" (deleted)").unwrap_or(&exe_raw));
             if exe_clean.starts_with(&canon_mp) || exe_clean.starts_with(mount_point) {
                 let desc = format!("{comm} (PID {pid}) — running executable");
                 if seen.insert(desc.clone()) {
                     blockers.push(desc);
+                    pid_count += 1;
                     if blockers.len() >= MAX_MOUNT_BLOCKERS {
                         break;
                     }
@@ -2862,12 +2878,16 @@ fn find_mount_blockers_in(proc_root: &Path, mount_point: &Path, include_self: bo
             }
         }
 
+        if pid_count >= MAX_MOUNT_BLOCKERS_PER_PID {
+            continue;
+        }
+
         // Check /proc/<pid>/fd/*
         let Ok(fds) = std::fs::read_dir(pid_dir.join("fd")) else {
             continue;
         };
         for fd_entry in fds.flatten() {
-            if blockers.len() >= MAX_MOUNT_BLOCKERS {
+            if blockers.len() >= MAX_MOUNT_BLOCKERS || pid_count >= MAX_MOUNT_BLOCKERS_PER_PID {
                 break;
             }
             let Ok(target) = std::fs::read_link(fd_entry.path()) else {
@@ -2891,6 +2911,7 @@ fn find_mount_blockers_in(proc_root: &Path, mount_point: &Path, include_self: bo
                 let desc = format!("{comm} (PID {pid}) — {detail}");
                 if seen.insert(desc.clone()) {
                     blockers.push(desc);
+                    pid_count += 1;
                 }
             }
         }
@@ -3056,6 +3077,36 @@ async fn resolve_block_label_and_device(
     }
 }
 
+async fn preferred_mount_point_for(
+    conn: &udisks2::zbus::Connection,
+    obj_path: &udisks2::zbus::ObjectPath<'_>,
+    fs_proxy: &udisks2::filesystem::FilesystemProxy<'_>,
+    device: &str,
+) -> Option<PathBuf> {
+    let mount_points: Vec<PathBuf> = fs_proxy
+        .mount_points()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(cbytes_to_path)
+        .collect();
+    if mount_points.len() <= 1 {
+        return mount_points.into_iter().next();
+    }
+    let (size, fs_type) = match udisks2::block::BlockProxy::builder(conn)
+        .path(obj_path.clone())
+        .build()
+        .await
+    {
+        Ok(b) => (
+            b.size().await.unwrap_or(0),
+            b.id_type().await.unwrap_or_default(),
+        ),
+        Err(_) => (0, String::new()),
+    };
+    select_preferred_mount_point(device, size, &fs_type, mount_points)
+}
+
 async fn mount_object(
     udisks: &UDisksHandle,
     object_path: &str,
@@ -3070,15 +3121,8 @@ async fn mount_object(
         .map_err(|e| format!("No filesystem interface: {e}"))?;
     let (label, device) = resolve_block_label_and_device(conn, &obj_path, object_path).await;
 
-    // If already mounted, return the existing mount point cleanly instead of failing.
-    if let Some(existing_mp) = fs_proxy
-        .mount_points()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .next()
-        .and_then(cbytes_to_path)
-    {
+    // If already mounted, return the preferred existing mount point cleanly instead of failing.
+    if let Some(existing_mp) = preferred_mount_point_for(conn, &obj_path, &fs_proxy, &device).await {
         return Ok((existing_mp, label));
     }
 
@@ -3088,13 +3132,8 @@ async fn mount_object(
             let raw = dbus_err.to_string();
             let lower = raw.to_ascii_lowercase();
             if (lower.contains("alreadymounted") || lower.contains("already mounted"))
-                && let Some(existing_mp) = fs_proxy
-                    .mount_points()
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .next()
-                    .and_then(cbytes_to_path)
+                && let Some(existing_mp) =
+                    preferred_mount_point_for(conn, &obj_path, &fs_proxy, &device).await
             {
                 return Ok((existing_mp, label));
             }
@@ -3103,13 +3142,8 @@ async fn mount_object(
                 match udisksctl_mount(&device) {
                     Ok(Some(mp)) => return Ok((mp, label)),
                     Ok(None) => {
-                        if let Some(mp) = fs_proxy
-                            .mount_points()
-                            .await
-                            .unwrap_or_default()
-                            .into_iter()
-                            .next()
-                            .and_then(cbytes_to_path)
+                        if let Some(mp) =
+                            preferred_mount_point_for(conn, &obj_path, &fs_proxy, &device).await
                         {
                             return Ok((mp, label));
                         }
@@ -3118,13 +3152,8 @@ async fn mount_object(
                         let cli_lower = cli_err.to_ascii_lowercase();
                         if (cli_lower.contains("alreadymounted")
                             || cli_lower.contains("already mounted"))
-                            && let Some(mp) = fs_proxy
-                                .mount_points()
-                                .await
-                                .unwrap_or_default()
-                                .into_iter()
-                                .next()
-                                .and_then(cbytes_to_path)
+                            && let Some(mp) =
+                                preferred_mount_point_for(conn, &obj_path, &fs_proxy, &device).await
                         {
                             return Ok((mp, label));
                         }
@@ -3195,13 +3224,7 @@ async fn unmount_object(
     };
     let (label, device) = resolve_block_label_and_device(conn, &obj_path, "Volume").await;
 
-    let mount_point = fs_proxy
-        .mount_points()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .next()
-        .and_then(cbytes_to_path);
+    let mount_point = preferred_mount_point_for(conn, &obj_path, &fs_proxy, &device).await;
 
     // If already unmounted, treat as success.
     let Some(mount_point) = mount_point else {
@@ -3427,14 +3450,6 @@ fn storage_fingerprints() -> (u64, u64) {
     (usb_fp, full_fp)
 }
 
-fn usb_snapshot_fingerprint() -> u64 {
-    storage_fingerprints().0
-}
-
-fn storage_fingerprint() -> u64 {
-    storage_fingerprints().1
-}
-
 fn storage_fingerprint_from_slices(slices: &[&[u8]]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
@@ -3463,8 +3478,14 @@ fn cbytes_to_string(mut bytes: Vec<u8>) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn cbytes_to_path(bytes: Vec<u8>) -> Option<PathBuf> {
-    cbytes_to_string(bytes).map(PathBuf::from)
+fn cbytes_to_path(mut bytes: Vec<u8>) -> Option<PathBuf> {
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(bytes)))
 }
 
 #[cfg(all(test, unix))]
@@ -3555,13 +3576,116 @@ mod tests {
     }
 
     #[test]
-    fn cbytes_to_path_converts_valid_bytes_and_rejects_empty() {
+    fn cbytes_to_path_converts_valid_bytes_preserves_non_utf8_and_rejects_empty() {
+        use std::os::unix::ffi::OsStrExt;
         assert_eq!(
             cbytes_to_path(b"/run/media/user/USB\0".to_vec()),
             Some(PathBuf::from("/run/media/user/USB"))
         );
+        let non_utf8 = cbytes_to_path(b"/run/media/\xff/USB\0\0".to_vec())
+            .expect("non-UTF-8 mount path must be preserved");
+        assert_eq!(non_utf8.as_os_str().as_bytes(), b"/run/media/\xff/USB");
         assert_eq!(cbytes_to_path(vec![0]), None);
         assert_eq!(cbytes_to_path(vec![]), None);
+    }
+
+    #[test]
+    fn strips_synthetic_usb_fragment_before_gio_invocation() {
+        assert_eq!(
+            strip_synthetic_usb_fragment("afc://00008110#usb=001,016"),
+            "afc://00008110"
+        );
+        assert_eq!(
+            strip_synthetic_usb_fragment("mtp://Phone/#usb=002,005"),
+            "mtp://Phone/"
+        );
+        assert_eq!(
+            strip_synthetic_usb_fragment("afc://00008110#usb=notdigits"),
+            "afc://00008110#usb=notdigits"
+        );
+
+        let root = unique_test_dir("strip-usb-frag");
+        let fake_gvfs = root.join("gvfs");
+        let fake_mounts = root.join("mounts");
+        std::fs::create_dir_all(&fake_gvfs).unwrap();
+        std::fs::create_dir_all(&fake_mounts).unwrap();
+        std::fs::write(fake_mounts.join("afc.mount"), "[Mount]\nType=afc\n").unwrap();
+        let arg_log = root.join("gio-args.log");
+        let fake_gio = root.join("fake-gio");
+        write_executable_script(
+            &fake_gio,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                arg_log.display()
+            ),
+        );
+        let cached = DriveEntry {
+            object_path: Some("afc://00008110#usb=001,016".to_owned()),
+            gvfs_uri: Some("afc://00008110".to_owned()),
+            label: "iPhone".to_owned(),
+            device: "/dev/bus/usb/001/016".to_owned(),
+            is_portable_device: true,
+            ..DriveEntry::default()
+        };
+        let _ = mount_gvfs_portable_with(
+            fake_gio.as_os_str(),
+            None,
+            "afc://00008110#usb=001,016",
+            Some(&cached),
+            Some(&fake_gvfs),
+            &fake_gvfs,
+            &root,
+            &fake_mounts,
+            None,
+            1,
+            Duration::ZERO,
+        );
+        let _ = unmount_gvfs_portable_with(
+            fake_gio.as_os_str(),
+            "afc://00008110#usb=001,016",
+            false,
+            Some(&cached),
+            Some(&fake_gvfs),
+        );
+        let logged = std::fs::read_to_string(&arg_log).unwrap();
+        assert!(logged.contains("mount -- afc://00008110"), "got: {logged}");
+        assert!(logged.contains("mount -u -- afc://00008110"), "got: {logged}");
+        assert!(!logged.contains("#usb="), "synthetic fragment leaked to gio: {logged}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_mount_blockers_caps_entries_per_pid() {
+        let root = unique_test_dir("blockers-per-pid");
+        let fake_mount = root.join("mnt");
+        let fake_proc = root.join("proc");
+        std::fs::create_dir_all(&fake_mount).unwrap();
+        let pid_noisy = fake_proc.join("100");
+        let pid_other = fake_proc.join("200");
+        std::fs::create_dir_all(pid_noisy.join("fd")).unwrap();
+        std::fs::create_dir_all(pid_other.join("fd")).unwrap();
+        std::fs::write(pid_noisy.join("comm"), "noisy\n").unwrap();
+        std::fs::write(pid_other.join("comm"), "other\n").unwrap();
+        for i in 0..10 {
+            let f = fake_mount.join(format!("file_{i}.dat"));
+            std::fs::write(&f, b"x").unwrap();
+            std::os::unix::fs::symlink(&f, pid_noisy.join("fd").join(i.to_string())).unwrap();
+        }
+        let target = fake_mount.join("important.txt");
+        std::fs::write(&target, b"y").unwrap();
+        std::os::unix::fs::symlink(&target, pid_other.join("fd").join("3")).unwrap();
+
+        let blockers = find_mount_blockers_in(&fake_proc, &fake_mount, true);
+        let noisy_count = blockers.iter().filter(|b| b.contains("PID 100")).count();
+        assert!(
+            noisy_count <= MAX_MOUNT_BLOCKERS_PER_PID,
+            "noisy PID should be capped at {MAX_MOUNT_BLOCKERS_PER_PID}, got {noisy_count}: {blockers:?}"
+        );
+        assert!(
+            blockers.iter().any(|b| b.contains("PID 200")),
+            "other PID must not be crowded out: {blockers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -4819,12 +4943,136 @@ pub use unix_impl::*;
 
 #[cfg(not(unix))]
 mod win_impl {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
 
     use crate::fs_ops;
+
+    const HOTPLUG_POLL_INTERVAL: Duration = Duration::from_secs(2);
+    const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+    const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_REMOTE: u32 = 4;
+    const DRIVE_CDROM: u32 = 5;
+    const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    // CTL_CODE(IOCTL_STORAGE_BASE = 0x2d, 0x0202, METHOD_BUFFERED = 0, FILE_READ_ACCESS = 1)
+    const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        fn GetVolumeInformationW(
+            lp_root_path_name: *const u16,
+            lp_volume_name_buffer: *mut u16,
+            n_volume_name_size: u32,
+            lp_volume_serial_number: *mut u32,
+            lp_maximum_component_length: *mut u32,
+            lp_file_system_flags: *mut u32,
+            lp_file_system_name_buffer: *mut u16,
+            n_file_system_name_size: u32,
+        ) -> i32;
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+        fn SetThreadErrorMode(dw_new_mode: u32, lp_old_mode: *mut u32) -> i32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn DeviceIoControl(
+            h_device: isize,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const std::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut std::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    struct ThreadErrorModeGuard(Option<u32>);
+
+    impl ThreadErrorModeGuard {
+        fn suppress_media_errors() -> Self {
+            let mut old_mode: u32 = 0;
+            // SAFETY: Valid output pointer; modifies only the current thread's error mode.
+            let ok = unsafe {
+                SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &mut old_mode)
+            };
+            Self((ok != 0).then_some(old_mode))
+        }
+    }
+
+    impl Drop for ThreadErrorModeGuard {
+        fn drop(&mut self) {
+            if let Some(old) = self.0 {
+                // SAFETY: Restores the previous thread error mode obtained from SetThreadErrorMode.
+                unsafe {
+                    let _ = SetThreadErrorMode(old, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    struct HandleGuard(isize);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is a valid Win32 handle owned solely by this guard.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn decode_wide_nul(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len]).trim().to_owned()
+    }
+
+    fn system_drive_letter() -> u8 {
+        std::env::var("SystemDrive")
+            .ok()
+            .and_then(|s| s.trim().bytes().next())
+            .filter(|b| b.is_ascii_alphabetic())
+            .map(|b| b.to_ascii_uppercase())
+            .unwrap_or(b'C')
+    }
+
+    fn parse_drive_letter(object_path: &str) -> Option<u8> {
+        let bytes = object_path.trim().as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            Some(bytes[0].to_ascii_uppercase())
+        } else {
+            None
+        }
+    }
 
     #[derive(Clone, Debug, Default)]
     pub struct DriveEntry {
@@ -4855,11 +5103,15 @@ mod win_impl {
         }
 
         pub fn can_unmount(&self) -> bool {
-            false
+            !self.is_root
+                && self.removable
+                && self.object_path.is_some()
+                && self.mount_point.is_some()
         }
 
         pub fn disk_space_info(&self) -> Option<fs_ops::DiskSpaceInfo> {
-            if let Some(mp) = self.mount_point.as_deref()
+            if self.fs_type != "Network"
+                && let Some(mp) = self.mount_point.as_deref()
                 && let Some(info) = fs_ops::disk_space_info_for_path(mp)
             {
                 return Some(info);
@@ -4892,6 +5144,7 @@ mod win_impl {
     pub enum DriveCommand {
         Refresh,
         RefreshSpace,
+        Unmount { object_path: String },
     }
 
     pub enum DriveEvent {
@@ -4920,64 +5173,258 @@ mod win_impl {
     pub struct DriveWorker {
         tx: Sender<DriveCommand>,
         rx: Receiver<DriveEvent>,
+        completed_objs: Arc<Mutex<Vec<String>>>,
     }
 
-    fn scan_windows_drives() -> Vec<DriveEntry> {
+    fn scan_windows_drives() -> (u32, Vec<DriveEntry>) {
+        let _err_guard = ThreadErrorModeGuard::suppress_media_errors();
+        // SAFETY: No pointers or preconditions for GetLogicalDrives.
+        let mask = unsafe { GetLogicalDrives() };
+        let sys_letter = system_drive_letter();
         let mut out = Vec::new();
-        for letter in b'A'..=b'Z' {
-            let root = PathBuf::from(format!("{}:\\", letter as char));
-            if !root.exists() {
+
+        for idx in 0..26u8 {
+            if (mask & (1u32 << idx)) == 0 {
                 continue;
             }
-            let space = fs_ops::disk_space_info_for_path(&root);
-            let total = space.map(|s| s.total_bytes).unwrap_or(0);
-            let is_c = letter == b'C';
+            let letter = b'A' + idx;
+            let root_str = format!("{}:\\", letter as char);
+            let root_w = to_wide_nul(&root_str);
+            // SAFETY: `root_w` is a valid NUL-terminated UTF-16 drive root string.
+            let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+            if dtype == 0 || dtype == DRIVE_NO_ROOT_DIR {
+                continue;
+            }
+
+            let is_root = letter == sys_letter;
+            let removable = matches!(dtype, DRIVE_REMOVABLE | DRIVE_CDROM);
+            let root = PathBuf::from(&root_str);
+
+            // Avoid blocking network probes on disconnected DRIVE_REMOTE shares.
+            if dtype == DRIVE_REMOTE {
+                out.push(DriveEntry {
+                    object_path: Some(root_str.clone()),
+                    label: format!("Network Drive ({}:)", letter as char),
+                    device: root_str,
+                    fs_type: "Network".to_owned(),
+                    mount_point: Some(root),
+                    removable: false,
+                    is_root: false,
+                    ..DriveEntry::default()
+                });
+                continue;
+            }
+
+            let mut vol_name = [0u16; 261];
+            let mut fs_name = [0u16; 64];
+            let mut serial: u32 = 0;
+            let mut max_comp: u32 = 0;
+            let mut fs_flags: u32 = 0;
+            // SAFETY: Valid NUL-terminated UTF-16 root and properly sized output buffers.
+            let vol_ok = unsafe {
+                GetVolumeInformationW(
+                    root_w.as_ptr(),
+                    vol_name.as_mut_ptr(),
+                    vol_name.len() as u32,
+                    &mut serial,
+                    &mut max_comp,
+                    &mut fs_flags,
+                    fs_name.as_mut_ptr(),
+                    fs_name.len() as u32,
+                )
+            } != 0;
+
+            // Skip empty optical/card-reader slots without blocking.
+            if !vol_ok && removable {
+                continue;
+            }
+
+            let mut avail_bytes: u64 = 0;
+            let mut total_bytes: u64 = 0;
+            let mut free_bytes: u64 = 0;
+            // SAFETY: Valid NUL-terminated UTF-16 root and valid u64 output pointers.
+            let space_ok = unsafe {
+                GetDiskFreeSpaceExW(
+                    root_w.as_ptr(),
+                    &mut avail_bytes,
+                    &mut total_bytes,
+                    &mut free_bytes,
+                )
+            } != 0;
+
+            let raw_label = if vol_ok {
+                decode_wide_nul(&vol_name)
+            } else {
+                String::new()
+            };
+            let label = if !raw_label.is_empty() {
+                format!("{raw_label} ({}:)", letter as char)
+            } else if is_root {
+                format!("Local Disk ({}:)", letter as char)
+            } else if dtype == DRIVE_CDROM {
+                format!("Optical Drive ({}:)", letter as char)
+            } else if dtype == DRIVE_REMOVABLE {
+                format!("Removable Drive ({}:)", letter as char)
+            } else {
+                format!("Local Disk ({}:)", letter as char)
+            };
+
+            let fs_type = if vol_ok {
+                decode_wide_nul(&fs_name)
+            } else {
+                String::new()
+            };
+            let uuid = (vol_ok && serial != 0)
+                .then(|| format!("{:04X}-{:04X}", serial >> 16, serial & 0xFFFF));
+            let disk_space = space_ok.then_some(fs_ops::DiskSpace {
+                total_bytes,
+                available_bytes: avail_bytes,
+            });
+
             out.push(DriveEntry {
-                object_path: Some(format!("{}:\\", letter as char)),
-                label: if is_c {
-                    "Local Disk (C:)".to_owned()
-                } else {
-                    format!("Drive ({}:)", letter as char)
-                },
-                device: format!("{}:\\", letter as char),
-                fs_type: "NTFS".to_owned(),
-                size: total,
+                object_path: Some(root_str.clone()),
+                label,
+                device: root_str,
+                fs_type,
+                uuid,
+                size: if space_ok { total_bytes } else { 0 },
                 mount_point: Some(root),
-                disk_space: space.map(|s| s.to_disk_space()),
-                removable: !is_c,
-                is_root: is_c,
+                disk_space,
+                removable,
+                read_only: vol_ok && (fs_flags & FILE_READ_ONLY_VOLUME) != 0,
+                is_root,
                 ..DriveEntry::default()
             });
         }
-        out
+
+        (mask, out)
+    }
+
+    fn eject_windows_drive(object_path: &str, cached_label: Option<&str>) -> Result<String, String> {
+        let _err_guard = ThreadErrorModeGuard::suppress_media_errors();
+        let letter = parse_drive_letter(object_path)
+            .ok_or_else(|| format!("Invalid Windows drive path: {object_path}"))?;
+        let label = cached_label
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Drive ({}:)", letter as char));
+        if letter == system_drive_letter() {
+            return Err(format!("Cannot eject system drive {label}"));
+        }
+
+        let root_w = to_wide_nul(&format!("{}:\\", letter as char));
+        // SAFETY: Valid NUL-terminated UTF-16 drive root string.
+        let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+        if !matches!(dtype, DRIVE_REMOVABLE | DRIVE_CDROM) {
+            return Err(format!("{label} is not a removable or optical drive"));
+        }
+
+        let dev_path_w = to_wide_nul(&format!(r"\\.\{}:", letter as char));
+        // SAFETY: Valid NUL-terminated UTF-16 volume device path.
+        let raw_handle = unsafe {
+            CreateFileW(
+                dev_path_w.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        if raw_handle == INVALID_HANDLE_VALUE || raw_handle == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("Failed to open {label} for eject: {err}"));
+        }
+        let handle = HandleGuard(raw_handle);
+
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `handle.0` is an open volume handle and `bytes_returned` is a valid output ptr.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle.0,
+                IOCTL_STORAGE_EJECT_MEDIA,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("Failed to eject {label}: {err}"));
+        }
+        Ok(label)
     }
 
     impl DriveWorker {
         pub fn spawn(repaint_ctx: egui::Context) -> Self {
             let (tx, cmd_rx) = mpsc::channel::<DriveCommand>();
             let (ev_tx, rx) = mpsc::channel::<DriveEvent>();
+            let completed_objs = Arc::new(Mutex::new(Vec::new()));
+            let worker_completed = Arc::clone(&completed_objs);
 
             let _ = thread::Builder::new()
                 .name("nautix-drives-win".to_owned())
                 .spawn(move || {
-                    let initial = scan_windows_drives();
+                    let (mut last_mask, initial) = scan_windows_drives();
+                    let mut last_drives = initial.clone();
                     let _ = ev_tx.send(DriveEvent::Updated(initial));
                     repaint_ctx.request_repaint();
 
                     loop {
-                        match cmd_rx.recv_timeout(Duration::from_secs(5)) {
+                        match cmd_rx.recv_timeout(HOTPLUG_POLL_INTERVAL) {
                             Ok(DriveCommand::Refresh) | Ok(DriveCommand::RefreshSpace) => {
-                                let drives = scan_windows_drives();
+                                let (mask, drives) = scan_windows_drives();
+                                last_mask = mask;
+                                last_drives = drives.clone();
                                 let _ = ev_tx.send(DriveEvent::Updated(drives));
                                 repaint_ctx.request_repaint();
                             }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Ok(DriveCommand::Unmount { object_path }) => {
+                                let cached_label = last_drives
+                                    .iter()
+                                    .find(|d| d.object_path.as_deref() == Some(&object_path))
+                                    .map(|d| d.label.clone());
+                                match eject_windows_drive(&object_path, cached_label.as_deref()) {
+                                    Ok(label) => {
+                                        let (mask, drives) = scan_windows_drives();
+                                        last_mask = mask;
+                                        last_drives = drives.clone();
+                                        let _ = ev_tx.send(DriveEvent::Updated(drives));
+                                        let _ = ev_tx.send(DriveEvent::Unmounted { label });
+                                    }
+                                    Err(err) => {
+                                        let _ = ev_tx.send(DriveEvent::Error(err));
+                                    }
+                                }
+                                if let Ok(mut done) = worker_completed.lock() {
+                                    done.push(object_path);
+                                }
+                                repaint_ctx.request_repaint();
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                // SAFETY: No pointers or preconditions for GetLogicalDrives.
+                                let mask = unsafe { GetLogicalDrives() };
+                                if mask != last_mask {
+                                    let (fresh_mask, drives) = scan_windows_drives();
+                                    last_mask = fresh_mask;
+                                    last_drives = drives.clone();
+                                    let _ = ev_tx.send(DriveEvent::Updated(drives));
+                                    repaint_ctx.request_repaint();
+                                }
+                            }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
                 });
 
-            Self { tx, rx }
+            Self {
+                tx,
+                rx,
+                completed_objs,
+            }
         }
 
         pub fn refresh(&self) {
@@ -4989,8 +5436,15 @@ mod win_impl {
         }
 
         pub fn mount(&self, _object_path: String) {}
-        pub fn unmount(&self, _object_path: String) {}
-        pub fn force_unmount(&self, _object_path: String) {}
+
+        pub fn unmount(&self, object_path: String) {
+            let _ = self.tx.send(DriveCommand::Unmount { object_path });
+        }
+
+        pub fn force_unmount(&self, object_path: String) {
+            let _ = self.tx.send(DriveCommand::Unmount { object_path });
+        }
+
         pub fn power_off(&self, _fs_object_path: String, _drive_object_path: String) {}
         pub fn force_power_off(&self, _fs_object_path: String, _drive_object_path: String) {}
 
@@ -5003,7 +5457,10 @@ mod win_impl {
         }
 
         pub fn drain_completed_object_paths(&self) -> Vec<String> {
-            Vec::new()
+            self.completed_objs
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default()
         }
     }
 }

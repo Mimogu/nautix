@@ -143,6 +143,47 @@ fn candidate_copy_name(file_name: &OsStr, attempt: u32) -> OsString {
     }
 }
 
+#[cfg(any(windows, test))]
+fn is_invalid_windows_filename(name: &str) -> bool {
+    if name.chars().any(|c| {
+        matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) <= 0x1F
+    }) {
+        return true;
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return true;
+    }
+    name.encode_utf16().count() > 255
+}
+
 fn validate_single_filename(file_name: &OsStr) -> Result<(), String> {
     if file_name.is_empty() || file_name == OsStr::new(".") || file_name == OsStr::new("..") {
         return Err(format!("Invalid filename: {:?}", file_name));
@@ -151,9 +192,20 @@ fn validate_single_filename(file_name: &OsStr) -> Result<(), String> {
     if file_name
         .as_bytes()
         .iter()
-        .any(|&b| b == b'/' || b == 0)
+        .any(|&b| b == b'/' || b == b'\\' || b == 0)
     {
         return Err(format!("Invalid filename: {:?}", file_name));
+    }
+    #[cfg(not(unix))]
+    {
+        let name = file_name.to_string_lossy();
+        if name.chars().any(|c| matches!(c, '/' | '\\' | '\0')) {
+            return Err(format!("Invalid filename: {:?}", file_name));
+        }
+        #[cfg(windows)]
+        if is_invalid_windows_filename(&name) {
+            return Err(format!("Invalid filename: {:?}", file_name));
+        }
     }
     Ok(())
 }
@@ -428,5 +480,54 @@ mod tests {
         assert_eq!(fs::read_to_string(&created).unwrap(), "raw bytes payload");
 
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn validate_single_filename_rejects_separators_nul_and_windows_reserved_names() {
+        for bad in [
+            OsStr::new(""),
+            OsStr::new("."),
+            OsStr::new(".."),
+            OsStr::new("a/b.txt"),
+            OsStr::new(r"a\b.txt"),
+            OsStr::new("a\0b.txt"),
+        ] {
+            assert!(
+                validate_single_filename(bad).is_err(),
+                "expected filename to be rejected: {bad:?}"
+            );
+        }
+        assert!(validate_single_filename(OsStr::new("valid_template.md")).is_ok());
+
+        for win_bad in [
+            r"a\b.txt",
+            "a:b.txt",
+            "a*b.txt",
+            "a?b.txt",
+            "a\"b.txt",
+            "a<b.txt",
+            "a>b.txt",
+            "a|b.txt",
+            "ctrl\x07.txt",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "con.txt",
+            "PRN.md",
+            "aux.tar.gz",
+            "NUL",
+            "com1",
+            "COM9.log",
+            "lpt1.txt",
+            "LPT9",
+        ] {
+            assert!(
+                is_invalid_windows_filename(win_bad),
+                "expected Windows name to be rejected: {win_bad:?}"
+            );
+        }
+        assert!(!is_invalid_windows_filename("console.txt"));
+        assert!(!is_invalid_windows_filename("normal-report.md"));
+        assert!(is_invalid_windows_filename(&"a".repeat(256)));
     }
 }

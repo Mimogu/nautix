@@ -29,6 +29,9 @@ pub struct SmartSearch {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SmartSearchStore {
     pub items: Vec<SmartSearch>,
+    /// Populated when an existing smart searches file could not be loaded (unreadable / invalid
+    /// UTF-8) so subsequent `save_to` calls to the same path refuse to silently wipe the file.
+    load_error: Option<(PathBuf, String)>,
 }
 
 impl SmartSearchStore {
@@ -36,10 +39,42 @@ impl SmartSearchStore {
         crate::fs_ops::app_config_dir().map(|dir| dir.join("smart_searches.ini"))
     }
 
-    pub fn load_from(path: &Path) -> Self {
-        let Ok(content) = fs::read_to_string(path) else {
-            return Self::default();
+    #[cfg(test)]
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_ref().map(|(_, msg)| msg.as_str())
+    }
+
+    pub fn try_load_from(path: &Path) -> Result<Self, String> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read smart searches {}: {e}",
+                    path.display()
+                ));
+            }
         };
+        let content = std::str::from_utf8(&bytes).map_err(|e| {
+            format!(
+                "Smart searches file {} contains invalid UTF-8: {e}",
+                path.display()
+            )
+        })?;
+        Ok(Self::parse_ini(content))
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        match Self::try_load_from(path) {
+            Ok(store) => store,
+            Err(err) => Self {
+                load_error: Some((path.to_path_buf(), err)),
+                ..Self::default()
+            },
+        }
+    }
+
+    fn parse_ini(content: &str) -> Self {
 
         let mut items = Vec::new();
         let mut current: Option<SmartSearch> = None;
@@ -108,10 +143,21 @@ impl SmartSearchStore {
             items.push(rule);
         }
 
-        Self { items }
+        Self {
+            items,
+            load_error: None,
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some((ref failed_path, ref reason)) = self.load_error
+            && failed_path == path
+        {
+            return Err(format!(
+                "Refusing to overwrite {}: previous load failed ({reason})",
+                path.display()
+            ));
+        }
         let mut out = String::from("# nautix smart saved searches\n\n");
         for (idx, rule) in self.items.iter().enumerate() {
             let id = sanitize_id(&rule.id, idx);
@@ -745,6 +791,45 @@ mod tests {
         store.save_to(&ini_path).unwrap();
         let loaded = SmartSearchStore::load_from(&ini_path);
         assert_eq!(loaded.items, vec![rule_spaces, rule_non_utf8]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_error_blocks_overwriting_corrupt_or_unreadable_file() {
+        let dir = unique_temp_dir("load-err");
+        let ini_path = dir.join("smart_searches.ini");
+        let invalid = b"[bad]\nroot=/tmp/\xff\n";
+        fs::write(&ini_path, invalid).unwrap();
+
+        let mut loaded = SmartSearchStore::load_from(&ini_path);
+        assert!(loaded.load_error().is_some());
+        loaded.add(SmartSearch {
+            id: "new".into(),
+            name: "New".into(),
+            root: PathBuf::from("/tmp"),
+            name_pattern: String::new(),
+            extensions: vec![],
+            min_size_bytes: None,
+            max_age_days: None,
+            include_hidden: false,
+        });
+        assert!(loaded.save_to(&ini_path).is_err());
+        assert_eq!(fs::read(&ini_path).unwrap(), invalid);
+
+        if unsafe { libc::geteuid() } != 0 {
+            let perm_path = dir.join("unreadable.ini");
+            let orig = b"[keep]\nname=Keep\nroot=/tmp\n";
+            fs::write(&perm_path, orig).unwrap();
+            fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let loaded_ro = SmartSearchStore::load_from(&perm_path);
+            assert!(loaded_ro.load_error().is_some());
+            assert!(loaded_ro.save_to(&perm_path).is_err());
+
+            fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(fs::read(&perm_path).unwrap(), orig);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

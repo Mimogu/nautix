@@ -259,6 +259,11 @@ pub fn classify_file(
             pick((150, 180, 224), (52, 82, 142)),
             "DOC",
         ),
+        "exe" | "msi" | "bat" | "cmd" | "ps1" | "com" => (
+            FileCategory::Executable,
+            pick((94, 216, 142), (16, 114, 58)),
+            "BIN",
+        ),
         _ => {
             if (mode & 0o111) != 0 {
                 (
@@ -412,9 +417,14 @@ pub fn paint_grid_vector_icon(
                     pill.center().x - galley.size().x * 0.5,
                     pill.center().y - galley.size().y * 0.5,
                 );
-                painter
-                    .with_clip_rect(pill.shrink2(egui::vec2(2.0, 0.0)))
-                    .galley(text_pos, galley, color);
+                let text_clip = pill
+                    .shrink2(egui::vec2(2.0, 0.0))
+                    .intersect(painter.clip_rect());
+                if text_clip.is_positive() {
+                    painter
+                        .with_clip_rect(text_clip)
+                        .galley(text_pos, galley, color);
+                }
             }
         }
     }
@@ -479,7 +489,13 @@ fn paint_layered_folder_colored(
     back_color: egui::Color32,
     emblem: Option<FolderEmblem>,
 ) {
-    let r = rect.shrink((rect.height() * 0.04).clamp(0.8, 2.5));
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let shrink = (rect.height() * 0.04)
+        .clamp(0.8, 2.5)
+        .min(rect.width().min(rect.height()) * 0.25);
+    let r = rect.shrink(shrink);
     let w = r.width();
     let h = r.height();
     let rad = (h * 0.145).clamp(2.5, 8.5);
@@ -666,7 +682,13 @@ fn paint_document_sheet(
     color: egui::Color32,
     fill_alpha: u8,
 ) {
-    let fold = (r.width() * 0.28).clamp(3.0, 10.0);
+    if r.width() < 4.0 || r.height() < 4.0 {
+        return;
+    }
+    let fold = (r.width() * 0.28)
+        .clamp(1.2, 10.0)
+        .min(r.width() * 0.45)
+        .min(r.height() * 0.45);
     let rad = (r.height() * 0.12).clamp(1.8, 4.5);
     let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha);
     let fold_fill = egui::Color32::from_rgba_unmultiplied(
@@ -721,6 +743,9 @@ fn paint_doc_icon(
     color: egui::Color32,
     with_lines: bool,
 ) {
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
     let r = rect.shrink2(egui::vec2(rect.width() * 0.14, rect.height() * 0.07));
     paint_document_sheet(painter, r, color, 34);
     if with_lines {
@@ -742,7 +767,10 @@ fn paint_doc_icon(
 }
 
 fn paint_image_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink(1.4);
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let r = rect.shrink(1.4_f32.min(rect.width().min(rect.height()) * 0.25));
     let rad = (r.height() * 0.18).clamp(2.5, 5.5);
     let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
     let hill_back = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95);
@@ -775,7 +803,10 @@ fn paint_image_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Colo
 }
 
 fn paint_video_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink(1.4);
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let r = rect.shrink(1.4_f32.min(rect.width().min(rect.height()) * 0.25));
     let rad = (r.height() * 0.18).clamp(2.5, 5.5);
     let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32);
     painter.rect_filled(r, rad, fill);
@@ -802,7 +833,10 @@ fn paint_video_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Colo
 }
 
 fn paint_audio_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let outer = rect.shrink(1.4);
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let outer = rect.shrink(1.4_f32.min(rect.width().min(rect.height()) * 0.25));
     let rad = (outer.height() * 0.22).clamp(3.0, 6.0);
     painter.rect_filled(
         outer,
@@ -865,6 +899,9 @@ fn paint_code_glyph(painter: &egui::Painter, r: egui::Rect, color: egui::Color32
 }
 
 fn paint_code_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
     let r = rect.shrink2(egui::vec2(rect.width() * 0.12, rect.height() * 0.07));
     paint_document_sheet(painter, r, color, 28);
     let inner = egui::Rect::from_center_size(
@@ -875,6 +912,9 @@ fn paint_code_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color
 }
 
 fn paint_pdf_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
     let r = rect.shrink2(egui::vec2(rect.width() * 0.13, rect.height() * 0.07));
     paint_document_sheet(painter, r, color, 36);
     let band = egui::Rect::from_min_max(
@@ -885,7 +925,10 @@ fn paint_pdf_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color3
 }
 
 fn paint_archive_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink(1.4);
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let r = rect.shrink(1.4_f32.min(rect.width().min(rect.height()) * 0.25));
     let rad = (r.height() * 0.18).clamp(2.5, 5.5);
     let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34);
     let lid_fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 68);
@@ -919,7 +962,10 @@ fn paint_archive_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Co
 }
 
 fn paint_exec_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = rect.shrink(1.4);
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let r = rect.shrink(1.4_f32.min(rect.width().min(rect.height()) * 0.25));
     let rad = (r.height() * 0.18).clamp(2.5, 5.5);
     let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26);
     painter.rect_filled(r, rad, fill);
@@ -989,7 +1035,10 @@ pub fn paint_ui_icon(
     icon: UiIcon,
     color: egui::Color32,
 ) {
-    let raw_r = rect.shrink((rect.width().min(rect.height()) * 0.125).clamp(1.5, 2.2));
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let raw_r = rect.shrink((rect.width().min(rect.height()) * 0.125).clamp(0.5, 2.2));
     let r = if raw_r.width() >= 6.0 && raw_r.height() >= 6.0 {
         let min_x = raw_r.min.x.round();
         let min_y = raw_r.min.y.round();
@@ -1052,8 +1101,9 @@ pub fn paint_ui_icon(
             }
             painter.add(egui::Shape::line(pts, stroke));
             let tip = egui::pos2(c.x + rad * (-0.35f32).cos(), c.y + rad * (-0.35f32).sin());
-            painter.line_segment([tip, tip + egui::vec2(-3.6, -1.0)], stroke);
-            painter.line_segment([tip, tip + egui::vec2(-0.5, -3.8)], stroke);
+            let arrow = (rad * 0.72).max(1.2);
+            painter.line_segment([tip, tip + egui::vec2(-arrow, -arrow * 0.28)], stroke);
+            painter.line_segment([tip, tip + egui::vec2(-arrow * 0.14, -arrow * 1.06)], stroke);
         }
         UiIcon::Sidebar => {
             painter.rect_stroke(r, rad_box, stroke, egui::StrokeKind::Inside);
@@ -2553,6 +2603,7 @@ fn lighten(c: egui::Color32, factor: f32) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use crate::theme::{self, ThemeId};
 
     fn relative_luminance(c: egui::Color32) -> f64 {
@@ -2861,5 +2912,58 @@ mod tests {
         let ql_shapes = render_shape_count(UiIcon::QuickLook);
         assert!(hidden_shapes > filter_shapes, "UiIcon::Hidden must paint eye-off arcs + slash, not funnel");
         assert!(hidden_shapes > ql_shapes, "UiIcon::Hidden must include distinct slash & split arcs vs QuickLook");
+    }
+
+    #[test]
+    fn windows_executables_clip_intersect_and_tiny_rect_guards() {
+        for ext in ["exe", "msi", "bat", "cmd", "ps1", "com", "EXE", "PS1"] {
+            let path = PathBuf::from(format!("tool.{ext}"));
+            let (cat, _, tag) = classify_file(&path, false, 0o644, false);
+            assert_eq!(cat, FileCategory::Executable, "expected Executable for {ext}");
+            assert_eq!(tag, "BIN");
+        }
+
+        // Verify paint_grid_vector_icon intersects with parent clip rect rather than replacing it.
+        let ctx = egui::Context::default();
+        let pal = theme::palette(ThemeId::Obsidian);
+        let parent_clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(30.0, 30.0));
+        let card_area = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(64.0, 64.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let clipped = ui.painter().with_clip_rect(parent_clip);
+            paint_grid_vector_icon(
+                &clipped,
+                card_area,
+                Path::new("notes.txt"),
+                false,
+                false,
+                0o644,
+                &pal,
+            );
+        });
+        assert!(
+            out.shapes.iter().all(|s| {
+                s.clip_rect.max.x <= parent_clip.max.x + 0.01
+                    && s.clip_rect.max.y <= parent_clip.max.y + 0.01
+            }),
+            "grid vector icon must never expand beyond parent clip_rect"
+        );
+        out.textures_delta.clear();
+
+        // Tiny rects (< 4.0) must return cleanly without negative shrink or NaN/self-intersecting fold.
+        for side in [0.0_f32, 1.0, 2.5, 3.9, 4.0, 6.0] {
+            let tiny = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(side, side));
+            let mut tiny_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for name in ["dir", "doc.txt", "code.rs", "app.exe", "img.png", "vid.mp4", "aud.mp3", "arc.zip", "a.pdf"] {
+                    let is_dir = name == "dir";
+                    paint_entry_icon(ui.painter(), tiny, Path::new(name), is_dir, false, 0o644, &pal);
+                    paint_grid_vector_icon(ui.painter(), tiny, Path::new(name), is_dir, false, 0o644, &pal);
+                }
+                paint_ui_icon(ui.painter(), tiny, UiIcon::Refresh, pal.text_primary);
+            });
+            for clipped in &tiny_out.shapes {
+                assert!(clipped.clip_rect.is_finite());
+            }
+            tiny_out.textures_delta.clear();
+        }
     }
 }
