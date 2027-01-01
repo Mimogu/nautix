@@ -709,15 +709,9 @@ fn merge_dir_recursive(
             let src_meta = fs::symlink_metadata(&child_src).ok();
             let can_overwrite = dst_meta.is_file()
                 && src_meta.as_ref().is_some_and(|m| {
-                    can_overwrite_metadata(
-                        op,
-                        m.is_file(),
-                        m.dev(),
-                        m.ino(),
-                        dst_meta.is_file(),
-                        dst_meta.dev(),
-                        dst_meta.ino(),
-                    )
+                    let (sd, si) = meta_dev_ino(m);
+                    let (dd, di) = meta_dev_ino(&dst_meta);
+                    can_overwrite_metadata(op, m.is_file(), sd, si, dst_meta.is_file(), dd, di)
                 });
             let can_merge = src_meta
                 .as_ref()
@@ -992,15 +986,9 @@ fn run_transfer_with_hooks(
             let src_meta = fs::symlink_metadata(src).ok();
             let can_overwrite = dst_meta.is_file()
                 && src_meta.as_ref().is_some_and(|m| {
-                    can_overwrite_metadata(
-                        op,
-                        m.is_file(),
-                        m.dev(),
-                        m.ino(),
-                        dst_meta.is_file(),
-                        dst_meta.dev(),
-                        dst_meta.ino(),
-                    )
+                    let (sd, si) = meta_dev_ino(m);
+                    let (dd, di) = meta_dev_ino(&dst_meta);
+                    can_overwrite_metadata(op, m.is_file(), sd, si, dst_meta.is_file(), dd, di)
                 });
             let can_merge = src_meta
                 .as_ref()
@@ -1237,17 +1225,43 @@ fn same_directory(src: &Path, target_dir: &Path) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn meta_dev_ino(m: &fs::Metadata) -> (u64, u64) {
+    (m.dev(), m.ino())
+}
+
+#[cfg(not(unix))]
+fn meta_dev_ino(m: &fs::Metadata) -> (u64, u64) {
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    (mtime, m.len())
+}
+
 // Exchange changes ctime, so only check it before the swap.
 fn same_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
-    stamp(a) == stamp(b)
+    #[cfg(unix)]
+    {
+        let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        stamp(a) == stamp(b)
+    }
+    #[cfg(not(unix))]
+    {
+        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    }
 }
 
 fn check_unchanged(path: &Path, expected: &fs::Metadata) -> io::Result<()> {
     let current = fs::symlink_metadata(path)?;
-    if !same_version(&current, expected)
-        || (current.ctime(), current.ctime_nsec()) != (expected.ctime(), expected.ctime_nsec())
-    {
+    #[cfg(unix)]
+    let ctime_changed =
+        (current.ctime(), current.ctime_nsec()) != (expected.ctime(), expected.ctime_nsec());
+    #[cfg(not(unix))]
+    let ctime_changed = false;
+    if !same_version(&current, expected) || ctime_changed {
         return Err(io::Error::other(format!("{} changed; retry the transfer", path.display())));
     }
     Ok(())
@@ -1285,8 +1299,7 @@ fn replace_file(
         // substituted between fd verification and the exchange, this catches it.
         let current_incoming = fs::symlink_metadata(incoming)?;
         let current_dst = fs::symlink_metadata(dst)?;
-        let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
-        if stamp(&current_incoming) != stamp(old) || stamp(&current_dst) != stamp(new) {
+        if !same_version(&current_incoming, old) || !same_version(&current_dst, new) {
             // Roll back: swap again to restore both endpoints.
             let _ = fs_ops::rename_exchange(incoming, dst);
             return Err(io::Error::other("File changed; overwrite rolled back"));
@@ -1409,8 +1422,12 @@ fn copy_file_chunked_with(
     } else {
         dst.to_owned()
     };
-    let mut writer = File::options().write(true).create_new(true).mode(0o600).open(&output)?;
-    let owned_id = writer.metadata().ok().map(|m| (m.dev(), m.ino()));
+    let mut open_opts = File::options();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut writer = open_opts.open(&output)?;
+    let owned_id = writer.metadata().ok().map(|m| meta_dev_ino(&m));
     let write_res = (|| -> io::Result<u64> {
         let bytes_written =
             stream_contents(src, &mut reader, &mut writer, cancel, bytes_done, on_progress)?;
@@ -1459,7 +1476,7 @@ fn copy_file_chunked_with(
     })();
     if result.is_err()
         && let (Some(owned), Ok(current)) = (owned_id, fs::symlink_metadata(&output))
-        && owned == (current.dev(), current.ino())
+        && owned == meta_dev_ino(&current)
     {
         let _ = fs::remove_file(&output);
     }
