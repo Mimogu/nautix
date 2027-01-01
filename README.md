@@ -11,12 +11,13 @@
     <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/Platform-Linux%20(Wayland%20%26%20X11)-blue?style=flat-square&logo=linux" alt="Linux Wayland & X11" />
     <img src="https://img.shields.io/badge/GUI-egui%20%2F%20eframe-6366f1?style=flat-square" alt="egui / eframe" />
-    <img src="https://img.shields.io/badge/Tests-432%20passing-10b981?style=flat-square" alt="432 tests passing" />
+    <img src="https://img.shields.io/badge/Tests-433%20passing-10b981?style=flat-square" alt="433 tests passing" />
   </p>
 
   <p>
     <a href="#highlights">Highlights</a> •
     <a href="#screenshots">Screenshots</a> •
+    <a href="#linux-environment-support">Linux Support</a> •
     <a href="#installation">Installation</a> •
     <a href="#keyboard-shortcuts">Shortcuts</a> •
     <a href="#safety-guarantees">Safety</a> •
@@ -78,6 +79,19 @@ Nautix combines the responsiveness of a native Rust GUI with the depth of a desk
     </td>
   </tr>
 </table>
+
+---
+
+## Linux Environment Support
+
+Nautix is engineered and verified to run cleanly across modern and minimal Linux desktop environments without crashes or missing-dependency failures:
+
+| Environment | Status | Notes |
+| :--- | :--- | :--- |
+| **Pure Wayland** (Hyprland, Sway, labwc, GNOME, KDE Plasma) | Verified | Native Wayland `app_id` (`nautix`), `wl-copy`/`wl-paste` clipboard, XDG Desktop Portals |
+| **Wayland + XWayland** | Verified | Prefers native Wayland with automatic `wl-clipboard` → `xclip` → `xsel` fallback |
+| **Pure X11** (i3, XFCE, Openbox, Cinnamon, MATE, Xvfb) | Verified | Native X11 windowing, automatic `xclip` → `xsel` clipboard fallback |
+| **Minimal / Stripped Linux** (no D-Bus, no GVFS, no optional CLI tools) | Verified | Graceful degradation across MIME open, thumbnails, archives, Git badges, and drives |
 
 ---
 

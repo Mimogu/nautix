@@ -3689,8 +3689,8 @@ mod tests {
     #[test]
     fn parses_udisksctl_mount_output_with_and_without_spaces() {
         assert_eq!(
-            parse_udisksctl_mount_output("Mounted /dev/sdb1 at /run/media/mimogu/Ventoy.\n"),
-            Some(PathBuf::from("/run/media/mimogu/Ventoy"))
+            parse_udisksctl_mount_output("Mounted /dev/sdb1 at /run/media/user/Ventoy.\n"),
+            Some(PathBuf::from("/run/media/user/Ventoy"))
         );
         assert_eq!(
             parse_udisksctl_mount_output("Mounted /dev/sdc1 at /run/media/user/My USB Drive."),

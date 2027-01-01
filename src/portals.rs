@@ -405,7 +405,7 @@ mod tests {
     fn direct_open_runs_first_for_normal_open_and_falls_back_to_portal_on_error() {
         let mut portal_called = false;
         let msg = open_file_with_strategy(
-            "FATIMA KEITA.pdf",
+            "Sample Report.pdf",
             false,
             || Ok(()),
             || {
@@ -413,12 +413,12 @@ mod tests {
                 PortalOpenOutcome::Opened
             },
         );
-        assert_eq!(msg, "Opened FATIMA KEITA.pdf");
+        assert_eq!(msg, "Opened Sample Report.pdf");
         assert!(!portal_called);
 
         let mut portal_called = false;
         let msg = open_file_with_strategy(
-            "FATIMA KEITA.pdf",
+            "Sample Report.pdf",
             false,
             || Err("gio open failed".to_owned()),
             || {
@@ -426,11 +426,11 @@ mod tests {
                 PortalOpenOutcome::Opened
             },
         );
-        assert_eq!(msg, "Opened FATIMA KEITA.pdf");
+        assert_eq!(msg, "Opened Sample Report.pdf");
         assert!(portal_called);
 
         let msg = open_file_with_strategy(
-            "FATIMA KEITA.pdf",
+            "Sample Report.pdf",
             false,
             || Err("gio open failed".to_owned()),
             || PortalOpenOutcome::Failed("portal unavailable".to_owned()),
@@ -442,7 +442,7 @@ mod tests {
 
         let mut direct_called = false;
         let msg = open_file_with_strategy(
-            "FATIMA KEITA.pdf",
+            "Sample Report.pdf",
             true,
             || {
                 direct_called = true;
@@ -450,7 +450,7 @@ mod tests {
             },
             || PortalOpenOutcome::Opened,
         );
-        assert_eq!(msg, "Opened FATIMA KEITA.pdf via Open With portal");
+        assert_eq!(msg, "Opened Sample Report.pdf via Open With portal");
         assert!(!direct_called);
     }
 

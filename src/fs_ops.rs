@@ -3973,36 +3973,78 @@ pub fn parse_uri_list_paths(raw: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Writes `text/uri-list` to the Linux OS clipboard (`wl-copy` on Wayland, `xclip` on X11) on a detached background thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardBackend {
+    WlClipboard,
+    Xclip,
+    Xsel,
+}
+
+fn has_nonempty_env(var: &str) -> bool {
+    std::env::var_os(var).is_some_and(|v| !v.is_empty())
+}
+
+fn clipboard_backend_order(has_wayland: bool, has_x11: bool) -> Vec<ClipboardBackend> {
+    let mut order = Vec::with_capacity(3);
+    if has_wayland {
+        order.push(ClipboardBackend::WlClipboard);
+    }
+    if has_x11 {
+        order.push(ClipboardBackend::Xclip);
+        order.push(ClipboardBackend::Xsel);
+    }
+    order
+}
+
+/// Writes `text/uri-list` to the Linux OS clipboard (`wl-copy` on Wayland, with `xclip` / `xsel`
+/// fallback on XWayland and X11) on a detached background thread.
 pub fn write_os_file_clipboard(paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
     let payload = encode_uri_list(&paths);
+    let backends = clipboard_backend_order(
+        has_nonempty_env("WAYLAND_DISPLAY"),
+        has_nonempty_env("DISPLAY"),
+    );
+    if backends.is_empty() {
+        return;
+    }
     std::thread::spawn(move || {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let mut cmd = if is_wayland {
-            let mut c = Command::new("wl-copy");
-            c.args(["--type", "text/uri-list"]);
-            c
-        } else {
-            let mut c = Command::new("xclip");
-            c.args(["-selection", "clipboard", "-t", "text/uri-list"]);
-            c
-        };
-        if let Ok(mut child) = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(payload.as_bytes());
+        for backend in backends {
+            let mut cmd = match backend {
+                ClipboardBackend::WlClipboard => {
+                    let mut c = Command::new("wl-copy");
+                    c.args(["--type", "text/uri-list"]);
+                    c
+                }
+                ClipboardBackend::Xclip => {
+                    let mut c = Command::new("xclip");
+                    c.args(["-selection", "clipboard", "-t", "text/uri-list"]);
+                    c
+                }
+                ClipboardBackend::Xsel => {
+                    let mut c = Command::new("xsel");
+                    c.args(["--clipboard", "--input"]);
+                    c
+                }
+            };
+            if let Ok(mut child) = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(payload.as_bytes());
+                }
+                if child.wait().is_ok_and(|s| s.success()) {
+                    return;
+                }
             }
-            let _ = child.wait();
         }
     });
 }
@@ -4128,36 +4170,80 @@ fn read_os_clipboard_payload_with(
     None
 }
 
+fn decode_xsel_clipboard_bytes(bytes: &[u8]) -> Option<ClipboardPayload> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let paths = parse_uri_list_paths(&text);
+    if !paths.is_empty() {
+        return Some(ClipboardPayload::Files(paths));
+    }
+    if text.is_empty() {
+        None
+    } else {
+        Some(ClipboardPayload::Text(text.into_owned()))
+    }
+}
+
 /// Reads the Linux OS clipboard (`Files`, `ImagePng`, or `Text`) via `wl-paste --list-types`
-/// (Wayland) or `xclip -t TARGETS` (X11), bounded by a wall-clock timeout and a 20 MiB cap.
+/// (Wayland), falling back to `xclip -t TARGETS` and `xsel --clipboard --output` (XWayland/X11),
+/// bounded by a wall-clock timeout and a 20 MiB cap.
 pub fn read_os_clipboard_payload() -> Option<ClipboardPayload> {
-    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    read_os_clipboard_payload_with(
-        || {
-            let mut cmd = if is_wayland {
-                let mut c = Command::new("wl-paste");
-                c.arg("--list-types");
-                c
-            } else {
-                let mut c = Command::new("xclip");
-                c.args(["-o", "-selection", "clipboard", "-t", "TARGETS"]);
-                c
-            };
-            run_command_output_with_timeout(&mut cmd, CLIPBOARD_READ_TIMEOUT, MAX_CLIPBOARD_TARGETS_BYTES)
-        },
-        |mime, max_bytes| {
-            let mut cmd = if is_wayland {
-                let mut c = Command::new("wl-paste");
-                c.args(["--no-newline", "--type", mime]);
-                c
-            } else {
-                let mut c = Command::new("xclip");
-                c.args(["-o", "-selection", "clipboard", "-t", mime]);
-                c
-            };
-            run_command_output_with_timeout(&mut cmd, CLIPBOARD_PAYLOAD_TIMEOUT, max_bytes)
-        },
-    )
+    let backends = clipboard_backend_order(
+        has_nonempty_env("WAYLAND_DISPLAY"),
+        has_nonempty_env("DISPLAY"),
+    );
+    for backend in backends {
+        let payload = match backend {
+            ClipboardBackend::WlClipboard => read_os_clipboard_payload_with(
+                || {
+                    let mut c = Command::new("wl-paste");
+                    c.arg("--list-types");
+                    run_command_output_with_timeout(
+                        &mut c,
+                        CLIPBOARD_READ_TIMEOUT,
+                        MAX_CLIPBOARD_TARGETS_BYTES,
+                    )
+                },
+                |mime, max_bytes| {
+                    let mut c = Command::new("wl-paste");
+                    c.args(["--no-newline", "--type", mime]);
+                    run_command_output_with_timeout(&mut c, CLIPBOARD_PAYLOAD_TIMEOUT, max_bytes)
+                },
+            ),
+            ClipboardBackend::Xclip => read_os_clipboard_payload_with(
+                || {
+                    let mut c = Command::new("xclip");
+                    c.args(["-o", "-selection", "clipboard", "-t", "TARGETS"]);
+                    run_command_output_with_timeout(
+                        &mut c,
+                        CLIPBOARD_READ_TIMEOUT,
+                        MAX_CLIPBOARD_TARGETS_BYTES,
+                    )
+                },
+                |mime, max_bytes| {
+                    let mut c = Command::new("xclip");
+                    c.args(["-o", "-selection", "clipboard", "-t", mime]);
+                    run_command_output_with_timeout(&mut c, CLIPBOARD_PAYLOAD_TIMEOUT, max_bytes)
+                },
+            ),
+            ClipboardBackend::Xsel => {
+                let mut c = Command::new("xsel");
+                c.args(["--clipboard", "--output"]);
+                run_command_output_with_timeout(
+                    &mut c,
+                    CLIPBOARD_PAYLOAD_TIMEOUT,
+                    MAX_CLIPBOARD_PAYLOAD_BYTES,
+                )
+                .and_then(|bytes| decode_xsel_clipboard_bytes(&bytes))
+            }
+        };
+        if payload.is_some() {
+            return payload;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -6050,5 +6136,41 @@ rootfs / rootfs rw 0 0\n\
         assert!(!new_dir.join("broken.ini").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clipboard_backend_order_covers_wayland_x11_xwayland_and_headless() {
+        assert_eq!(
+            clipboard_backend_order(true, false),
+            vec![ClipboardBackend::WlClipboard]
+        );
+        assert_eq!(
+            clipboard_backend_order(false, true),
+            vec![ClipboardBackend::Xclip, ClipboardBackend::Xsel]
+        );
+        assert_eq!(
+            clipboard_backend_order(true, true),
+            vec![
+                ClipboardBackend::WlClipboard,
+                ClipboardBackend::Xclip,
+                ClipboardBackend::Xsel,
+            ]
+        );
+        assert!(clipboard_backend_order(false, false).is_empty());
+
+        assert_eq!(decode_xsel_clipboard_bytes(b""), None);
+        assert_eq!(
+            decode_xsel_clipboard_bytes(b"hello linux"),
+            Some(ClipboardPayload::Text("hello linux".to_owned()))
+        );
+        let dir = make_temp_dir("xsel-clip");
+        let demo = dir.join("demo file.txt");
+        fs::write(&demo, "ok").unwrap();
+        let uri_list = encode_uri_list(std::slice::from_ref(&demo));
+        assert_eq!(
+            decode_xsel_clipboard_bytes(uri_list.as_bytes()),
+            Some(ClipboardPayload::Files(vec![demo]))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

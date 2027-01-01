@@ -51,7 +51,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Nautix — lightweight native Linux GUI file manager written in Rust with egui/eframe"
 arch=('x86_64' 'aarch64')
-url="https://github.com/YOUR_USERNAME/nautix"
+url="https://github.com/Mimogu/nautix"
 license=('MIT')
 depends=(
   'gcc-libs'

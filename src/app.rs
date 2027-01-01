@@ -33074,8 +33074,8 @@ mod tests {
             object_path: "/org/freedesktop/UDisks2/block_devices/sda1".to_owned(),
             drive_object_path: Some("/org/freedesktop/UDisks2/drives/Ventoy".to_owned()),
             label: "Ventoy".to_owned(),
-            mount_point: PathBuf::from("/run/media/mimogu/Ventoy"),
-            blockers: vec!["xdg-document-portal (PID 1496) — FATIMA KEITA.pdf".to_owned()],
+            mount_point: PathBuf::from("/run/media/user/Ventoy"),
+            blockers: vec!["xdg-document-portal (PID 1496) — report.pdf".to_owned()],
             is_power_off: false,
         });
         for theme_id in [ThemeId::Midnight, ThemeId::Daylight] {
