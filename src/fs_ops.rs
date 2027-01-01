@@ -1907,17 +1907,35 @@ pub fn delete_permanently(path: &Path) -> io::Result<()> {
 pub fn open_with_default_app(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", ""])
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        spawn_detached(&mut cmd)
-            .map_err(|e| format!("Failed to launch default application: {e}"))?;
-        return Ok(());
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SW_SHOWNORMAL = 1; ShellExecuteW returns > 32 on success.
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if rc > 32 {
+            return Ok(());
+        }
+        return Err(format!("Failed to launch default application (ShellExecuteW code {rc})"));
     }
     #[cfg(unix)]
     {
@@ -1956,8 +1974,26 @@ fn safe_dash_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Detect user-relevant mounted filesystems from `/proc/mounts`.
+/// Detect user-relevant mounted filesystems (`/proc/mounts` on Linux, drive letters on Windows).
 pub fn detect_mounts() -> Vec<(String, PathBuf)> {
+    #[cfg(windows)]
+    {
+        let mut mounts = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let root = PathBuf::from(format!("{}:\\", letter as char));
+            if root.exists() {
+                let label = if letter == b'C' {
+                    "Local Disk (C:)".to_owned()
+                } else {
+                    format!("Drive ({}:)", letter as char)
+                };
+                mounts.push((label, root));
+            }
+        }
+        return mounts;
+    }
+    #[cfg(not(windows))]
+    {
     let Ok(content) = fs::read_to_string("/proc/mounts") else {
         return Vec::new();
     };
@@ -1991,6 +2027,7 @@ pub fn detect_mounts() -> Vec<(String, PathBuf)> {
         }
     }
     mounts
+    }
 }
 
 fn unescape_mount_path(raw: &str) -> String {
@@ -3115,26 +3152,31 @@ pub fn list_location_suggestions(
         return results;
     }
 
-    let (parent_dir, name_prefix): (Option<PathBuf>, &str) = if expanded.ends_with('/') {
-        let dir_str = expanded.trim_end_matches('/');
-        let p = if dir_str.is_empty() {
-            PathBuf::from("/")
+    let (parent_dir, name_prefix): (Option<PathBuf>, &str) =
+        if expanded.ends_with('/') || expanded.ends_with('\\') {
+            let dir_str = expanded.trim_end_matches(['/', '\\']);
+            let p = if dir_str.is_empty() {
+                PathBuf::from("/")
+            } else if dir_str.len() == 2 && dir_str.as_bytes()[1] == b':' {
+                PathBuf::from(format!("{dir_str}\\"))
+            } else {
+                PathBuf::from(dir_str)
+            };
+            (Some(p), "")
+        } else if let Some(slash_idx) = expanded.rfind(['/', '\\']) {
+            let raw_parent = &expanded[..slash_idx];
+            let dir_str = raw_parent.trim_end_matches(['/', '\\']);
+            let p = if dir_str.is_empty() {
+                PathBuf::from("/")
+            } else if dir_str.len() == 2 && dir_str.as_bytes()[1] == b':' {
+                PathBuf::from(format!("{dir_str}\\"))
+            } else {
+                PathBuf::from(dir_str)
+            };
+            (Some(p), &expanded[slash_idx + 1..])
         } else {
-            PathBuf::from(dir_str)
+            (None, expanded.as_str())
         };
-        (Some(p), "")
-    } else if let Some(slash_idx) = expanded.rfind('/') {
-        let raw_parent = &expanded[..slash_idx];
-        let dir_str = raw_parent.trim_end_matches('/');
-        let p = if dir_str.is_empty() {
-            PathBuf::from("/")
-        } else {
-            PathBuf::from(dir_str)
-        };
-        (Some(p), &expanded[slash_idx + 1..])
-    } else {
-        (None, expanded.as_str())
-    };
 
     let prefix_lower = name_prefix.to_lowercase();
     let include_hidden = show_hidden || name_prefix.starts_with('.');
@@ -3454,7 +3496,7 @@ impl Default for FmPrefs {
             enable_type_ahead: true,
             inline_rename_enabled: true,
             destructive_dialog_focus_confirm: true,
-            double_click_empty_goes_up: true,
+            double_click_empty_goes_up: false,
             spring_loaded_folders: true,
             auto_select_created: true,
             show_toast_notifications: true,
@@ -4429,6 +4471,27 @@ pub fn write_os_file_clipboard(paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
+    #[cfg(windows)]
+    {
+        std::thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            let quoted: Vec<String> = paths
+                .iter()
+                .map(|p| format!("'{}'", p.to_string_lossy().replace('\'', "''")))
+                .collect();
+            let script = format!("Set-Clipboard -Path @({})", quoted.join(","));
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000);
+            let _ = cmd.status();
+        });
+        return;
+    }
+    #[cfg(not(windows))]
+    {
     let payload = encode_uri_list(&paths);
     let backends = clipboard_backend_order(
         has_nonempty_env("WAYLAND_DISPLAY"),
@@ -4474,6 +4537,7 @@ pub fn write_os_file_clipboard(paths: Vec<PathBuf>) {
             }
         }
     });
+    }
 }
 
 const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(750);
@@ -4617,6 +4681,45 @@ fn decode_xsel_clipboard_bytes(bytes: &[u8]) -> Option<ClipboardPayload> {
 /// (Wayland), falling back to `xclip -t TARGETS` and `xsel --clipboard --output` (XWayland/X11),
 /// bounded by a wall-clock timeout and a 20 MiB cap.
 pub fn read_os_clipboard_payload() -> Option<ClipboardPayload> {
+    #[cfg(windows)]
+    {
+        // 1. Check for copied files (FileDropList) first.
+        let mut drop_cmd = Command::new("powershell.exe");
+        drop_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName }",
+        ]);
+        if let Some(bytes) =
+            run_command_output_with_timeout(&mut drop_cmd, CLIPBOARD_PAYLOAD_TIMEOUT, MAX_CLIPBOARD_URI_BYTES)
+        {
+            let paths: Vec<PathBuf> = String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.symlink_metadata().is_ok())
+                .collect();
+            if !paths.is_empty() {
+                return Some(ClipboardPayload::Files(paths));
+            }
+        }
+        // 2. Fallback to plain text clipboard.
+        let mut text_cmd = Command::new("powershell.exe");
+        text_cmd.args(["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"]);
+        if let Some(bytes) =
+            run_command_output_with_timeout(&mut text_cmd, CLIPBOARD_PAYLOAD_TIMEOUT, MAX_CLIPBOARD_PAYLOAD_BYTES)
+        {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if !text.is_empty() {
+                return Some(ClipboardPayload::Text(text));
+            }
+        }
+        return None;
+    }
+    #[cfg(not(windows))]
+    {
     let backends = clipboard_backend_order(
         has_nonempty_env("WAYLAND_DISPLAY"),
         has_nonempty_env("DISPLAY"),
@@ -4671,6 +4774,7 @@ pub fn read_os_clipboard_payload() -> Option<ClipboardPayload> {
         }
     }
     None
+    }
 }
 
 #[cfg(all(test, unix))]

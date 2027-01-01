@@ -241,8 +241,56 @@ fn relative_base_for_trash_root(trash_root: &Path) -> Option<PathBuf> {
 }
 
 pub fn list_trash_items() -> Vec<TrashItem> {
-    let roots = discover_trash_roots();
-    list_trash_items_in_roots(&roots)
+    #[cfg(windows)]
+    {
+        let Ok(raw_items) = trash::os_limited::list() else {
+            return Vec::new();
+        };
+        let mut items: Vec<TrashItem> = raw_items
+            .into_iter()
+            .map(|ti| {
+                let trash_name = ti.name.to_string_lossy().into_owned();
+                let original_path = ti.original_path();
+                let deletion_date = chrono::DateTime::from_timestamp(ti.time_deleted, 0)
+                    .map(|dt| {
+                        dt.with_timezone(&Local)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let meta = trash::os_limited::metadata(&ti).ok();
+                let is_dir = meta
+                    .as_ref()
+                    .is_some_and(|m| matches!(m.size, trash::TrashItemSize::Entries(_)));
+                let size = meta
+                    .map(|m| match m.size {
+                        trash::TrashItemSize::Bytes(b) => b,
+                        trash::TrashItemSize::Entries(_) => 0,
+                    })
+                    .unwrap_or(0);
+                TrashItem {
+                    trash_name,
+                    trashed_path: PathBuf::from(ti.id),
+                    info_path: PathBuf::new(),
+                    original_path,
+                    deletion_date,
+                    is_dir,
+                    size,
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.deletion_date
+                .cmp(&a.deletion_date)
+                .then_with(|| fs_ops::compare_natural_ci(&a.trash_name, &b.trash_name))
+        });
+        return items;
+    }
+    #[cfg(not(windows))]
+    {
+        let roots = discover_trash_roots();
+        list_trash_items_in_roots(&roots)
+    }
 }
 
 pub fn list_trash_items_in_roots(roots: &[PathBuf]) -> Vec<TrashItem> {
@@ -260,8 +308,15 @@ pub fn list_trash_items_in_roots(roots: &[PathBuf]) -> Vec<TrashItem> {
 }
 
 pub fn trash_item_count() -> usize {
-    let roots = discover_trash_roots();
-    trash_item_count_in_roots(&roots)
+    #[cfg(windows)]
+    {
+        return trash::os_limited::list().map(|v| v.len()).unwrap_or(0);
+    }
+    #[cfg(not(windows))]
+    {
+        let roots = discover_trash_roots();
+        trash_item_count_in_roots(&roots)
+    }
 }
 
 pub fn trash_item_count_in_roots(roots: &[PathBuf]) -> usize {
@@ -710,6 +765,21 @@ pub fn restore_trashed_record(
 
 /// Restores a trashed item to its original path (recreating parent dirs and avoiding overwrites).
 pub fn restore_trash_item(item: &TrashItem) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let list = trash::os_limited::list()
+            .map_err(|e| format!("Failed to read Recycle Bin: {e}"))?;
+        let target = list
+            .into_iter()
+            .find(|ti| PathBuf::from(&ti.id) == item.trashed_path)
+            .ok_or_else(|| format!("Recycle Bin item '{}' no longer exists", item.trash_name))?;
+        let dst = target.original_path();
+        trash::os_limited::restore_all([target])
+            .map_err(|e| format!("Restore failed for {}: {e}", item.trash_name))?;
+        return Ok(dst);
+    }
+    #[cfg(not(windows))]
+    {
     let parent = item
         .original_path
         .parent()
@@ -734,23 +804,53 @@ pub fn restore_trash_item(item: &TrashItem) -> Result<PathBuf, String> {
         .map_err(|e| format!("Restore failed for {}: {e}", item.trash_name))?;
     let _ = fs::remove_file(&item.info_path);
     Ok(dst)
+    }
 }
 
 /// Permanently deletes a single trashed item and its `.trashinfo` metadata file.
 pub fn delete_trash_item_permanently(item: &TrashItem) -> Result<(), String> {
-    fs_ops::delete_permanently(&item.trashed_path)
-        .map_err(|e| format!("Delete failed for {}: {e}", item.trash_name))?;
-    let _ = fs::remove_file(&item.info_path);
-    Ok(())
+    #[cfg(windows)]
+    {
+        let list = trash::os_limited::list()
+            .map_err(|e| format!("Failed to read Recycle Bin: {e}"))?;
+        let target = list
+            .into_iter()
+            .find(|ti| PathBuf::from(&ti.id) == item.trashed_path)
+            .ok_or_else(|| format!("Recycle Bin item '{}' no longer exists", item.trash_name))?;
+        trash::os_limited::purge_all([target])
+            .map_err(|e| format!("Delete failed for {}: {e}", item.trash_name))?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        fs_ops::delete_permanently(&item.trashed_path)
+            .map_err(|e| format!("Delete failed for {}: {e}", item.trash_name))?;
+        let _ = fs::remove_file(&item.info_path);
+        Ok(())
+    }
 }
 
-/// Empties the user's FreeDesktop Trash directory and all discovered per-volume Trash roots.
+/// Empties the user's Trash (FreeDesktop Trash on Linux, Recycle Bin on Windows).
 pub fn empty_trash() -> Result<usize, String> {
-    let roots = discover_trash_roots();
-    if roots.is_empty() {
-        return Err("Cannot locate Trash directory".to_owned());
+    #[cfg(windows)]
+    {
+        let list = trash::os_limited::list()
+            .map_err(|e| format!("Failed to read Recycle Bin: {e}"))?;
+        let count = list.len();
+        if count > 0 {
+            trash::os_limited::purge_all(list)
+                .map_err(|e| format!("Empty Recycle Bin failed: {e}"))?;
+        }
+        return Ok(count);
     }
-    empty_trash_in_roots(&roots)
+    #[cfg(not(windows))]
+    {
+        let roots = discover_trash_roots();
+        if roots.is_empty() {
+            return Err("Cannot locate Trash directory".to_owned());
+        }
+        empty_trash_in_roots(&roots)
+    }
 }
 
 /// Empties all specified Trash roots, aggregating removed counts and any partial errors.

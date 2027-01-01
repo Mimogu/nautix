@@ -74,15 +74,27 @@ impl Default for FolderTreeModel {
 }
 
 impl FolderTreeModel {
-    /// Creates a new tree model rooted at `$HOME` (if available) and `/`.
+    /// Creates a new tree model rooted at `$HOME` (if available) and `/` (Unix) or drive letters (Windows).
     pub fn new() -> Self {
         let mut roots = Vec::new();
         if let Some(home) = dirs::home_dir() {
             roots.push(FolderTreeNode::new("Home".to_owned(), home));
         }
-        let root_path = PathBuf::from("/");
-        if !roots.iter().any(|r| r.path == root_path) {
-            roots.push(FolderTreeNode::new("Root (/)".to_owned(), root_path));
+        #[cfg(unix)]
+        {
+            let root_path = PathBuf::from("/");
+            if !roots.iter().any(|r| r.path == root_path) {
+                roots.push(FolderTreeNode::new("Root (/)".to_owned(), root_path));
+            }
+        }
+        #[cfg(windows)]
+        {
+            for letter in b'A'..=b'Z' {
+                let drive = PathBuf::from(format!("{}:\\", letter as char));
+                if drive.exists() && !roots.iter().any(|r| r.path == drive) {
+                    roots.push(FolderTreeNode::new(format!("{}:\\", letter as char), drive));
+                }
+            }
         }
         Self {
             roots,

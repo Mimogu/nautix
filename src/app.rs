@@ -10167,14 +10167,35 @@ impl NautixApp {
                             .show(ui, |ui| {
                                 ui.horizontal_centered(|ui| {
                                     ui.spacing_mut().item_spacing.x = 1.0;
-                                    for (i, comp) in current_dir.components().enumerate() {
+                                    // Build platform-clean breadcrumb segments (merges Windows Prefix + RootDir into e.g. `C:\`).
+                                    let mut crumb_segments: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+                                    let mut raw_comps = current_dir.components().peekable();
+                                    while let Some(comp) = raw_comps.next() {
                                         let parent_for_siblings = accum.clone();
-                                        accum.push(comp.as_os_str());
-                                        let label = if i == 0 {
-                                            "/".to_owned()
-                                        } else {
-                                            comp.as_os_str().to_string_lossy().into_owned()
-                                        };
+                                        match comp {
+                                            std::path::Component::Prefix(pref) => {
+                                                accum.push(pref.as_os_str());
+                                                let mut label = pref.as_os_str().to_string_lossy().into_owned();
+                                                if matches!(raw_comps.peek(), Some(std::path::Component::RootDir)) {
+                                                    let root_c = raw_comps.next().unwrap();
+                                                    accum.push(root_c.as_os_str());
+                                                    label.push('\\');
+                                                }
+                                                crumb_segments.push((label, accum.clone(), parent_for_siblings));
+                                            }
+                                            std::path::Component::RootDir => {
+                                                accum.push(comp.as_os_str());
+                                                crumb_segments.push(("/".to_owned(), accum.clone(), parent_for_siblings));
+                                            }
+                                            _ => {
+                                                accum.push(comp.as_os_str());
+                                                let label = comp.as_os_str().to_string_lossy().into_owned();
+                                                crumb_segments.push((label, accum.clone(), parent_for_siblings));
+                                            }
+                                        }
+                                    }
+                                    for (i, (label, seg_path, parent_for_siblings)) in crumb_segments.into_iter().enumerate() {
+                                        accum = seg_path;
                                         if i > 0 {
                                             let sib_parent = parent_for_siblings.clone();
                                             let cur_accum = accum.clone();
@@ -33670,16 +33691,17 @@ mod tests {
         click_button_by_label(&ctx, &mut app, "Undo", w, h);
         assert!(f_ren.exists(), "Clicking Undo on toast must revert rename");
 
-        // 8. Full FmPrefs roundtrip for all 5 new QoL settings
+        // 8. Full FmPrefs roundtrip for all 5 new QoL settings (double_click_empty_goes_up defaults to false)
+        assert!(!FmPrefs::default().double_click_empty_goes_up);
         app.prefs.destructive_dialog_focus_confirm = false;
-        app.prefs.double_click_empty_goes_up = false;
+        app.prefs.double_click_empty_goes_up = true;
         app.prefs.spring_loaded_folders = false;
         app.prefs.auto_select_created = false;
         app.prefs.show_toast_notifications = false;
         app.save_prefs();
         let reloaded = FmPrefs::load_from(&prefs_file);
         assert!(!reloaded.destructive_dialog_focus_confirm);
-        assert!(!reloaded.double_click_empty_goes_up);
+        assert!(reloaded.double_click_empty_goes_up);
         assert!(!reloaded.spring_loaded_folders);
         assert!(!reloaded.auto_select_created);
         assert!(!reloaded.show_toast_notifications);
@@ -39922,7 +39944,7 @@ mod tests {
         caps_term.terminals.installed = vec![sys_caps::DetectedApp::new("foot", "Foot")];
         caps_term.terminals.env_terminal = None;
         app.sys_caps = Arc::new(caps_term);
-        run_frame(&ctx, &mut app, 1200.0, 760.0);
+        run_frame(&ctx, &mut app, 1200.0, 960.0);
         let pane_rect = app.pane_rects[0].expect("left pane rect must exist");
         let right_click_empty = egui::pos2(pane_rect.center().x, pane_rect.bottom() - 40.0);
         for pressed in [true, false] {
@@ -39930,7 +39952,7 @@ mod tests {
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(1200.0, 760.0),
+                        egui::vec2(1200.0, 960.0),
                     )),
                     events: vec![
                         egui::Event::PointerMoved(right_click_empty),
@@ -39947,7 +39969,7 @@ mod tests {
             );
             out.textures_delta.clear();
         }
-        let ctx_shapes = run_frame_shapes(&ctx, &mut app, 1200.0, 760.0);
+        let ctx_shapes = run_frame_shapes(&ctx, &mut app, 1200.0, 960.0);
         assert!(
             shapes_contain_substring(&ctx_shapes, "Open Terminal Here (Foot)"),
             "Empty-space context menu must display dynamic terminal label"
