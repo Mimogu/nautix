@@ -25,7 +25,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxi-dev libxrandr-dev libgl1-mesa-dev libglib2.0-bin \
-            ffmpeg poppler-utils librsvg2-bin xterm dbus-x11 gvfs gvfs-backends
+            ffmpeg poppler-utils librsvg2-bin xterm dbus-x11 gvfs gvfs-backends \
+            zip unzip zstd
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (-D warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -38,7 +39,7 @@ jobs:
             RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
             HOME="$ISO/home" XDG_CONFIG_HOME="$ISO/cfg" \
             XDG_CACHE_HOME="$ISO/cache" XDG_DATA_HOME="$ISO/data" TMPDIR="$ISO/tmp" \
-            cargo test --locked -- --test-threads=8
+            cargo test --locked -- --test-threads=4
 
   windows:
     name: Windows (check & build)

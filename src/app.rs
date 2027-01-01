@@ -39940,13 +39940,14 @@ mod tests {
 
         // 5. Empty-space context menu labels "Open Terminal Here (Foot)" (preserving "Open Terminal Here")
         app.caps_rx = None;
+        app.prefs.custom_terminal.clear();
         let mut caps_term = (*app.sys_caps).clone();
         caps_term.terminals.installed = vec![sys_caps::DetectedApp::new("foot", "Foot")];
         caps_term.terminals.env_terminal = None;
         app.sys_caps = Arc::new(caps_term);
         run_frame(&ctx, &mut app, 1200.0, 960.0);
         let pane_rect = app.pane_rects[0].expect("left pane rect must exist");
-        let right_click_empty = egui::pos2(pane_rect.center().x, pane_rect.bottom() - 40.0);
+        let right_click_empty = egui::pos2(pane_rect.center().x, pane_rect.top() + 180.0);
         for pressed in [true, false] {
             let mut out = ctx.run_ui(
                 egui::RawInput {
