@@ -488,6 +488,11 @@ pub(crate) fn run_command_output_with_timeout(
     max_stdout_bytes: usize,
 ) -> Option<Vec<u8>> {
     use std::io::Read;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
 
     let mut child = cmd
         .stdin(Stdio::null())
@@ -571,6 +576,11 @@ pub(crate) fn run_command_status_with_timeout(cmd: &mut Command, timeout: Durati
 
 #[cfg(not(unix))]
 pub(crate) fn run_command_status_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     let Ok(mut child) = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1897,12 +1907,14 @@ pub fn delete_permanently(path: &Path) -> io::Result<()> {
 pub fn open_with_default_app(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", "start", ""])
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         spawn_detached(&mut cmd)
             .map_err(|e| format!("Failed to launch default application: {e}"))?;
         return Ok(());

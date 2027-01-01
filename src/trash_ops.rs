@@ -1025,8 +1025,10 @@ mod tests {
 
         // Replace payload inside Trash with different contents/inode under the same trash_name
         let trashed_file = trash_root.join("files").join(&id.trash_name);
+        let decoy = trash_root.join("files").join(".inode-decoy");
+        fs::write(&decoy, b"hold-inode").unwrap();
         fs::remove_file(&trashed_file).unwrap();
-        fs::write(&trashed_file, b"tampered-bytes").unwrap();
+        fs::write(&trashed_file, b"tampered-payload-bytes").unwrap();
 
         let err = restore_trash_entry(&id).unwrap_err();
         assert!(

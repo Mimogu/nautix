@@ -428,13 +428,18 @@ impl CmdRunner {
                         continue;
                     }
                     run_ref.store(true, Ordering::SeqCst);
-                    let spawn_res = Command::new("cmd")
-                        .args(["/C", trimmed])
+                    let mut cmd = Command::new("cmd");
+                    cmd.args(["/C", trimmed])
                         .current_dir(&job.dir)
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn();
+                        .stderr(Stdio::piped());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                    }
+                    let spawn_res = cmd.spawn();
                     match spawn_res {
                         Err(e) => {
                             if latest_ref.load(Ordering::SeqCst) == job.id {

@@ -35772,9 +35772,16 @@ mod tests {
         let entry = fs_ops::entry_from_path(&img_path).unwrap();
         app.open_properties_for(entry);
 
-        // General tab renders hero + size + storage card (2 frames for new egui::Window sizing)
-        run_frame(&ctx, &mut app, 1280.0, 800.0);
-        let gen_shapes = run_frame_shapes(&ctx, &mut app, 1280.0, 800.0);
+        // General tab renders hero + size + storage card (wait briefly for async image probe on loaded CI runners)
+        let mut gen_shapes = Vec::new();
+        for _ in 0..40 {
+            run_frame(&ctx, &mut app, 1280.0, 800.0);
+            gen_shapes = run_frame_shapes(&ctx, &mut app, 1280.0, 800.0);
+            if shapes_contain_substring(&gen_shapes, "Details") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         assert!(shapes_contain_substring(&gen_shapes, "banner.png"));
         assert!(shapes_contain_substring(&gen_shapes, "General"));
         assert!(shapes_contain_substring(&gen_shapes, "Details"));

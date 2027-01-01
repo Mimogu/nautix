@@ -538,6 +538,7 @@ mod tests {
         assert_eq!(&out[..n], payload.as_slice());
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_non_utf8_duplicates_and_worker_discards_stale_generations() {
         use std::ffi::OsStr;

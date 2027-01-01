@@ -25,7 +25,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxi-dev libxrandr-dev libgl1-mesa-dev libglib2.0-bin \
-            ffmpeg poppler-utils librsvg2-bin
+            ffmpeg poppler-utils librsvg2-bin xterm dbus-x11
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (-D warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -33,7 +33,7 @@ jobs:
         run: |
           ISO="$(mktemp -d)"
           mkdir -p "$ISO"/{home,cfg,cache,data,tmp}
-          env -u WAYLAND_DISPLAY \
+          dbus-run-session -- env -u WAYLAND_DISPLAY \
             CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
             RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
             HOME="$ISO/home" XDG_CONFIG_HOME="$ISO/cfg" \

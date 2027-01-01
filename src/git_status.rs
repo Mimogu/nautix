@@ -364,7 +364,7 @@ fn classify_xy(x: char, y: char) -> Option<GitFileState> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};

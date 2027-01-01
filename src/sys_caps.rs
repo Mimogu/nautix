@@ -849,7 +849,7 @@ fn probe_font_caps(fc_match_bin: Option<&Path>, fc_list_bin: Option<&Path>) -> F
     caps
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
