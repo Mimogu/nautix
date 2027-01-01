@@ -372,10 +372,8 @@ fn parse_mimeapps_list_into(content: &str, target_mime: &str, info: &mut GioMime
                         info.recommended.push(id.to_owned());
                     }
                 }
-                "Added Associations" => {
-                    if !info.recommended.iter().any(|r| r == id) {
-                        info.recommended.push(id.to_owned());
-                    }
+                "Added Associations" if !info.recommended.iter().any(|r| r == id) => {
+                    info.recommended.push(id.to_owned());
                 }
                 _ => {}
             }
