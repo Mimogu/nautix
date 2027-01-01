@@ -39946,36 +39946,26 @@ mod tests {
         app.floating_windows.clear();
 
         // 5. Empty-space context menu labels "Open Terminal Here (Foot)" (preserving "Open Terminal Here")
-        app.caps_rx = None;
-        app.prefs.custom_terminal.clear();
-        let mut caps_term = (*app.sys_caps).clone();
+        let ctx5 = egui::Context::default();
+        let mut app5 = new_headless_app(&ctx5, root.clone());
+        app5.caps_rx = None;
+        app5.prefs.custom_terminal.clear();
+        let mut caps_term = (*app5.sys_caps).clone();
         caps_term.terminals.installed = vec![sys_caps::DetectedApp::new("foot", "Foot")];
         caps_term.terminals.env_terminal = None;
-        app.sys_caps = Arc::new(caps_term);
+        app5.sys_caps = Arc::new(caps_term);
         assert_eq!(
-            app.sys_caps
+            app5.sys_caps
                 .terminals
-                .preferred_terminal_label(effective_terminal_override(&app.prefs.custom_terminal)),
+                .preferred_terminal_label(effective_terminal_override(&app5.prefs.custom_terminal)),
             Some("Foot".to_owned())
         );
-        app.set_view_mode(ViewMode::List);
-        run_frame(&ctx, &mut app, 1280.0, 960.0);
-        let pane_rect = app.pane_rects[0].expect("left pane rect must exist");
-        let right_click_empty = egui::pos2(pane_rect.center().x, pane_rect.top() + 180.0);
-        // Send a hover frame first so egui registers pointer position before Secondary click.
-        let _ = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, 960.0),
-                )),
-                events: vec![egui::Event::PointerMoved(right_click_empty)],
-                ..Default::default()
-            },
-            |ui| app.render_app_ui(ui),
-        );
+        app5.set_view_mode(ViewMode::List);
+        run_frame(&ctx5, &mut app5, 1280.0, 960.0);
+        let pane_rect = app5.pane_rects[0].expect("left pane rect must exist");
+        let right_click_empty = egui::pos2(pane_rect.center().x, pane_rect.bottom() - 40.0);
         for pressed in [true, false] {
-            let mut out = ctx.run_ui(
+            let mut out = ctx5.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -39992,15 +39982,13 @@ mod tests {
                     ],
                     ..Default::default()
                 },
-                |ui| app.render_app_ui(ui),
+                |ui| app5.render_app_ui(ui),
             );
             out.textures_delta.clear();
         }
-        let ctx_shapes = run_frame_shapes(&ctx, &mut app, 1280.0, 960.0);
+        let ctx_shapes = run_frame_shapes(&ctx5, &mut app5, 1280.0, 960.0);
         assert!(
-            shapes_contain_substring(&ctx_shapes, "Open Terminal Here (Foot)")
-                || (shapes_contain_substring(&ctx_shapes, "Open Terminal Here")
-                    && shapes_contain_substring(&ctx_shapes, "Foot")),
+            shapes_contain_substring(&ctx_shapes, "Open Terminal Here (Foot)"),
             "Empty-space context menu must display dynamic terminal label"
         );
 
