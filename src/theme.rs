@@ -1,4 +1,7 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 
@@ -10,6 +13,7 @@ pub enum ThemeId {
     Midnight,
     Forest,
     Daylight,
+    Adaptive,
 }
 
 impl ThemeId {
@@ -19,6 +23,7 @@ impl ThemeId {
             Self::Midnight => "Midnight",
             Self::Forest => "Emerald",
             Self::Daylight => "Daylight",
+            Self::Adaptive => "Adaptive",
         }
     }
 
@@ -28,6 +33,7 @@ impl ThemeId {
             Self::Midnight => "midnight",
             Self::Forest => "forest",
             Self::Daylight => "daylight",
+            Self::Adaptive => "adaptive",
         }
     }
 
@@ -36,6 +42,7 @@ impl ThemeId {
             "midnight" => Self::Midnight,
             "forest" | "emerald" => Self::Forest,
             "daylight" | "light" => Self::Daylight,
+            "adaptive" | "wallpaper" | "dynamic" | "matugen" | "system" => Self::Adaptive,
             _ => Self::Obsidian,
         }
     }
@@ -45,7 +52,8 @@ impl ThemeId {
             Self::Obsidian => Self::Midnight,
             Self::Midnight => Self::Forest,
             Self::Forest => Self::Daylight,
-            Self::Daylight => Self::Obsidian,
+            Self::Daylight => Self::Adaptive,
+            Self::Adaptive => Self::Obsidian,
         }
     }
 }
@@ -243,6 +251,1126 @@ pub fn palette(id: ThemeId) -> Palette {
                 outline_variant,
             }
         }
+        ThemeId::Adaptive => adaptive_palette(),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AdaptiveCache {
+    palette: Palette,
+    source_label: String,
+    fingerprint: AdaptiveFingerprint,
+    last_checked: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdaptiveFingerprint {
+    watched_path: Option<PathBuf>,
+    mtime: Option<SystemTime>,
+    extra_token: u64,
+}
+
+static ADAPTIVE_CACHE: OnceLock<RwLock<AdaptiveCache>> = OnceLock::new();
+const ADAPTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+
+fn adaptive_cache() -> &'static RwLock<AdaptiveCache> {
+    ADAPTIVE_CACHE.get_or_init(|| RwLock::new(discover_adaptive_state()))
+}
+
+fn adaptive_palette() -> Palette {
+    adaptive_cache()
+        .read()
+        .map(|g| g.palette)
+        .unwrap_or_else(|_| palette(ThemeId::Obsidian))
+}
+
+/// Human-readable description of the active Adaptive theme source (e.g. Material You / Wallpaper / Windows Accent).
+pub fn adaptive_source_label() -> String {
+    adaptive_cache()
+        .read()
+        .map(|g| g.source_label.clone())
+        .unwrap_or_else(|_| "Default (Obsidian)".to_owned())
+}
+
+/// Forces an immediate re-read of external wallpaper / Material You theme files.
+pub fn force_refresh_adaptive() {
+    let fresh = discover_adaptive_state();
+    if let Ok(mut guard) = adaptive_cache().write() {
+        *guard = fresh;
+    }
+}
+
+/// Checks at most once every 1.5s whether the active wallpaper/palette source changed;
+/// returns `true` if the cached Adaptive palette was refreshed.
+pub fn refresh_adaptive_if_changed() -> bool {
+    {
+        let Ok(guard) = adaptive_cache().read() else {
+            return false;
+        };
+        if guard.last_checked.elapsed() < ADAPTIVE_POLL_INTERVAL {
+            return false;
+        }
+    }
+    let fresh = discover_adaptive_state();
+    let Ok(mut guard) = adaptive_cache().write() else {
+        return false;
+    };
+    let changed = guard.fingerprint != fresh.fingerprint
+        || guard.palette.bg_base != fresh.palette.bg_base
+        || guard.palette.accent != fresh.palette.accent;
+    *guard = fresh;
+    changed
+}
+
+fn rel_luminance(c: egui::Color32) -> f64 {
+    fn chan(v: u8) -> f64 {
+        let s = f64::from(v) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * chan(c.r()) + 0.7152 * chan(c.g()) + 0.0722 * chan(c.b())
+}
+
+fn wcag_contrast(a: egui::Color32, b: egui::Color32) -> f64 {
+    let l1 = rel_luminance(a);
+    let l2 = rel_luminance(b);
+    let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn mix_rgb(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    egui::Color32::from_rgb(
+        (f32::from(a.r()) * inv + f32::from(b.r()) * t).round() as u8,
+        (f32::from(a.g()) * inv + f32::from(b.g()) * t).round() as u8,
+        (f32::from(a.b()) * inv + f32::from(b.b()) * t).round() as u8,
+    )
+}
+
+fn rgb_to_hsl(c: egui::Color32) -> (f32, f32, f32) {
+    let r = f32::from(c.r()) / 255.0;
+    let g = f32::from(c.g()) / 255.0;
+    let b = f32::from(c.b()) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = 0.5 * (max + min);
+    let d = max - min;
+    if d < 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - r).abs() < 1e-5 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-5 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h /= 6.0;
+    (h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> egui::Color32 {
+    let h = h.rem_euclid(1.0);
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    if s < 1e-5 {
+        let v = (l * 255.0).round() as u8;
+        return egui::Color32::from_rgb(v, v, v);
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let hue2rgb = |mut t: f32| -> f32 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    egui::Color32::from_rgb(
+        (hue2rgb(h + 1.0 / 3.0) * 255.0).round() as u8,
+        (hue2rgb(h) * 255.0).round() as u8,
+        (hue2rgb(h - 1.0 / 3.0) * 255.0).round() as u8,
+    )
+}
+
+fn ensure_contrast_against(
+    fg: egui::Color32,
+    bg: egui::Color32,
+    min_ratio: f64,
+    prefer_lighter: bool,
+) -> egui::Color32 {
+    if wcag_contrast(fg, bg) >= min_ratio {
+        return fg;
+    }
+    let target = if prefer_lighter {
+        egui::Color32::from_rgb(248, 250, 255)
+    } else {
+        egui::Color32::from_rgb(10, 14, 24)
+    };
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut best = target;
+    for _ in 0..10 {
+        let mid = 0.5 * (lo + hi);
+        let cand = mix_rgb(fg, target, mid);
+        if wcag_contrast(cand, bg) >= min_ratio {
+            best = cand;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    best
+}
+
+fn normalize_adaptive_palette(mut pal: Palette) -> Palette {
+    // Enforce strict Material 3 tonal surface progression so elevation tiers remain distinct.
+    if pal.is_light {
+        let s0 = pal.surface_lowest;
+        let s1 = if rel_luminance(pal.surface_low) < rel_luminance(s0) - 0.004 {
+            pal.surface_low
+        } else {
+            mix_rgb(s0, egui::Color32::from_rgb(220, 226, 238), 0.14)
+        };
+        let s2 = if rel_luminance(pal.surface) < rel_luminance(s1) - 0.004 {
+            pal.surface
+        } else {
+            mix_rgb(s1, egui::Color32::from_rgb(206, 214, 228), 0.18)
+        };
+        let s3 = if rel_luminance(pal.surface_high) < rel_luminance(s2) - 0.004 {
+            pal.surface_high
+        } else {
+            mix_rgb(s2, egui::Color32::from_rgb(190, 200, 218), 0.22)
+        };
+        let s4 = if rel_luminance(pal.surface_highest) < rel_luminance(s3) - 0.004 {
+            pal.surface_highest
+        } else {
+            mix_rgb(s3, egui::Color32::from_rgb(174, 186, 208), 0.24)
+        };
+        pal.surface_lowest = s0;
+        pal.surface_low = s1;
+        pal.surface = s2;
+        pal.surface_high = s3;
+        pal.surface_highest = s4;
+        pal.bg_base = s1;
+        pal.bg_panel = s2;
+        pal.bg_surface = s0;
+        pal.bg_elevated = s3;
+    } else {
+        let s0 = pal.surface_lowest;
+        let s1 = if rel_luminance(pal.surface_low) > rel_luminance(s0) + 0.002 {
+            pal.surface_low
+        } else {
+            mix_rgb(s0, egui::Color32::WHITE, 0.04)
+        };
+        let s2 = if rel_luminance(pal.surface) > rel_luminance(s1) + 0.002 {
+            pal.surface
+        } else {
+            mix_rgb(s1, egui::Color32::WHITE, 0.04)
+        };
+        let s3 = if rel_luminance(pal.surface_high) > rel_luminance(s2) + 0.003 {
+            pal.surface_high
+        } else {
+            mix_rgb(s2, egui::Color32::WHITE, 0.05)
+        };
+        let s4 = if rel_luminance(pal.surface_highest) > rel_luminance(s3) + 0.004 {
+            pal.surface_highest
+        } else {
+            mix_rgb(s3, egui::Color32::WHITE, 0.06)
+        };
+        pal.surface_lowest = s0;
+        pal.surface_low = s1;
+        pal.surface = s2;
+        pal.surface_high = s3;
+        pal.surface_highest = s4;
+        pal.bg_base = s0;
+        pal.bg_panel = s1;
+        pal.bg_surface = s2;
+        pal.bg_elevated = s3;
+    }
+
+    let prefer_light_fg = !pal.is_light;
+    pal.text_primary = ensure_contrast_against(pal.text_primary, pal.bg_base, 12.2, prefer_light_fg);
+    pal.text_primary = ensure_contrast_against(pal.text_primary, pal.bg_surface, 10.2, prefer_light_fg);
+    pal.text_muted = ensure_contrast_against(pal.text_muted, pal.bg_surface, 4.6, prefer_light_fg);
+    pal.accent = ensure_contrast_against(pal.accent, pal.bg_surface, 4.6, prefer_light_fg);
+    pal.folder_color = ensure_contrast_against(pal.folder_color, pal.bg_surface, 4.6, prefer_light_fg);
+    let accent_is_light = rel_luminance(pal.accent) > 0.35;
+    pal.on_accent = ensure_contrast_against(pal.on_accent, pal.accent, 4.6, !accent_is_light);
+    let pc_is_light = rel_luminance(pal.primary_container) > 0.35;
+    pal.on_primary_container = ensure_contrast_against(
+        pal.on_primary_container,
+        pal.primary_container,
+        4.6,
+        !pc_is_light,
+    );
+    pal.border = pal.outline_variant;
+    pal
+}
+
+/// Generates a complete Material 3 tonal palette from a single accent seed color.
+pub fn palette_from_seed_rgb(seed: egui::Color32, is_light: bool) -> Palette {
+    let (h, raw_s, _) = rgb_to_hsl(seed);
+    let accent_s = raw_s.clamp(0.28, 0.78);
+    let surface_s = (raw_s * 0.22).clamp(0.04, 0.16);
+
+    let pal = if is_light {
+        let surface_lowest = egui::Color32::from_rgb(255, 255, 255);
+        let surface_low = hsl_to_rgb(h, surface_s, 0.975);
+        let surface = hsl_to_rgb(h, surface_s, 0.95);
+        let surface_high = hsl_to_rgb(h, surface_s, 0.915);
+        let surface_highest = hsl_to_rgb(h, surface_s, 0.875);
+        let outline_variant = hsl_to_rgb(h, surface_s * 1.1, 0.81);
+        let accent = hsl_to_rgb(h, accent_s.max(0.55), 0.38);
+        Palette {
+            bg_base: surface_low,
+            bg_panel: surface,
+            bg_surface: surface_lowest,
+            bg_elevated: surface_high,
+            border: outline_variant,
+            text_primary: hsl_to_rgb(h, surface_s * 1.4, 0.10),
+            text_muted: hsl_to_rgb(h, surface_s * 1.2, 0.33),
+            accent,
+            on_accent: egui::Color32::from_rgb(255, 255, 255),
+            accent_soft: egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38),
+            folder_color: accent,
+            success: egui::Color32::from_rgb(19, 122, 58),
+            warning: egui::Color32::from_rgb(162, 74, 6),
+            danger: egui::Color32::from_rgb(185, 28, 28),
+            is_light: true,
+            surface_lowest,
+            surface_low,
+            surface,
+            surface_high,
+            surface_highest,
+            primary_container: hsl_to_rgb(h, accent_s.clamp(0.35, 0.65), 0.88),
+            on_primary_container: hsl_to_rgb(h, accent_s.max(0.45), 0.20),
+            secondary_container: hsl_to_rgb(h, surface_s * 1.8, 0.90),
+            outline: hsl_to_rgb(h, surface_s, 0.50),
+            outline_variant,
+        }
+    } else {
+        let surface_lowest = hsl_to_rgb(h, surface_s, 0.065);
+        let surface_low = hsl_to_rgb(h, surface_s, 0.095);
+        let surface = hsl_to_rgb(h, surface_s, 0.125);
+        let surface_high = hsl_to_rgb(h, surface_s, 0.165);
+        let surface_highest = hsl_to_rgb(h, surface_s, 0.215);
+        let outline_variant = hsl_to_rgb(h, surface_s * 1.1, 0.26);
+        let accent = hsl_to_rgb(h, accent_s, 0.74);
+        Palette {
+            bg_base: surface_lowest,
+            bg_panel: surface_low,
+            bg_surface: surface,
+            bg_elevated: surface_high,
+            border: outline_variant,
+            text_primary: hsl_to_rgb(h, surface_s * 0.6, 0.95),
+            text_muted: hsl_to_rgb(h, surface_s * 0.9, 0.72),
+            accent,
+            on_accent: hsl_to_rgb(h, accent_s * 0.8, 0.12),
+            accent_soft: egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64),
+            folder_color: hsl_to_rgb(h, accent_s, 0.77),
+            success: egui::Color32::from_rgb(92, 218, 152),
+            warning: egui::Color32::from_rgb(246, 194, 84),
+            danger: egui::Color32::from_rgb(250, 114, 118),
+            is_light: false,
+            surface_lowest,
+            surface_low,
+            surface,
+            surface_high,
+            surface_highest,
+            primary_container: hsl_to_rgb(h, (accent_s * 0.72).clamp(0.20, 0.55), 0.27),
+            on_primary_container: hsl_to_rgb(h, accent_s * 0.7, 0.92),
+            secondary_container: hsl_to_rgb(h, surface_s * 1.6, 0.22),
+            outline: hsl_to_rgb(h, surface_s, 0.45),
+            outline_variant,
+        }
+    };
+    normalize_adaptive_palette(pal)
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_hex_color(raw: &str) -> Option<egui::Color32> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == ';');
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() == 6 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some(egui::Color32::from_rgb(r, g, b));
+    }
+    if hex.len() == 8 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some(egui::Color32::from_rgb(r, g, b));
+    }
+    None
+}
+
+#[cfg(any(not(windows), test))]
+fn parse_rgb_or_hex_color(raw: &str) -> Option<egui::Color32> {
+    if let Some(c) = parse_hex_color(raw) {
+        return Some(c);
+    }
+    let parts: Vec<&str> = raw.trim().split(',').collect();
+    if parts.len() >= 3 {
+        let r = parts[0].trim().parse::<u8>().ok()?;
+        let g = parts[1].trim().parse::<u8>().ok()?;
+        let b = parts[2].trim().parse::<u8>().ok()?;
+        return Some(egui::Color32::from_rgb(r, g, b));
+    }
+    None
+}
+
+#[cfg(any(not(windows), test))]
+fn palette_from_m3_map(tokens: &HashMap<String, egui::Color32>, explicit_dark: Option<bool>) -> Option<Palette> {
+    let primary = *tokens.get("primary")?;
+    let bg = tokens
+        .get("surface_container_lowest")
+        .or_else(|| tokens.get("background"))
+        .or_else(|| tokens.get("surface"))
+        .copied()?;
+    let is_light = explicit_dark
+        .map(|d| !d)
+        .unwrap_or_else(|| rel_luminance(bg) > 0.35);
+
+    let mut base = palette_from_seed_rgb(primary, is_light);
+    if let Some(&c) = tokens.get("surface_container_lowest") {
+        base.surface_lowest = c;
+    } else {
+        base.surface_lowest = bg;
+    }
+    if let Some(&c) = tokens.get("surface_container_low") {
+        base.surface_low = c;
+    }
+    if let Some(&c) = tokens.get("surface_container").or_else(|| tokens.get("surface")) {
+        base.surface = c;
+    }
+    if let Some(&c) = tokens.get("surface_container_high") {
+        base.surface_high = c;
+    }
+    if let Some(&c) = tokens.get("surface_container_highest") {
+        base.surface_highest = c;
+    }
+    if let Some(&c) = tokens.get("on_surface").or_else(|| tokens.get("on_background")) {
+        base.text_primary = c;
+    }
+    if let Some(&c) = tokens.get("on_surface_variant") {
+        base.text_muted = c;
+    }
+    base.accent = primary;
+    base.folder_color = primary;
+    base.accent_soft = egui::Color32::from_rgba_unmultiplied(
+        primary.r(),
+        primary.g(),
+        primary.b(),
+        if is_light { 40 } else { 64 },
+    );
+    if let Some(&c) = tokens.get("on_primary") {
+        base.on_accent = c;
+    }
+    if let Some(&c) = tokens.get("primary_container") {
+        base.primary_container = c;
+    }
+    if let Some(&c) = tokens.get("on_primary_container") {
+        base.on_primary_container = c;
+    }
+    if let Some(&c) = tokens.get("secondary_container") {
+        base.secondary_container = c;
+    }
+    if let Some(&c) = tokens.get("outline") {
+        base.outline = c;
+    }
+    if let Some(&c) = tokens.get("outline_variant") {
+        base.outline_variant = c;
+    }
+    if let Some(&c) = tokens.get("error") {
+        base.danger = c;
+    }
+    Some(normalize_adaptive_palette(base))
+}
+
+#[cfg(any(not(windows), test))]
+fn normalize_token_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        if ch.is_ascii_uppercase() {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == '-' {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(any(not(windows), test))]
+fn extract_json_hex_pairs(content: &str) -> HashMap<String, egui::Color32> {
+    let mut out = HashMap::new();
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let k_start = i + 1;
+        let mut k_end = k_start;
+        while k_end < bytes.len() && bytes[k_end] != b'"' {
+            k_end += 1;
+        }
+        if k_end >= bytes.len() {
+            break;
+        }
+        let key = &content[k_start..k_end];
+        let mut j = k_end + 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b':' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                let v_start = j + 1;
+                let mut v_end = v_start;
+                while v_end < bytes.len() && bytes[v_end] != b'"' {
+                    v_end += 1;
+                }
+                if v_end < bytes.len() {
+                    let val = &content[v_start..v_end];
+                    if let Some(col) = parse_hex_color(val) {
+                        out.insert(normalize_token_name(key), col);
+                    }
+                    i = v_end + 1;
+                    continue;
+                }
+            }
+        }
+        i = k_end + 1;
+    }
+    out
+}
+
+#[cfg(any(not(windows), test))]
+pub(crate) fn parse_material_colors_json(content: &str) -> Option<Palette> {
+    let tokens = extract_json_hex_pairs(content);
+    palette_from_m3_map(&tokens, None)
+}
+
+#[cfg(any(not(windows), test))]
+pub(crate) fn parse_material_colors_scss(content: &str) -> Option<Palette> {
+    let mut tokens = HashMap::new();
+    let mut explicit_dark = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('$') else {
+            continue;
+        };
+        let Some((k_raw, v_raw)) = rest.split_once(':') else {
+            continue;
+        };
+        let key = normalize_token_name(k_raw.trim());
+        let val = v_raw.trim().trim_end_matches(';').trim();
+        if key == "darkmode" {
+            if val.eq_ignore_ascii_case("true") {
+                explicit_dark = Some(true);
+            } else if val.eq_ignore_ascii_case("false") {
+                explicit_dark = Some(false);
+            }
+            continue;
+        }
+        if let Some(col) = parse_hex_color(val) {
+            tokens.insert(key, col);
+        }
+    }
+    palette_from_m3_map(&tokens, explicit_dark)
+}
+
+#[cfg(any(not(windows), test))]
+pub(crate) fn parse_kdeglobals_colors(content: &str) -> Option<Palette> {
+    let mut section = String::new();
+    let mut view_bg = None;
+    let mut view_fg = None;
+    let mut view_muted = None;
+    let mut win_bg = None;
+    let mut win_alt = None;
+    let mut sel_bg = None;
+    let mut sel_fg = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = inner.trim().to_owned();
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let Some(col) = parse_rgb_or_hex_color(v) else {
+            continue;
+        };
+        match (section.as_str(), key) {
+            ("Colors:View", "BackgroundNormal") => view_bg = Some(col),
+            ("Colors:View", "ForegroundNormal") => view_fg = Some(col),
+            ("Colors:View", "ForegroundActive") if view_fg.is_none() => view_fg = Some(col),
+            ("Colors:View", "ForegroundInactive") => view_muted = Some(col),
+            ("Colors:Window", "BackgroundNormal") => win_bg = Some(col),
+            ("Colors:Window", "BackgroundAlternate") => win_alt = Some(col),
+            ("Colors:Selection", "BackgroundNormal") => sel_bg = Some(col),
+            ("Colors:Selection", "ForegroundNormal") => sel_fg = Some(col),
+            ("Colors:Selection", "ForegroundActive") if sel_fg.is_none() => sel_fg = Some(col),
+            _ => {}
+        }
+    }
+
+    let accent = sel_bg?;
+    let base_bg = view_bg.or(win_bg)?;
+    let is_light = rel_luminance(base_bg) > 0.35;
+    let mut pal = palette_from_seed_rgb(accent, is_light);
+    if is_light {
+        pal.surface_lowest = base_bg;
+        if let Some(wb) = win_bg {
+            pal.surface = wb;
+        }
+    } else {
+        pal.surface_lowest = base_bg;
+        if let Some(wb) = win_bg {
+            pal.surface_low = wb;
+        }
+        if let Some(wa) = win_alt {
+            pal.surface_highest = wa;
+        }
+    }
+    if let Some(fg) = view_fg {
+        pal.text_primary = fg;
+    }
+    if let Some(mu) = view_muted {
+        pal.text_muted = mu;
+    }
+    pal.accent = accent;
+    pal.folder_color = accent;
+    if let Some(sf) = sel_fg {
+        pal.on_accent = sf;
+    }
+    Some(normalize_adaptive_palette(pal))
+}
+
+#[cfg(any(not(windows), test))]
+pub(crate) fn parse_pywal_colors_json(content: &str) -> Option<Palette> {
+    let tokens = extract_json_hex_pairs(content);
+    let accent = tokens
+        .get("color4")
+        .or_else(|| tokens.get("color6"))
+        .or_else(|| tokens.get("color2"))
+        .copied()?;
+    let base_bg = *tokens.get("background")?;
+    let is_light = rel_luminance(base_bg) > 0.35;
+    let mut pal = palette_from_seed_rgb(accent, is_light);
+    pal.surface_lowest = base_bg;
+    if let Some(&f) = tokens.get("foreground") {
+        pal.text_primary = f;
+    }
+    Some(normalize_adaptive_palette(pal))
+}
+
+/// Extracts a vibrant dominant accent seed color from a wallpaper image file
+/// using strict decompression-bomb limits and chroma-weighted hue scoring.
+pub(crate) fn extract_seed_from_wallpaper_file(path: &Path) -> Option<egui::Color32> {
+    let mut reader = image::ImageReader::open(path).ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.with_guessed_format().ok()?.decode().ok()?;
+    let small = img.resize_exact(64, 64, image::imageops::FilterType::Triangle).to_rgba8();
+
+    const BUCKETS: usize = 24;
+    let mut weights = [0.0_f64; BUCKETS];
+    let mut sum_r = [0.0_f64; BUCKETS];
+    let mut sum_g = [0.0_f64; BUCKETS];
+    let mut sum_b = [0.0_f64; BUCKETS];
+    let mut avg_r = 0.0_f64;
+    let mut avg_g = 0.0_f64;
+    let mut avg_b = 0.0_f64;
+    let mut avg_n = 0.0_f64;
+
+    for px in small.pixels() {
+        let [r, g, b, a] = px.0;
+        if a < 128 {
+            continue;
+        }
+        avg_r += f64::from(r);
+        avg_g += f64::from(g);
+        avg_b += f64::from(b);
+        avg_n += 1.0;
+
+        let c = egui::Color32::from_rgb(r, g, b);
+        let (h, s, l) = rgb_to_hsl(c);
+        if s < 0.14 || !(0.12..=0.88).contains(&l) {
+            continue;
+        }
+        let l_weight = 1.0 - (l - 0.5).abs() * 1.6;
+        let w = (f64::from(s) * f64::from(s)) * f64::from(l_weight.max(0.15));
+        let idx = ((h * BUCKETS as f32).floor() as usize).min(BUCKETS - 1);
+        weights[idx] += w;
+        sum_r[idx] += f64::from(r) * w;
+        sum_g[idx] += f64::from(g) * w;
+        sum_b[idx] += f64::from(b) * w;
+    }
+
+    let mut best_idx = None;
+    let mut best_w = 0.0_f64;
+    for (i, &w) in weights.iter().enumerate() {
+        if w > best_w {
+            best_w = w;
+            best_idx = Some(i);
+        }
+    }
+    if let Some(i) = best_idx {
+        return Some(egui::Color32::from_rgb(
+            (sum_r[i] / weights[i]).round() as u8,
+            (sum_g[i] / weights[i]).round() as u8,
+            (sum_b[i] / weights[i]).round() as u8,
+        ));
+    }
+    if avg_n > 0.0 {
+        return Some(egui::Color32::from_rgb(
+            (avg_r / avg_n).round() as u8,
+            (avg_g / avg_n).round() as u8,
+            (avg_b / avg_n).round() as u8,
+        ));
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn discover_linux_wallpaper_path() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let state_dir = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/state"));
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+
+    // 1. end-4 Quickshell wallpaper path tracker
+    let qs_wp = state_dir.join("quickshell/user/generated/wallpaper/path.txt");
+    if let Ok(raw) = std::fs::read_to_string(&qs_wp) {
+        let p = PathBuf::from(raw.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    // 2. X11 feh (~/.fehbg)
+    let fehbg = home.join(".fehbg");
+    if let Ok(raw) = std::fs::read_to_string(&fehbg) {
+        for part in raw.split('\'') {
+            if (part.starts_with('/') || part.starts_with('~')) && !part.starts_with("--") {
+                let p = if let Some(rest) = part.strip_prefix("~/") {
+                    home.join(rest)
+                } else {
+                    PathBuf::from(part)
+                };
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    // 3. X11 nitrogen (~/.config/nitrogen/bg-saved.cfg)
+    let nitro = config_dir.join("nitrogen/bg-saved.cfg");
+    if let Ok(raw) = std::fs::read_to_string(&nitro) {
+        for line in raw.lines() {
+            if let Some(rest) = line.trim().strip_prefix("file=") {
+                let p = PathBuf::from(rest.trim());
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    // 4. Hyprpaper (~/.config/hypr/hyprpaper.conf)
+    let hyprpaper = config_dir.join("hypr/hyprpaper.conf");
+    if let Ok(raw) = std::fs::read_to_string(&hyprpaper) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("wallpaper")
+                && let Some((_, rhs)) = rest.split_once('=')
+            {
+                let cand = rhs.rsplit(',').next().unwrap_or(rhs).trim();
+                let p = if let Some(sub) = cand.strip_prefix("~/") {
+                    home.join(sub)
+                } else {
+                    PathBuf::from(cand)
+                };
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    // 5. KDE Plasma wallpaper config
+    let plasma = config_dir.join("plasma-org.kde.plasma.desktop-appletsrc");
+    if let Ok(raw) = std::fs::read_to_string(&plasma) {
+        for line in raw.lines() {
+            if let Some(rest) = line.trim().strip_prefix("Image=") {
+                let cleaned = rest.trim().strip_prefix("file://").unwrap_or(rest.trim());
+                let p = PathBuf::from(cleaned);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(windows))]
+fn discover_adaptive_state() -> AdaptiveCache {
+    let now = Instant::now();
+    let home = dirs::home_dir();
+    let state_dir = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".local/state")));
+    let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".cache")));
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+
+    let mtime_of = |p: &Path| std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
+
+    // 1. end-4 Quickshell / Material You JSON & SCSS
+    if let Some(ref sd) = state_dir {
+        let qs_json = sd.join("quickshell/user/generated/colors.json");
+        if let Ok(text) = std::fs::read_to_string(&qs_json)
+            && let Some(pal) = parse_material_colors_json(&text)
+        {
+            return AdaptiveCache {
+                palette: pal,
+                source_label: "Material You (Quickshell)".to_owned(),
+                fingerprint: AdaptiveFingerprint {
+                    mtime: mtime_of(&qs_json),
+                    watched_path: Some(qs_json),
+                    extra_token: 1,
+                },
+                last_checked: now,
+            };
+        }
+        let qs_scss = sd.join("quickshell/user/generated/material_colors.scss");
+        if let Ok(text) = std::fs::read_to_string(&qs_scss)
+            && let Some(pal) = parse_material_colors_scss(&text)
+        {
+            return AdaptiveCache {
+                palette: pal,
+                source_label: "Material You (Quickshell)".to_owned(),
+                fingerprint: AdaptiveFingerprint {
+                    mtime: mtime_of(&qs_scss),
+                    watched_path: Some(qs_scss),
+                    extra_token: 2,
+                },
+                last_checked: now,
+            };
+        }
+    }
+
+    // 2. Legacy end-4 AGS / standalone matugen
+    if let Some(ref cd) = cache_dir {
+        let ags_scss = cd.join("ags/user/generated/material_colors.scss");
+        if let Ok(text) = std::fs::read_to_string(&ags_scss)
+            && let Some(pal) = parse_material_colors_scss(&text)
+        {
+            return AdaptiveCache {
+                palette: pal,
+                source_label: "Material You (AGS)".to_owned(),
+                fingerprint: AdaptiveFingerprint {
+                    mtime: mtime_of(&ags_scss),
+                    watched_path: Some(ags_scss),
+                    extra_token: 3,
+                },
+                last_checked: now,
+            };
+        }
+        let matugen_json = cd.join("matugen/colors.json");
+        if let Ok(text) = std::fs::read_to_string(&matugen_json)
+            && let Some(pal) = parse_material_colors_json(&text)
+        {
+            return AdaptiveCache {
+                palette: pal,
+                source_label: "Material You (matugen)".to_owned(),
+                fingerprint: AdaptiveFingerprint {
+                    mtime: mtime_of(&matugen_json),
+                    watched_path: Some(matugen_json),
+                    extra_token: 4,
+                },
+                last_checked: now,
+            };
+        }
+    }
+
+    // 3. KDE Plasma / Dolphin kdeglobals
+    if let Some(ref cfg) = config_dir {
+        let kdeglobals = cfg.join("kdeglobals");
+        if let Ok(text) = std::fs::read_to_string(&kdeglobals)
+            && let Some(pal) = parse_kdeglobals_colors(&text)
+        {
+            return AdaptiveCache {
+                palette: pal,
+                source_label: "KDE Palette (kdeglobals)".to_owned(),
+                fingerprint: AdaptiveFingerprint {
+                    mtime: mtime_of(&kdeglobals),
+                    watched_path: Some(kdeglobals),
+                    extra_token: 5,
+                },
+                last_checked: now,
+            };
+        }
+    }
+
+    // 4. pywal / wallust
+    if let Some(ref cd) = cache_dir {
+        let wal_json = cd.join("wal/colors.json");
+        if let Ok(text) = std::fs::read_to_string(&wal_json)
+            && let Some(pal) = parse_pywal_colors_json(&text)
+        {
+            return AdaptiveCache {
+                palette: pal,
+                source_label: "Pywal (wal)".to_owned(),
+                fingerprint: AdaptiveFingerprint {
+                    mtime: mtime_of(&wal_json),
+                    watched_path: Some(wal_json),
+                    extra_token: 6,
+                },
+                last_checked: now,
+            };
+        }
+    }
+
+    // 5. Direct wallpaper image extraction (works on any X11/Wayland WM)
+    if let Some(wp) = discover_linux_wallpaper_path()
+        && let Some(seed) = extract_seed_from_wallpaper_file(&wp)
+    {
+        let fname = wp
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "wallpaper".to_owned());
+        return AdaptiveCache {
+            palette: palette_from_seed_rgb(seed, false),
+            source_label: format!("Wallpaper ({fname})"),
+            fingerprint: AdaptiveFingerprint {
+                mtime: mtime_of(&wp),
+                watched_path: Some(wp),
+                extra_token: 7,
+            },
+            last_checked: now,
+        };
+    }
+
+    AdaptiveCache {
+        palette: palette(ThemeId::Obsidian),
+        source_label: "Default (Obsidian)".to_owned(),
+        fingerprint: AdaptiveFingerprint {
+            watched_path: None,
+            mtime: None,
+            extra_token: 0,
+        },
+        last_checked: now,
+    }
+}
+
+#[cfg(windows)]
+fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut std::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+    let sk: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let vn: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: Valid NUL-terminated UTF-16 strings and properly sized output buffer.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sk.as_ptr(),
+            vn.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (rc == 0).then_some(data)
+}
+
+#[cfg(windows)]
+fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+    const HKEY_CURRENT_USER: isize = -2147483647;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut std::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+    let sk: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let vn: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let mut size: u32 = (buf.len() * 2) as u32;
+    // SAFETY: Valid NUL-terminated UTF-16 strings and properly sized output buffer.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sk.as_ptr(),
+            vn.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]).trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(windows)]
+fn discover_adaptive_state() -> AdaptiveCache {
+    let now = Instant::now();
+    let is_light = read_hkcu_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "AppsUseLightTheme",
+    )
+    .is_some_and(|v| v != 0);
+    let accent_dword = read_hkcu_dword(r"Software\Microsoft\Windows\DWM", "AccentColor")
+        .or_else(|| read_hkcu_dword(r"Software\Microsoft\Windows\DWM", "ColorizationColor"));
+    let extra_token = (u64::from(is_light) << 32) | u64::from(accent_dword.unwrap_or(0));
+
+    let wp_candidates: Vec<PathBuf> = [
+        read_hkcu_string(r"Control Panel\Desktop", "WallPaper").map(PathBuf::from),
+        dirs::config_dir().map(|d| d.join(r"Microsoft\Windows\Themes\TranscodedWallpaper")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    for wp in wp_candidates {
+        if wp.is_file()
+            && let Some(seed) = extract_seed_from_wallpaper_file(&wp)
+        {
+            let mtime = std::fs::metadata(&wp).ok().and_then(|m| m.modified().ok());
+            let fname = wp
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Wallpaper".to_owned());
+            return AdaptiveCache {
+                palette: palette_from_seed_rgb(seed, is_light),
+                source_label: format!("Windows Wallpaper ({fname})"),
+                fingerprint: AdaptiveFingerprint {
+                    watched_path: Some(wp),
+                    mtime,
+                    extra_token,
+                },
+                last_checked: now,
+            };
+        }
+    }
+
+    if let Some(abgr) = accent_dword {
+        let r = (abgr & 0xFF) as u8;
+        let g = ((abgr >> 8) & 0xFF) as u8;
+        let b = ((abgr >> 16) & 0xFF) as u8;
+        return AdaptiveCache {
+            palette: palette_from_seed_rgb(egui::Color32::from_rgb(r, g, b), is_light),
+            source_label: "Windows Accent Color".to_owned(),
+            fingerprint: AdaptiveFingerprint {
+                watched_path: None,
+                mtime: None,
+                extra_token,
+            },
+            last_checked: now,
+        };
+    }
+
+    let fallback = if is_light {
+        ThemeId::Daylight
+    } else {
+        ThemeId::Obsidian
+    };
+    AdaptiveCache {
+        palette: palette(fallback),
+        source_label: format!("Default ({})", fallback.label()),
+        fingerprint: AdaptiveFingerprint {
+            watched_path: None,
+            mtime: None,
+            extra_token,
+        },
+        last_checked: now,
     }
 }
 
@@ -1536,6 +2664,7 @@ mod tests {
             ThemeId::Midnight,
             ThemeId::Forest,
             ThemeId::Daylight,
+            ThemeId::Adaptive,
         ];
         let mut cur = ThemeId::Obsidian;
         for &t in &themes {
@@ -1609,6 +2738,7 @@ mod tests {
             ThemeId::Midnight,
             ThemeId::Forest,
             ThemeId::Daylight,
+            ThemeId::Adaptive,
         ] {
             let p = palette(t);
 
@@ -1980,6 +3110,74 @@ mod tests {
                 });
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn adaptive_theme_parsers_and_wallpaper_seed_meet_wcag_and_m3_tiers() {
+        assert_eq!(ThemeId::from_key("adaptive"), ThemeId::Adaptive);
+        assert_eq!(ThemeId::from_key("wallpaper"), ThemeId::Adaptive);
+        assert_eq!(ThemeId::from_key("dynamic"), ThemeId::Adaptive);
+        assert_eq!(ThemeId::from_key("matugen"), ThemeId::Adaptive);
+
+        // 1. end-4 Quickshell / matugen JSON
+        let qs_json = r##"{
+            "background": "#131315",
+            "surface_container_lowest": "#0e0e0f",
+            "surface_container_low": "#1b1b1d",
+            "surface_container": "#1f1f21",
+            "surface_container_high": "#2a2a2b",
+            "surface_container_highest": "#353536",
+            "on_surface": "#e4e2e3",
+            "on_surface_variant": "#c8c6c7",
+            "primary": "#c1c6d6",
+            "on_primary": "#2b313c",
+            "primary_container": "#414753",
+            "on_primary_container": "#dde2f2",
+            "secondary_container": "#44474e",
+            "outline": "#929092",
+            "outline_variant": "#474648",
+            "error": "#ffb4ab"
+        }"##;
+        let p_json = parse_material_colors_json(qs_json).expect("quickshell json parses");
+        assert!(!p_json.is_light);
+        assert!(contrast_ratio(p_json.text_primary, p_json.bg_base) >= 12.0);
+        assert!(contrast_ratio(p_json.accent, p_json.bg_surface) >= 4.5);
+
+        // 2. end-4 SCSS
+        let scss = "$darkmode: True;\n$surfaceContainerLowest: #0E0E0F;\n$primary: #C1C6D6;\n$onSurface: #E4E2E3;\n";
+        let p_scss = parse_material_colors_scss(scss).expect("scss parses");
+        assert!(!p_scss.is_light);
+        assert!(contrast_ratio(p_scss.text_primary, p_scss.bg_base) >= 12.0);
+
+        // 3. KDE kdeglobals (hex and RGB CSV)
+        let kde = "[Colors:View]\nBackgroundNormal=17,17,19\nForegroundNormal=228,226,227\nForegroundInactive=#929092\n[Colors:Window]\nBackgroundNormal=#1d1d1f\n[Colors:Selection]\nBackgroundNormal=#bec3d3\nForegroundNormal=#2b313c\n";
+        let p_kde = parse_kdeglobals_colors(kde).expect("kdeglobals parses");
+        assert!(!p_kde.is_light);
+        assert!(contrast_ratio(p_kde.text_primary, p_kde.bg_base) >= 12.0);
+
+        // 4. pywal JSON
+        let wal = r##"{"special":{"background":"#11151c","foreground":"#eef1f8"},"colors":{"color4":"#5b9cf6"}}"##;
+        let p_wal = parse_pywal_colors_json(wal).expect("pywal parses");
+        assert!(!p_wal.is_light);
+        assert!(contrast_ratio(p_wal.accent, p_wal.bg_surface) >= 4.5);
+
+        // 5. Wallpaper image seed extraction (dark & light)
+        let tmp = std::env::temp_dir().join(format!("nautix-wp-test-{}.png", std::process::id()));
+        let mut img = image::RgbaImage::new(32, 32);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([220, 80, 50, 255]);
+        }
+        img.save(&tmp).unwrap();
+        let seed = extract_seed_from_wallpaper_file(&tmp).expect("seed extracted");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(seed.r() > 180 && seed.b() < 100);
+        for is_light in [false, true] {
+            let pal = palette_from_seed_rgb(seed, is_light);
+            assert_eq!(pal.is_light, is_light);
+            assert!(contrast_ratio(pal.text_primary, pal.bg_base) >= 12.0);
+            assert!(contrast_ratio(pal.text_muted, pal.bg_surface) >= 4.5);
+            assert!(contrast_ratio(pal.folder_color, pal.bg_surface) >= 4.5);
         }
     }
 }

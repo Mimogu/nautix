@@ -12,19 +12,22 @@ This document covers build/runtime dependencies, Arch Linux AUR packaging (`PKGB
   - Arch Linux: `gcc-libs`, `glibc`, `libxkbcommon`, `wayland`, `libx11`, `libxcursor`, `libxi`, `libxrandr`, `libglvnd`
   - Debian/Ubuntu: `build-essential`, `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libxcursor-dev`, `libxi-dev`, `libxrandr-dev`, `libgl1-mesa-dev`
 
-### Runtime Dependencies (Required)
+### Runtime Dependencies (Minimal & Dynamic)
+Nautix only hard-links `glibc`, `libm`, and `libgcc_s` on Linux; display backends (`libX11` vs `libwayland-client`) and GPU libraries are loaded dynamically (`dlopen`) at runtime so **X11-only users never need Wayland** and **Wayland-only users never need X11**.
+
 | Dependency | Arch Package | Purpose |
 | :--- | :--- | :--- |
-| Wayland / X11 + OpenGL | `libglvnd`, `libxkbcommon` | Native GUI windowing and GPU rendering (`eframe`/`egui`) |
-| GLib / GIO | `glib2` | `gio info` MIME detection, `gio mime` default apps, `gio launch` Flatpak-safe app launching (`src/open_with.rs`, `src/fs_ops.rs`, `src/remote.rs`) |
-| D-Bus / XDG Desktop Portals | `xdg-desktop-portal` | Portal `OpenFile` / `Trash` integration (`src/portals.rs` via `ashpd`) |
-| UDisks2 | `udisks2` | Removable drive detection, mount, unmount, and safe power-off (`src/drives.rs`) |
+| GPU / Keyboard | `libglvnd`, `libxkbcommon` | Native GPU rendering (`eframe`/`wgpu`) and keyboard handling |
+| Display Server (pick your session) | `libx11` (X11) **or** `wayland` (Wayland) | Loaded dynamically via `dlopen` based on active session |
 
-### Optional Runtime Tools (Graceful Degradation)
-Nautix dynamically detects installed Linux CLI and GUI tools at startup (`src/sys_caps.rs`) and never crashes if an optional tool is absent; each feature falls back cleanly or disables only that capability:
+### Optional Desktop Services & Runtime Tools (Graceful Degradation)
+Nautix dynamically detects installed Linux desktop services and CLI/GUI tools at startup (`src/sys_caps.rs`) and never crashes if any optional service or tool is absent; each feature falls back cleanly or disables only that capability:
 
 | Tool / Binary | Arch Package | Feature & Module |
 | :--- | :--- | :--- |
+| GLib / GIO | `glib2` | `gio info` MIME detection, `gio mime` default apps, `gio launch` (`src/open_with.rs`, `src/fs_ops.rs`, `src/remote.rs`) |
+| D-Bus / XDG Desktop Portals | `xdg-desktop-portal` | Portal `OpenFile` / `Trash` integration (`src/portals.rs` via `ashpd`) |
+| UDisks2 | `udisks2` | Removable drive detection, mount, unmount, and safe power-off (`src/drives.rs`) |
 | `ffmpegthumbnailer` | `ffmpegthumbnailer` | Fast video thumbnail generation (`src/thumbs.rs`; falls back to `ffmpeg`) |
 | `ffmpeg`, `ffprobe` | `ffmpeg` | Video thumbnail fallback, video duration badges, media preview metadata (`src/thumbs.rs`, `src/preview.rs`) |
 | `pdftoppm`, `pdfinfo` | `poppler` | PDF thumbnails & multi-page PDF preview/Quick Look (`src/thumbs.rs`, `src/preview.rs`) |
@@ -56,16 +59,19 @@ license=('MIT')
 depends=(
   'gcc-libs'
   'glibc'
-  'glib2'
   'libglvnd'
   'libxkbcommon'
-  'udisks2'
 )
 makedepends=(
   'cargo'
   'rust'
 )
 optdepends=(
+  'wayland: native Wayland display backend (not needed on X11-only systems)'
+  'libx11: native X11 display backend (not needed on Wayland-only systems)'
+  'glib2: gio MIME detection, default apps, and desktop app launching'
+  'udisks2: removable drive detection, mount, unmount, and safe eject'
+  'xdg-desktop-portal: XDG Desktop Portal OpenFile and Trash integration'
   'ffmpegthumbnailer: fast video thumbnails'
   'ffmpeg: video thumbnail fallback, duration badges, and media metadata'
   'poppler: PDF thumbnails and multi-page PDF Quick Look'

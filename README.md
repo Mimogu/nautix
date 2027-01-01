@@ -4,20 +4,21 @@
   <h1>Nautix</h1>
 
   <p>
-    <strong>A fast, lightweight, keyboard-first native Linux file manager written in Rust.</strong>
+    <strong>A fast, lightweight, keyboard-first native file manager for Linux &amp; Windows written in Rust.</strong>
   </p>
 
   <p>
     <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust" alt="Rust Edition 2024" />
-    <img src="https://img.shields.io/badge/Platform-Linux%20(Wayland%20%26%20X11)-blue?style=flat-square&logo=linux" alt="Linux Wayland & X11" />
+    <img src="https://img.shields.io/badge/Platform-Linux%20(X11%20%26%20Wayland)%20%7C%20Windows-blue?style=flat-square" alt="Linux X11 & Wayland and Windows" />
     <img src="https://img.shields.io/badge/GUI-egui%20%2F%20eframe-6366f1?style=flat-square" alt="egui / eframe" />
-    <img src="https://img.shields.io/badge/Tests-433%20passing-10b981?style=flat-square" alt="433 tests passing" />
+    <img src="https://img.shields.io/badge/Tests-436%20passing-10b981?style=flat-square" alt="436 tests passing" />
   </p>
 
   <p>
     <a href="#highlights">Highlights</a> •
+    <a href="#adaptive-wallpaper-theme">Adaptive Theme</a> •
     <a href="#screenshots">Screenshots</a> •
-    <a href="#linux-environment-support">Linux Support</a> •
+    <a href="#platform--environment-support">Platform Support</a> •
     <a href="#installation">Installation</a> •
     <a href="#keyboard-shortcuts">Shortcuts</a> •
     <a href="#safety-guarantees">Safety</a> •
@@ -45,9 +46,28 @@ Nautix combines the responsiveness of a native Rust GUI with the depth of a desk
   - **Embedded PTY Terminal (`F4`)** with VT100/ANSI SGR support and bidirectional working-directory sync.
   - **Folders Tree (`F7`)** and unified **Places** sidebar with custom pins, recent files, removable drives, and network mounts.
   - **Rich Inspector (`F11`) & Quick Look (`Shift+Space`)** featuring syntax-highlighted code previews, image/EXIF metadata, multi-page PDF previews, star ratings, comments, tags, and cancellable on-demand SHA-256/MD5 checksum verification.
-- **4 Built-In Themes & Adaptive Views**: Switch instantly between **Obsidian**, **Midnight**, **Emerald**, and **Daylight**. Supports **List**, **Grid**, and **Compact** views, per-folder view/zoom memory, customizable Details columns, and **Selection Mode (`Space`)**.
-- **Dynamic Linux Integration**: Automatically detects installed system capabilities at startup (`Settings → System`) — external terminals, archive tools (`.zip`, `.tar.gz`, `.tar.zst`, `.7z`, `.rar`, `.iso`, `ark`), diff GUIs, MIME defaults (`gio`), UDisks2 drives, and GVFS remote/mobile protocols (`sftp://`, `smb://`, `dav://`, `mtp://`, `gphoto2://`).
+- **5 Built-In Themes Including Adaptive Wallpaper Sync**: Switch instantly between **Obsidian**, **Midnight**, **Emerald**, **Daylight**, and **Adaptive** (auto-matches your desktop wallpaper / Material You / KDE / pywal / Windows accent colors live). Supports **List**, **Grid**, and **Compact** views, per-folder view/zoom memory, customizable Details columns, and **Selection Mode (`Space`)**.
+- **Fully Dynamic Runtime (Zero Mandatory Extras)**: Nautix dynamically loads only what your system has at runtime — **Wayland is not required on X11-only Linux**, X11 is not required on Wayland-only Linux, and Windows builds statically link the MSVC runtime (no Visual C++ Redistributable required). Optional tools (external terminals, archive tools, diff GUIs, MIME defaults, UDisks2, GVFS) are probed automatically (`Settings → System`) and degrade gracefully when absent.
 - **Built-In Productivity Tools**: KRename-style token **Bulk Rename**, **Duplicate Finder**, **Inside-File Content Search** (ripgrep-accelerated with pure-Rust fallback), **Smart Search**, **Archive Peek & Auto-Subfolder Extract**, **Non-Destructive Folder Merge**, and **Git Branch & Status Badges**.
+
+---
+
+## Adaptive Wallpaper Theme
+
+Select **Adaptive** in the toolbar theme switcher or **Settings → Appearance** (`Ctrl+,`) to automatically match Nautix's Material 3 color palette and folder icons to your current desktop wallpaper and color scheme — with **live auto-reload** whenever your wallpaper changes and **0% idle CPU**.
+
+Nautix automatically detects the best available color source on your platform (with WCAG contrast normalization so text and icons always stay crisp):
+
+| Platform / Setup | Detected Source (in priority order) |
+| :--- | :--- |
+| **Hyprland / end-4 (`illogical-impulse`) / Quickshell** | `$XDG_STATE_HOME/quickshell/user/generated/colors.json` & `material_colors.scss` (1:1 Material 3 tokens) |
+| **Legacy end-4 AGS / standalone `matugen`** | `$XDG_CACHE_HOME/ags/user/generated/material_colors.scss`, `$XDG_CACHE_HOME/matugen/colors.json` |
+| **KDE Plasma / Dolphin** | `$XDG_CONFIG_HOME/kdeglobals` (`[Colors:View]`, `[Colors:Window]`, `[Colors:Selection]`) |
+| **pywal / wallust** | `$XDG_CACHE_HOME/wal/colors.json` |
+| **Any Linux WM/DE (X11 or Wayland)** | Direct wallpaper seed extraction from `quickshell/wallpaper/path.txt`, `~/.fehbg` (`feh`), `nitrogen`, `hyprpaper.conf`, or Plasma wallpaper config |
+| **Windows 10 / 11** | Native Win32 Registry wallpaper (`Control Panel\Desktop\WallPaper` / `TranscodedWallpaper`) + system Light/Dark mode (`AppsUseLightTheme`) + DWM Accent Color fallback |
+
+When **Adaptive** is selected, **Settings → Appearance** displays the active detected source (e.g. `Material You (Quickshell)` or `Windows Wallpaper (...)`) alongside a one-click **Refresh** button.
 
 ---
 
@@ -82,33 +102,55 @@ Nautix combines the responsiveness of a native Rust GUI with the depth of a desk
 
 ---
 
-## Linux Environment Support
+## Platform & Environment Support
 
-Nautix is engineered and verified to run cleanly across modern and minimal Linux desktop environments without crashes or missing-dependency failures:
+Nautix is engineered and verified to run cleanly across Linux (X11-only, Wayland-only, hybrid, or minimal) and Windows 10/11 without forcing unnecessary packages:
 
 | Environment | Status | Notes |
 | :--- | :--- | :--- |
-| **Pure Wayland** (Hyprland, Sway, labwc, GNOME, KDE Plasma) | Verified | Native Wayland `app_id` (`nautix`), `wl-copy`/`wl-paste` clipboard, XDG Desktop Portals |
+| **Pure X11** (i3, XFCE, Openbox, Cinnamon, MATE, Xvfb) | Verified | **Wayland is NOT required.** Dynamically loads X11 (`libX11`) + `xclip`/`xsel` clipboard |
+| **Pure Wayland** (Hyprland, Sway, labwc, GNOME, KDE Plasma) | Verified | **X11 is NOT required.** Native Wayland `app_id` (`nautix`), `wl-copy`/`wl-paste`, XDG Portals |
 | **Wayland + XWayland** | Verified | Prefers native Wayland with automatic `wl-clipboard` → `xclip` → `xsel` fallback |
-| **Pure X11** (i3, XFCE, Openbox, Cinnamon, MATE, Xvfb) | Verified | Native X11 windowing, automatic `xclip` → `xsel` clipboard fallback |
-| **Minimal / Stripped Linux** (no D-Bus, no GVFS, no optional CLI tools) | Verified | Graceful degradation across MIME open, thumbnails, archives, Git badges, and drives |
+| **Minimal / Stripped Linux** (no D-Bus, no GVFS, no optional CLI tools) | Verified | Only hard-links `libc`/`libm`/`libgcc_s`; degrades gracefully across MIME, thumbs, archives, Git & drives |
+| **Windows 10 / 11 (x86_64)** | Verified | Native GUI subsystem (zero `cmd.exe` flash), static CRT (no VC++ Redistributable needed), native Recycle Bin, Explorer context menu, `C:\` breadcrumbs & Inno Setup installer |
 
 ---
 
 ## Installation
 
-### Prerequisites
+### Prebuilt Releases (Recommended)
+
+Download the latest release from [GitHub Releases](https://github.com/Mimogu/nautix/releases):
+
+- **Windows Setup Installer:** `Nautix-<ver>-windows-x86_64-setup.exe` — per-user or system-wide install, install path picker, Start Menu & Desktop shortcuts, optional `PATH` & Explorer *"Open with Nautix"* folder context menu, clean uninstaller, and statically linked runtime (no extra downloads needed).
+- **Windows Portable:** `nautix-<ver>-windows-x86_64.exe` — single standalone executable with embedded icon.
+- **Linux AppImage:** `Nautix-<ver>-x86_64.AppImage` (`chmod +x` and run on X11 or Wayland).
+- **Linux Tarball:** `nautix-<ver>-linux-x86_64.tar.gz` — standalone binary + `.desktop` + `.svg` icon.
+
+### Build from Source
+
+Only install the display server libraries for the session you actually use — **Wayland is optional if you are on X11**, and **X11 is optional if you are on Wayland**.
 
 - **Rust toolchain**: `rustc >= 1.85` (Rust Edition 2024)
-- **Linux system libraries**:
-  - **Arch Linux**:
-    ```bash
-    sudo pacman -S --needed base-devel glib2 libglvnd libxkbcommon wayland libx11 libxcursor libxi libxrandr udisks2 xdg-desktop-portal
-    ```
-  - **Debian / Ubuntu**:
-    ```bash
-    sudo apt install build-essential libglib2.0-bin libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev udisks2 xdg-desktop-portal
-    ```
+- **Arch Linux**:
+  ```bash
+  # Core (required to compile & render)
+  sudo pacman -S --needed base-devel libglvnd libxkbcommon
+
+  # Choose ONLY what you use:
+  sudo pacman -S --needed libx11 libxcursor libxi libxrandr   # X11 only
+  sudo pacman -S --needed wayland                            # Wayland only
+  ```
+- **Debian / Ubuntu**:
+  ```bash
+  # Core (required to compile & render)
+  sudo apt install build-essential libgl1-mesa-dev libxkbcommon-dev
+
+  # Choose ONLY what you use:
+  sudo apt install libx11-dev libxcursor-dev libxi-dev libxrandr-dev   # X11 only
+  sudo apt install libwayland-dev                                     # Wayland only
+  ```
+- **Optional Linux desktop services** (install only if you want removable-drive mounting, portal trash/open, or MIME defaults): `glib2`, `udisks2`, `xdg-desktop-portal`.
 
 ### Build & Install Locally
 

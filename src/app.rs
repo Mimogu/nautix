@@ -4622,6 +4622,9 @@ impl NautixApp {
 
     fn set_theme(&mut self, ctx: &egui::Context, next: ThemeId) {
         self.theme = next;
+        if next == ThemeId::Adaptive {
+            theme::force_refresh_adaptive();
+        }
         if (self.prefs.font_scale - 1.0).abs() < 0.001 {
             theme::apply_theme(ctx, next);
         } else {
@@ -4631,7 +4634,11 @@ impl NautixApp {
         thumbs::set_folder_theme_color(pal.folder_color);
         self.thumbs.retain(|p, _| !p.is_dir());
         self.save_prefs();
-        self.status_msg = format!("Theme: {}", next.label());
+        self.status_msg = if next == ThemeId::Adaptive {
+            format!("Theme: {} ({})", next.label(), theme::adaptive_source_label())
+        } else {
+            format!("Theme: {}", next.label())
+        };
     }
 
     fn start_sys_caps_rescan(&mut self, ctx: &egui::Context) {
@@ -22918,6 +22925,7 @@ impl NautixApp {
                                                                 ThemeId::Midnight,
                                                                 ThemeId::Forest,
                                                                 ThemeId::Daylight,
+                                                                ThemeId::Adaptive,
                                                             ] {
                                                                 let p = theme::palette(tid);
                                                                 let selected = self.theme == tid;
@@ -22979,6 +22987,22 @@ impl NautixApp {
                                                                 }
                                                             }
                                                         });
+                                                        if self.theme == ThemeId::Adaptive {
+                                                            ui.add_space(6.0);
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(format!(
+                                                                        "Active source: {}",
+                                                                        theme::adaptive_source_label()
+                                                                    ))
+                                                                    .size(11.5)
+                                                                    .color(pal.text_muted),
+                                                                );
+                                                                if theme::compact_button_ui(ui, "Refresh").clicked() {
+                                                                    theme_change = Some(ThemeId::Adaptive);
+                                                                }
+                                                            });
+                                                        }
                                                     });
 
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
@@ -29773,6 +29797,16 @@ impl NautixApp {
         }
 
         self.poll_background_workers(&ctx);
+        if self.theme == ThemeId::Adaptive && theme::refresh_adaptive_if_changed() {
+            if (self.prefs.font_scale - 1.0).abs() < 0.001 {
+                theme::apply_theme(&ctx, ThemeId::Adaptive);
+            } else {
+                theme::apply_theme_scaled(&ctx, ThemeId::Adaptive, self.prefs.font_scale);
+            }
+            let pal = theme::palette(ThemeId::Adaptive);
+            thumbs::set_folder_theme_color(pal.folder_color);
+            self.thumbs.retain(|p, _| !p.is_dir());
+        }
         self.handle_os_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);
 
@@ -31866,7 +31900,7 @@ mod tests {
         click_button_by_label(&ctx, &mut app, "Preview", w, h);
         assert!(app.show_preview);
 
-        // 6. Theme button cycles through all 4 themes
+        // 6. Theme button cycles through all 5 themes
         assert_eq!(app.theme, ThemeId::Obsidian);
         click_button_by_label(&ctx, &mut app, "Obsidian", w, h);
         assert_eq!(app.theme, ThemeId::Midnight);
@@ -31875,6 +31909,8 @@ mod tests {
         click_button_by_label(&ctx, &mut app, "Emerald", w, h);
         assert_eq!(app.theme, ThemeId::Daylight);
         click_button_by_label(&ctx, &mut app, "Daylight", w, h);
+        assert_eq!(app.theme, ThemeId::Adaptive);
+        click_button_by_label(&ctx, &mut app, "Adaptive", w, h);
         assert_eq!(app.theme, ThemeId::Obsidian);
 
         // 7. Bookmark vector Star -> StarFilled toggle button (pins/unpins in unified Places)
