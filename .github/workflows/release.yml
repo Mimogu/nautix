@@ -86,7 +86,7 @@ jobs:
             dist/nautix-*-linux-x86_64.tar.gz
 
   build-windows:
-    name: Build Windows .exe
+    name: Build Windows Setup & Portable .exe
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -101,20 +101,44 @@ jobs:
           else
             TAG="${{ github.event.inputs.tag }}"
           fi
+          VER="${TAG#v}"
+          VER_NUM="${VER%%-*}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "version_numeric=${VER_NUM}" >> "$GITHUB_OUTPUT"
       - name: Build release executable
         run: cargo build --release --locked
-      - name: Stage Windows artifacts
-        shell: bash
+      - name: Stage portable executable & build Inno Setup installer
+        shell: pwsh
         run: |
-          VER="${{ steps.meta.outputs.version }}"
-          mkdir -p dist
-          cp target/release/nautix.exe "dist/nautix-${VER}-windows-x86_64.exe"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $verNum = "${{ steps.meta.outputs.version_numeric }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\release\nautix.exe" "dist\nautix-${ver}-windows-x86_64.exe" -Force
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$ver" "/DMyAppVersionNumeric=$verNum" "packaging\windows\nautix.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupExe = "dist\Nautix-${ver}-windows-x86_64-setup.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Expected installer not found: $setupExe"
+          }
+          Get-ChildItem dist | Format-Table Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: windows-artifacts
-          path: dist/nautix-*-windows-x86_64.exe
+          path: |
+            dist/nautix-*-windows-x86_64.exe
+            dist/Nautix-*-windows-x86_64-setup.exe
 
   publish:
     name: Publish GitHub Release
@@ -149,8 +173,9 @@ jobs:
             ## Nautix ${{ steps.meta.outputs.tag }}
 
             ### Downloads
-            - **Linux AppImage:** `Nautix-${{ steps.meta.outputs.tag }}-x86_64.AppImage` (`chmod +x` and run on Wayland or X11)
+            - **Windows Setup Installer:** `Nautix-*-windows-x86_64-setup.exe` (native installer with icon, shortcuts, optional PATH & Explorer context menu)
+            - **Windows Portable Executable:** `nautix-*-windows-x86_64.exe` (native 64-bit Windows build)
+            - **Linux AppImage:** `Nautix-*-x86_64.AppImage` (`chmod +x` and run on Wayland or X11)
             - **Linux Tarball:** `nautix-*-linux-x86_64.tar.gz` (binary + `.desktop` + `.svg` icon)
-            - **Windows Executable:** `nautix-*-windows-x86_64.exe` (native 64-bit Windows build)
             - **Checksums:** `SHA256SUMS.txt`
           files: release-files/*

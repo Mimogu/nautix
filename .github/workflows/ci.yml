@@ -42,11 +42,41 @@ jobs:
             cargo test --locked -- --test-threads=4
 
   windows:
-    name: Windows (check & build)
+    name: Windows (release build & installer)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check & build Windows target
-        run: cargo build --locked --bin nautix
+      - name: Build release Windows binary
+        run: cargo build --release --locked --bin nautix
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse package version from Cargo.toml"
+          }
+          $ver = $Matches[1]
+          $verNum = ($ver -split '-')[0]
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\release\nautix.exe" "dist\nautix-${ver}-windows-x86_64.exe" -Force
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$ver" "/DMyAppVersionNumeric=$verNum" "packaging\windows\nautix.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist | Format-Table Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-ci-artifacts
+          retention-days: 3
+          path: |
+            dist/nautix-*-windows-x86_64.exe
+            dist/Nautix-*-windows-x86_64-setup.exe

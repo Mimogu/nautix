@@ -270,6 +270,18 @@ where
     )
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    const ICON_ICO: &[u8] = include_bytes!("../assets/nautix.ico");
+    let image = image::load_from_memory_with_format(ICON_ICO, image::ImageFormat::Ico).ok()?;
+    let rgba = image.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let (outcome, warnings) = parse_cli_args(std::env::args_os().skip(1), &cwd);
@@ -293,11 +305,16 @@ fn main() -> eframe::Result {
     };
     let fallback_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1240.0, 780.0])
+        .with_min_inner_size([740.0, 460.0])
+        .with_app_id("nautix");
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([740.0, 460.0])
-            .with_app_id("nautix"),
+        viewport,
         ..Default::default()
     };
 
@@ -453,5 +470,15 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_app_icon_decodes_256x256_rgba() {
+        let icon = load_app_icon().expect("assets/nautix.ico should decode cleanly");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(icon.rgba.iter().skip(3).step_by(4).any(|&a| a == 255));
+        assert!(icon.rgba.iter().skip(3).step_by(4).any(|&a| a == 0));
     }
 }
