@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1304,10 +1305,17 @@ fn gvfs_runtime_dir() -> Option<PathBuf> {
         let candidate = PathBuf::from(dir).join("gvfs");
         return candidate.is_dir().then_some(candidate);
     }
-    // SAFETY: `geteuid` is always safe to call and has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    let fallback = PathBuf::from(format!("/run/user/{uid}/gvfs"));
-    fallback.is_dir().then_some(fallback)
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` is always safe to call and has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let fallback = PathBuf::from(format!("/run/user/{uid}/gvfs"));
+        fallback.is_dir().then_some(fallback)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 fn list_all_gvfs_paths_in(gvfs_dir: &Path) -> HashSet<PathBuf> {
@@ -2121,6 +2129,7 @@ fn find_accept_choice_index(choices: &[String]) -> Option<usize> {
     })
 }
 
+#[cfg(unix)]
 fn set_nonblocking(fd: i32) {
     // SAFETY: valid open fd from ChildStdout/ChildStderr.
     unsafe {
@@ -2131,6 +2140,7 @@ fn set_nonblocking(fd: i32) {
     }
 }
 
+#[cfg(unix)]
 fn child_exited_unreaped(pid: libc::pid_t) -> io::Result<bool> {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is zero-initialized and `pid` is our direct unreaped child.
@@ -2158,6 +2168,7 @@ fn child_exited_unreaped(pid: libc::pid_t) -> io::Result<bool> {
 /// Terminates the entire isolated process group (`-pid`) while `child` is still unreaped
 /// (preventing PID/PGID recycling races), escalating `SIGTERM -> 150ms -> SIGKILL` so
 /// stubborn grandchildren holding pipe FDs are always killed before reaping `child`.
+#[cfg(unix)]
 fn kill_process_group_and_reap(child: &mut Child, child_already_exited: bool) {
     let pid = child.id() as libc::pid_t;
     if pid > 0 {
@@ -2188,6 +2199,7 @@ fn kill_process_group_and_reap(child: &mut Child, child_already_exited: bool) {
     let _ = child.wait();
 }
 
+#[cfg(unix)]
 fn drain_nonblocking<R: Read>(reader: &mut R, buf: &mut Vec<u8>) -> bool {
     let mut tmp = [0u8; 4096];
     loop {
@@ -2280,6 +2292,7 @@ fn run_gio_mount_with_config(
     ))
 }
 
+#[cfg(unix)]
 fn execute_gio_mount_once(
     opts: &mut RemoteConnectOptions,
     config: &RemoteWorkerConfig,
@@ -2918,6 +2931,19 @@ fn request_interactive_prompt(
     }
 }
 
+#[cfg(not(unix))]
+fn execute_gio_mount_once(
+    _opts: &mut RemoteConnectOptions,
+    _config: &RemoteWorkerConfig,
+    _cancel_flag: &AtomicBool,
+    _prompt_ctx: &PromptChannel<'_>,
+) -> MountAttemptOutcome {
+    MountAttemptOutcome::Failed(
+        "GVFS remote mounts are available on Linux; on Windows, enter UNC paths (\\\\server\\share) directly in the location bar.".to_owned(),
+    )
+}
+
+#[cfg(unix)]
 fn run_gio_unmount_with_config(
     target: &str,
     force: bool,
@@ -3075,6 +3101,16 @@ fn run_gio_unmount_with_config(
     }
 }
 
+#[cfg(not(unix))]
+fn run_gio_unmount_with_config(
+    _target: &str,
+    _force: bool,
+    _config: &RemoteWorkerConfig,
+    _cancel_flag: &AtomicBool,
+) -> Result<(), String> {
+    Err("GVFS unmount is only available on Linux.".to_owned())
+}
+
 /// Maps raw `gio mount` stdout/stderr output and URI scheme to an actionable user diagnostic.
 pub fn classify_remote_error(
     uri: &str,
@@ -3172,7 +3208,7 @@ pub fn classify_remote_error(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

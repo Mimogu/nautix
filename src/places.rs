@@ -498,6 +498,7 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn places_hidden_edit_at_and_unreadable_ini_protection() {
         use std::os::unix::fs::PermissionsExt;
@@ -577,6 +578,7 @@ mod tests {
         assert_eq!(store.items, PlacesStore::default_system_places());
     }
 
+    #[cfg(unix)]
     #[test]
     fn places_save_reports_error_on_directory_and_readonly_parent() {
         use std::os::unix::fs::PermissionsExt;

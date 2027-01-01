@@ -6,16 +6,24 @@
 //! CWD synchronization (`/proc/<pid>/cwd` + OSC-7, and idle-prompt `cd` injection).
 
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::thread::{self, JoinHandle};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -1057,7 +1065,14 @@ pub fn parse_osc7_uri(uri: &str) -> Option<PathBuf> {
     }
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
-    Some(PathBuf::from(OsString::from_vec(decoded)))
+    #[cfg(unix)]
+    {
+        Some(PathBuf::from(OsString::from_vec(decoded)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(decoded).ok().map(PathBuf::from)
+    }
 }
 
 /// Builds the idle-prompt `cd` command byte sequence:
@@ -1066,7 +1081,13 @@ pub fn parse_osc7_uri(uri: &str) -> Option<PathBuf> {
 /// Rejects paths containing any ASCII control bytes (`0x00..0x20` or `0x7F`) so legal Linux
 /// filenames with embedded Ctrl+U / Ctrl+C / newlines / ESC / DEL can never inject PTY commands.
 pub fn build_sync_cd_command(dir: &Path) -> Option<Vec<u8>> {
-    let raw = dir.as_os_str().as_bytes();
+    #[cfg(unix)]
+    let raw_bytes: std::borrow::Cow<'_, [u8]> =
+        std::borrow::Cow::Borrowed(dir.as_os_str().as_bytes());
+    #[cfg(not(unix))]
+    let raw_bytes: std::borrow::Cow<'_, [u8]> =
+        std::borrow::Cow::Owned(dir.to_string_lossy().into_owned().into_bytes());
+    let raw = raw_bytes.as_ref();
     if raw.is_empty() || raw.iter().any(|&b| b < 0x20 || b == 0x7F) {
         return None;
     }
@@ -1217,12 +1238,16 @@ fn resolve_default_shell() -> String {
     "/bin/sh".to_owned()
 }
 
+#[cfg(unix)]
+mod unix_panel {
+    use super::*;
+
 /// Interactive PTY-backed terminal panel session.
 pub struct TerminalPanel {
     screen: Arc<Mutex<TerminalScreen>>,
     master_write: Arc<Mutex<Option<fs::File>>>,
-    child: Option<Child>,
-    child_pid: i32,
+    pub(super) child: Option<Child>,
+    pub(super) child_pid: i32,
     shutdown: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     reader_handle: Option<JoinHandle<()>>,
@@ -1606,7 +1631,7 @@ fn read_proc_state(pid: i32) -> Option<char> {
     after.chars().next()
 }
 
-fn write_all_pty_fd(raw_fd: RawFd, data: &[u8], shutdown: &AtomicBool) -> io::Result<()> {
+pub(super) fn write_all_pty_fd(raw_fd: RawFd, data: &[u8], shutdown: &AtomicBool) -> io::Result<()> {
     let deadline = Instant::now() + PTY_WRITE_TIMEOUT;
     let mut written = 0usize;
     while written < data.len() {
@@ -1736,10 +1761,96 @@ fn pty_reader_loop(
         }
     }
 }
+} // mod unix_panel
 
-#[cfg(test)]
+#[cfg(unix)]
+pub use unix_panel::TerminalPanel;
+
+#[cfg(not(unix))]
+pub struct TerminalPanel {
+    screen: Arc<Mutex<TerminalScreen>>,
+    last_synced_dir: Option<PathBuf>,
+    cols: u16,
+    rows: u16,
+}
+
+#[cfg(not(unix))]
+impl TerminalPanel {
+    pub fn spawn(
+        start_dir: &Path,
+        cols: u16,
+        rows: u16,
+        _repaint_ctx: Option<egui::Context>,
+    ) -> Result<Self, String> {
+        let cols = cols.max(2);
+        let rows = rows.max(2);
+        let mut scr = TerminalScreen::new(cols as usize, rows as usize);
+        scr.process_bytes(
+            b"Embedded PTY terminal is available on Linux/Unix.\r\nUse Pop Out (Shift+F4) for Windows Terminal / PowerShell, or use the Command Drawer tab.\r\n",
+        );
+        Ok(Self {
+            screen: Arc::new(Mutex::new(scr)),
+            last_synced_dir: Some(start_dir.to_path_buf()),
+            cols,
+            rows,
+        })
+    }
+
+    pub fn screen(&self) -> &Arc<Mutex<TerminalScreen>> {
+        &self.screen
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        true
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let cols = cols.max(2);
+        let rows = rows.max(2);
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        if let Ok(mut scr) = self.screen.lock() {
+            scr.resize(cols as usize, rows as usize);
+        }
+    }
+
+    pub fn send_bytes(&mut self, _bytes: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn send_text(&mut self, _text: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn send_key(&mut self, _key: egui::Key, _mods: egui::Modifiers) -> bool {
+        false
+    }
+
+    pub fn is_shell_idle(&self) -> bool {
+        true
+    }
+
+    pub fn note_synced_dir(&mut self, dir: &Path) {
+        self.last_synced_dir = Some(dir.to_path_buf());
+    }
+
+    pub fn sync_to_dir(&mut self, dir: &Path) -> bool {
+        self.last_synced_dir = Some(dir.to_path_buf());
+        false
+    }
+
+    pub fn poll_cwd(&self) -> Option<PathBuf> {
+        self.last_synced_dir.clone()
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use super::unix_panel::write_all_pty_fd;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {

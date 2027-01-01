@@ -997,6 +997,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn relative_manifest_resolves_dot_and_blocks_symlink_escape_fifo_and_newlines() {
         // Bare relative filename has empty parent "" which must normalize to "." and canonicalize!

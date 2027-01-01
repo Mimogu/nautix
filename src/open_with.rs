@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -223,16 +225,18 @@ pub fn current_default_app(mime: &str) -> Option<String> {
 /// Run a short control command (`gio mime` / `xdg-mime default`) with a strict process-group
 /// timeout so a stalled D-Bus or filesystem call never freezes the UI thread.
 fn run_status_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<(), String> {
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
 
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("{e}"))?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
 
+    let mut child = cmd.spawn().map_err(|e| format!("{e}"))?;
+
+    #[cfg(unix)]
     let pid = child.id() as libc::pid_t;
     let deadline = Instant::now() + timeout;
     let mut sleep_ms = 5u64;
@@ -255,6 +259,7 @@ fn run_status_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
+                    #[cfg(unix)]
                     if pid > 0 {
                         unsafe {
                             libc::kill(-pid, libc::SIGKILL);
@@ -435,9 +440,7 @@ fn desktop_id_from_path(root: &Path, path: &Path) -> Option<String> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
+    crate::sys_caps::is_executable_file(path)
 }
 
 fn try_exec_available(try_exec: &str) -> bool {
@@ -921,7 +924,13 @@ fn tokenize_desktop_exec(exec: &str) -> Vec<String> {
 
 /// Convert `path` to an RFC 8089 `file://` URI using raw OS bytes (preserving non-UTF-8 paths).
 fn path_to_file_uri(path: &Path) -> String {
-    let bytes = path.as_os_str().as_bytes();
+    #[cfg(unix)]
+    let raw_bytes: std::borrow::Cow<'_, [u8]> =
+        std::borrow::Cow::Borrowed(path.as_os_str().as_bytes());
+    #[cfg(not(unix))]
+    let raw_bytes: std::borrow::Cow<'_, [u8]> =
+        std::borrow::Cow::Owned(path.to_string_lossy().replace('\\', "/").into_bytes());
+    let bytes = raw_bytes.as_ref();
     let mut encoded = String::from("file://");
     for &byte in bytes {
         match byte {
@@ -1105,9 +1114,10 @@ pub fn launch_external_diff(
     launch_external_tool_with_args(bin, extra, &[left.to_path_buf(), right.to_path_buf()], cwd)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::ffi::OsStr;
 
     fn build_exec_fallback_args(app: &DesktopApp, paths: &[PathBuf]) -> Result<Vec<String>, String> {

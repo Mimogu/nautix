@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod unix_impl {
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::process::CommandExt;
@@ -3465,7 +3467,7 @@ fn cbytes_to_path(bytes: Vec<u8>) -> Option<PathBuf> {
     cbytes_to_string(bytes).map(PathBuf::from)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -4810,3 +4812,201 @@ Volume(1): SAMSUNG Android
         assert!(!portable.refresh_space_from_statvfs());
     }
 }
+} // mod unix_impl
+
+#[cfg(unix)]
+pub use unix_impl::*;
+
+#[cfg(not(unix))]
+mod win_impl {
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread;
+    use std::time::Duration;
+
+    use crate::fs_ops;
+
+    #[derive(Clone, Debug, Default)]
+    pub struct DriveEntry {
+        pub object_path: Option<String>,
+        pub drive_object_path: Option<String>,
+        pub gvfs_uri: Option<String>,
+        pub label: String,
+        pub device: String,
+        pub fs_type: String,
+        pub mount_options: String,
+        pub model: Option<String>,
+        pub uuid: Option<String>,
+        pub size: u64,
+        pub mount_point: Option<PathBuf>,
+        pub disk_space: Option<fs_ops::DiskSpace>,
+        pub inodes_total: Option<u64>,
+        pub inodes_free: Option<u64>,
+        pub removable: bool,
+        pub is_portable_device: bool,
+        pub can_power_off: bool,
+        pub read_only: bool,
+        pub is_root: bool,
+    }
+
+    impl DriveEntry {
+        pub fn is_gvfs_mounted_without_fuse(&self) -> bool {
+            false
+        }
+
+        pub fn can_unmount(&self) -> bool {
+            false
+        }
+
+        pub fn disk_space_info(&self) -> Option<fs_ops::DiskSpaceInfo> {
+            if let Some(mp) = self.mount_point.as_deref()
+                && let Some(info) = fs_ops::disk_space_info_for_path(mp)
+            {
+                return Some(info);
+            }
+            self.disk_space.map(|ds| {
+                fs_ops::DiskSpaceInfo::from_counts(
+                    ds.total_bytes,
+                    ds.available_bytes,
+                    ds.available_bytes,
+                )
+            })
+        }
+    }
+
+    pub fn format_volume_size_label(size: u64, decimal: bool) -> String {
+        format!("{} Volume", fs_ops::format_size_with_format(size, decimal))
+    }
+
+    pub fn is_gvfs_portable_uri(s: &str) -> bool {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.starts_with("mtp://")
+            || lower.starts_with("gphoto2://")
+            || lower.starts_with("afc://")
+    }
+
+    pub fn gvfs_environment_warning() -> Option<String> {
+        None
+    }
+
+    pub enum DriveCommand {
+        Refresh,
+        RefreshSpace,
+    }
+
+    pub enum DriveEvent {
+        Updated(Vec<DriveEntry>),
+        Mounted {
+            mount_point: PathBuf,
+            label: String,
+        },
+        Unmounted {
+            label: String,
+        },
+        PoweredOff {
+            label: String,
+        },
+        Busy {
+            object_path: String,
+            drive_object_path: Option<String>,
+            label: String,
+            mount_point: PathBuf,
+            blockers: Vec<String>,
+            is_power_off: bool,
+        },
+        Error(String),
+    }
+
+    pub struct DriveWorker {
+        tx: Sender<DriveCommand>,
+        rx: Receiver<DriveEvent>,
+    }
+
+    fn scan_windows_drives() -> Vec<DriveEntry> {
+        let mut out = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let root = PathBuf::from(format!("{}:\\", letter as char));
+            if !root.exists() {
+                continue;
+            }
+            let space = fs_ops::disk_space_info_for_path(&root);
+            let total = space.map(|s| s.total_bytes).unwrap_or(0);
+            let is_c = letter == b'C';
+            out.push(DriveEntry {
+                object_path: Some(format!("{}:\\", letter as char)),
+                label: if is_c {
+                    "Local Disk (C:)".to_owned()
+                } else {
+                    format!("Drive ({}:)", letter as char)
+                },
+                device: format!("{}:\\", letter as char),
+                fs_type: "NTFS".to_owned(),
+                size: total,
+                mount_point: Some(root),
+                disk_space: space.map(|s| s.to_disk_space()),
+                removable: !is_c,
+                is_root: is_c,
+                ..DriveEntry::default()
+            });
+        }
+        out
+    }
+
+    impl DriveWorker {
+        pub fn spawn(repaint_ctx: egui::Context) -> Self {
+            let (tx, cmd_rx) = mpsc::channel::<DriveCommand>();
+            let (ev_tx, rx) = mpsc::channel::<DriveEvent>();
+
+            let _ = thread::Builder::new()
+                .name("nautix-drives-win".to_owned())
+                .spawn(move || {
+                    let initial = scan_windows_drives();
+                    let _ = ev_tx.send(DriveEvent::Updated(initial));
+                    repaint_ctx.request_repaint();
+
+                    loop {
+                        match cmd_rx.recv_timeout(Duration::from_secs(5)) {
+                            Ok(DriveCommand::Refresh) | Ok(DriveCommand::RefreshSpace) => {
+                                let drives = scan_windows_drives();
+                                let _ = ev_tx.send(DriveEvent::Updated(drives));
+                                repaint_ctx.request_repaint();
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                });
+
+            Self { tx, rx }
+        }
+
+        pub fn refresh(&self) {
+            let _ = self.tx.send(DriveCommand::Refresh);
+        }
+
+        pub fn refresh_space(&self) {
+            let _ = self.tx.send(DriveCommand::RefreshSpace);
+        }
+
+        pub fn mount(&self, _object_path: String) {}
+        pub fn unmount(&self, _object_path: String) {}
+        pub fn force_unmount(&self, _object_path: String) {}
+        pub fn power_off(&self, _fs_object_path: String, _drive_object_path: String) {}
+        pub fn force_power_off(&self, _fs_object_path: String, _drive_object_path: String) {}
+
+        pub fn drain(&self) -> Vec<DriveEvent> {
+            let mut out = Vec::new();
+            while let Ok(ev) = self.rx.try_recv() {
+                out.push(ev);
+            }
+            out
+        }
+
+        pub fn drain_completed_object_paths(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub use win_impl::*;

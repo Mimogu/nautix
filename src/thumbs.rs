@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Cursor, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -104,7 +105,10 @@ impl PrivateTempDir {
             "nautix-{prefix}-{}-{seq}-{nanos}",
             std::process::id()
         ));
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&path)?;
         Ok(Self { path })
     }
 
@@ -1453,8 +1457,15 @@ fn folder_cache_filename(base_filename: &str, folder_color_hex: &str) -> String 
 
 /// Encodes a canonical file path as a `file://` URI per RFC 3986 / Freedesktop spec.
 pub fn canonical_file_uri(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = path.as_os_str().as_bytes();
+    #[cfg(unix)]
+    let raw_bytes: std::borrow::Cow<'_, [u8]> = {
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(path.as_os_str().as_bytes())
+    };
+    #[cfg(not(unix))]
+    let raw_bytes: std::borrow::Cow<'_, [u8]> =
+        std::borrow::Cow::Owned(path.to_string_lossy().replace('\\', "/").into_bytes());
+    let bytes = raw_bytes.as_ref();
     let mut uri = String::with_capacity(7 + bytes.len() * 2);
     uri.push_str("file://");
     for &b in bytes {
@@ -1477,21 +1488,24 @@ fn canonical_uri_and_filename(path: &Path) -> (String, String) {
 
 fn ensure_dir_0700(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
 
-    let mut cur = dir.parent();
-    while let Some(parent) = cur {
-        let Some(name) = parent.file_name().and_then(|n| n.to_str()) else {
-            break;
-        };
-        if name == "fail" || name == "thumbnails" || name == FAIL_APP_DIR {
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            if name == "thumbnails" || name == FAIL_APP_DIR {
+        let mut cur = dir.parent();
+        while let Some(parent) = cur {
+            let Some(name) = parent.file_name().and_then(|n| n.to_str()) else {
+                break;
+            };
+            if name == "fail" || name == "thumbnails" || name == FAIL_APP_DIR {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                if name == "thumbnails" || name == FAIL_APP_DIR {
+                    break;
+                }
+                cur = parent.parent();
+            } else {
                 break;
             }
-            cur = parent.parent();
-        } else {
-            break;
         }
     }
     Ok(())
@@ -1517,11 +1531,12 @@ fn write_bytes_atomic_0600(dest: &Path, data: &[u8]) -> std::io::Result<()> {
     ));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&tmp)?;
+        #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(data)?;
         file.flush()?;
@@ -2104,7 +2119,7 @@ fn generate_or_load_thumb_with_options(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::process::Stdio;

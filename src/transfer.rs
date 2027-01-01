@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -532,17 +533,20 @@ fn remove_empty_dir(path: &Path) -> io::Result<()> {
             if fs::symlink_metadata(path)
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-                if let Some(parent) = path.parent()
-                    && let Ok(pm) = fs::symlink_metadata(parent)
+                #[cfg(unix)]
                 {
-                    let mode = pm.permissions().mode();
-                    if (mode & 0o200) == 0 {
-                        let _ = fs::set_permissions(
-                            parent,
-                            fs::Permissions::from_mode(mode | 0o700),
-                        );
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                    if let Some(parent) = path.parent()
+                        && let Ok(pm) = fs::symlink_metadata(parent)
+                    {
+                        let mode = pm.permissions().mode();
+                        if (mode & 0o200) == 0 {
+                            let _ = fs::set_permissions(
+                                parent,
+                                fs::Permissions::from_mode(mode | 0o700),
+                            );
+                        }
                     }
                 }
                 fs::remove_dir(path)
@@ -1286,6 +1290,7 @@ struct CopyFileOps {
     post_close_len: fn(&Path) -> io::Result<u64>,
 }
 
+#[cfg(unix)]
 fn close_file_checked(file: File) -> io::Result<()> {
     use std::os::fd::IntoRawFd;
     let fd = file.into_raw_fd();
@@ -1296,6 +1301,13 @@ fn close_file_checked(file: File) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+#[cfg(not(unix))]
+fn close_file_checked(file: File) -> io::Result<()> {
+    file.sync_all()?;
+    drop(file);
+    Ok(())
 }
 
 impl CopyFileOps {
@@ -1478,7 +1490,16 @@ fn copy_chunked_recursive(
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
         let link_target = fs::read_link(src)?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink(link_target, dst)?;
+        #[cfg(windows)]
+        {
+            if fs::metadata(src).is_ok_and(|m| m.is_dir()) {
+                std::os::windows::fs::symlink_dir(&link_target, dst)?;
+            } else {
+                std::os::windows::fs::symlink_file(&link_target, dst)?;
+            }
+        }
         return Ok(());
     }
     if meta.is_dir() {
@@ -1577,21 +1598,37 @@ fn move_chunked_with(
             }
             Ok(MoveOutcome::Completed)
         }
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) && old.is_none() => {
+        Err(e) if is_cross_device_err(&e) && old.is_none() => {
             copy_chunked_recursive(src, dst, cancel, bytes_done, partial, on_progress)?;
             match (hooks.remove_source)(src) {
                 Ok(()) => Ok(MoveOutcome::Completed),
                 Err(rm_err) => Ok(MoveOutcome::CopiedSourceNotRemoved(rm_err)),
             }
         }
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => Err(io::Error::other(
+        Err(e) if is_cross_device_err(&e) => Err(io::Error::other(
             "Cannot overwrite across drives during a move; use Auto-Rename",
         )),
         Err(e) => Err(e),
     }
 }
 
-#[cfg(test)]
+fn is_cross_device_err(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::EXDEV)
+    }
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;

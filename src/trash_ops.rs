@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -123,6 +125,7 @@ fn unescape_proc_mount_field(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(unix)]
 fn is_valid_owned_trash_dir(candidate: &Path, uid: u32) -> Option<(u64, u64)> {
     let meta = fs::symlink_metadata(candidate).ok()?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -141,6 +144,7 @@ fn is_valid_owned_trash_dir(candidate: &Path, uid: u32) -> Option<(u64, u64)> {
 /// Discovers per-volume FreeDesktop.org Trash roots (`<mount>/.Trash-$UID` and sticky
 /// `<mount>/.Trash/$UID`) from `/proc/mounts` text, skipping virtual/GVFS filesystems
 /// and deduplicating by `(dev, ino)` against `home_trash` and bind mounts.
+#[cfg(unix)]
 pub(crate) fn discover_volume_trash_roots_from_mounts(
     proc_mounts: &str,
     uid: u32,
@@ -202,15 +206,22 @@ pub(crate) fn discover_volume_trash_roots_from_mounts(
 /// plus mounted per-volume `.Trash-$UID` / `.Trash/$UID` directories (skipping GVFS/virtual FS).
 pub fn discover_trash_roots() -> Vec<PathBuf> {
     let home = trash_root_dir();
-    if std::env::var_os("NAUTIX_ISOLATED_TRASH_ONLY").is_some()
-        || std::env::var_os("RUST_FM_ISOLATED_TRASH_ONLY").is_some()
+    #[cfg(not(unix))]
     {
         return home.into_iter().collect();
     }
-    let proc_mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
-    // SAFETY: `geteuid` is always safe to call and has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    discover_volume_trash_roots_from_mounts(&proc_mounts, uid, home.as_deref())
+    #[cfg(unix)]
+    {
+        if std::env::var_os("NAUTIX_ISOLATED_TRASH_ONLY").is_some()
+            || std::env::var_os("RUST_FM_ISOLATED_TRASH_ONLY").is_some()
+        {
+            return home.into_iter().collect();
+        }
+        let proc_mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+        // SAFETY: `geteuid` is always safe to call and has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        discover_volume_trash_roots_from_mounts(&proc_mounts, uid, home.as_deref())
+    }
 }
 
 fn relative_base_for_trash_root(trash_root: &Path) -> Option<PathBuf> {
@@ -378,7 +389,13 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn percent_encode_path(path: &Path) -> String {
-    let bytes = path.as_os_str().as_bytes();
+    #[cfg(unix)]
+    let raw_bytes: std::borrow::Cow<'_, [u8]> =
+        std::borrow::Cow::Borrowed(path.as_os_str().as_bytes());
+    #[cfg(not(unix))]
+    let raw_bytes: std::borrow::Cow<'_, [u8]> =
+        std::borrow::Cow::Owned(path.to_string_lossy().into_owned().into_bytes());
+    let bytes = raw_bytes.as_ref();
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
@@ -795,7 +812,7 @@ pub fn empty_trash_in(trash_root: &Path) -> Result<usize, String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};

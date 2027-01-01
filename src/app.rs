@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 #[cfg(unix)]
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25338,7 +25339,12 @@ impl NautixApp {
                                                     self.tag_store.rename_path(&src, &dst);
                                                     moved_pairs.push((src, dst));
                                                 }
+                                                #[cfg(unix)]
                                                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                                                    exdev_targets.push(src);
+                                                }
+                                                #[cfg(windows)]
+                                                Err(e) if e.raw_os_error() == Some(17) => {
                                                     exdev_targets.push(src);
                                                 }
                                                 Err(e) => {
@@ -30791,7 +30797,7 @@ fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::fs_ops::DiskSpace;

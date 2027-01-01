@@ -1,21 +1,30 @@
+#[cfg(unix)]
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use ashpd::desktop::open_uri::OpenFileRequest;
 
 use crate::fs_ops;
 
 const MAX_CONCURRENT_PORTAL_OPENS: usize = 8;
+#[cfg(unix)]
 const PORTAL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum PortalCommand {
@@ -138,6 +147,7 @@ fn merge_portal_statuses(statuses: Vec<PortalStatus>) -> Option<PortalStatus> {
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum PortalOpenOutcome {
     Opened,
@@ -145,6 +155,7 @@ enum PortalOpenOutcome {
     Failed(String),
 }
 
+#[cfg(unix)]
 fn classify_portal_error(err: &ashpd::Error, stage: &str) -> PortalOpenOutcome {
     match err {
         ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => {
@@ -154,6 +165,7 @@ fn classify_portal_error(err: &ashpd::Error, stage: &str) -> PortalOpenOutcome {
     }
 }
 
+#[cfg(unix)]
 fn format_open_outcome(name: &str, outcome: PortalOpenOutcome) -> String {
     match outcome {
         PortalOpenOutcome::Opened => format!("Opened {name} via Open With portal"),
@@ -162,6 +174,7 @@ fn format_open_outcome(name: &str, outcome: PortalOpenOutcome) -> String {
     }
 }
 
+#[cfg(unix)]
 fn open_file_with_strategy<D, P>(
     name: &str,
     ask: bool,
@@ -195,6 +208,7 @@ where
     format_open_outcome(name, outcome)
 }
 
+#[cfg(unix)]
 fn run_portal_open_request(file: File, ask: bool) -> PortalOpenOutcome {
     let call = move || {
         pollster::block_on(async {
@@ -237,6 +251,7 @@ fn run_portal_open_request(file: File, ask: bool) -> PortalOpenOutcome {
     }
 }
 
+#[cfg(unix)]
 fn open_file_via_portal(path: &Path, ask: bool) -> String {
     let name = path
         .file_name()
@@ -269,8 +284,24 @@ fn open_file_via_portal(path: &Path, ask: bool) -> String {
     )
 }
 
+#[cfg(not(unix))]
+fn open_file_via_portal(path: &Path, _ask: bool) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return format!("Cannot open {name}: file does not exist");
+    }
+    match fs_ops::open_with_default_app(path) {
+        Ok(()) => format!("Opened {name}"),
+        Err(e) => e,
+    }
+}
+
 /// Open `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC` so symlinks are never followed
 /// (and broken symlinks or `000`-mode files/dirs can still be passed to `TrashFile`).
+#[cfg(unix)]
 fn open_path_nofollow(path: &Path) -> io::Result<File> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
@@ -288,6 +319,7 @@ fn open_path_nofollow(path: &Path) -> io::Result<File> {
 }
 
 /// Inspect and open `path` safely for `org.freedesktop.portal.Trash` without following symlinks.
+#[cfg(unix)]
 fn open_for_portal_trash(path: &Path) -> Result<File, String> {
     let meta =
         fs::symlink_metadata(path).map_err(|e| format!("Cannot inspect for portal trash: {e}"))?;
@@ -312,13 +344,19 @@ fn open_for_portal_trash(path: &Path) -> Result<File, String> {
 }
 
 /// Fallback to `org.freedesktop.portal.Trash` if direct Freedesktop trash fails.
+#[cfg(unix)]
 pub fn trash_via_portal(path: &Path) -> Result<(), String> {
     let file = open_for_portal_trash(path)?;
     pollster::block_on(ashpd::desktop::trash::trash_file(&file))
         .map_err(|e| format!("Portal trash failed: {e}"))
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+pub fn trash_via_portal(path: &Path) -> Result<(), String> {
+    trash::delete(path).map_err(|e| format!("Trash failed: {e}"))
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use ashpd::desktop::ResponseError;

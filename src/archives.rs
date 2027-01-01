@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1292,8 +1293,16 @@ fn sanitize_archive_base(name: &str, ext: &str) -> String {
 }
 
 fn safe_cli_path(path: &Path) -> PathBuf {
-    let bytes = path.as_os_str().as_bytes();
-    if path.is_relative() && (bytes.starts_with(b"-") || bytes.starts_with(b"@")) {
+    #[cfg(unix)]
+    let starts_unsafe = {
+        let bytes = path.as_os_str().as_bytes();
+        bytes.starts_with(b"-") || bytes.starts_with(b"@")
+    };
+    #[cfg(not(unix))]
+    let starts_unsafe = path
+        .to_str()
+        .is_some_and(|s| s.starts_with('-') || s.starts_with('@'));
+    if path.is_relative() && starts_unsafe {
         Path::new(".").join(path)
     } else {
         path.to_path_buf()
@@ -2183,7 +2192,7 @@ pub fn extract_archive_with_mode_and_caps(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

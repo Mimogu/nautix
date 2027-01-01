@@ -912,6 +912,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn compute_plan_handles_symlinks_rejects_nul_and_overlong_names_and_ci_literal() {
         let dir = temp_dir("validation");

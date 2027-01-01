@@ -275,7 +275,7 @@ pub fn save_as_template(src_file: &Path, templates_root: &Path) -> Result<PathBu
     atomic_copy_unique(src_file, templates_root, file_name, "save template")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};

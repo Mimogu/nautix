@@ -1,8 +1,11 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -78,10 +81,12 @@ pub fn search_file_contents_with_cancel(
     search_file_contents_fallback_with_cancel(root, query, include_hidden, max_results, cancel)
 }
 
+#[cfg(unix)]
 struct ChildProcessGroupGuard {
     child: Option<Child>,
 }
 
+#[cfg(unix)]
 impl ChildProcessGroupGuard {
     fn new(child: Child) -> Self {
         Self { child: Some(child) }
@@ -106,12 +111,14 @@ impl ChildProcessGroupGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ChildProcessGroupGuard {
     fn drop(&mut self) {
         self.kill_and_wait();
     }
 }
 
+#[cfg(unix)]
 fn set_nonblocking(fd: libc::c_int) -> bool {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -122,6 +129,7 @@ fn set_nonblocking(fd: libc::c_int) -> bool {
     }
 }
 
+#[cfg(unix)]
 enum BoundedReadOutcome {
     Line,
     Eof,
@@ -129,6 +137,7 @@ enum BoundedReadOutcome {
     Error,
 }
 
+#[cfg(unix)]
 fn read_bounded_line_nonblocking<R: BufRead>(
     reader: &mut R,
     fd: libc::c_int,
@@ -232,6 +241,7 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
+#[cfg(unix)]
 fn search_with_rg_bin(
     rg_bin: &Path,
     root: &Path,
@@ -520,7 +530,20 @@ fn clean_snippet(raw: &str) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+fn search_with_rg_bin(
+    _rg_bin: &Path,
+    _root: &Path,
+    _query: &str,
+    _include_hidden: bool,
+    _max_results: usize,
+    _cancel: &AtomicBool,
+    _timeout: Duration,
+) -> Option<Vec<ContentMatch>> {
+    None
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::Arc;

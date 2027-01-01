@@ -2,7 +2,9 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -243,7 +245,9 @@ pub fn run_smart_search_with_cancel(
     };
 
     let mut top_k: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(limit.min(1024));
+    #[cfg(unix)]
     let mut seen_dir_inodes: HashSet<(u64, u64)> = HashSet::new();
+    #[cfg(unix)]
     if let Ok(root_meta) = fs::metadata(&rule.root) {
         seen_dir_inodes.insert((root_meta.dev(), root_meta.ino()));
     }
@@ -269,11 +273,20 @@ pub fn run_smart_search_with_cancel(
             visited += 1;
 
             let file_name_os = entry.file_name();
-            let name_bytes = file_name_os.as_bytes();
-            if name_bytes == b".git" {
+            #[cfg(unix)]
+            let (is_git, is_hidden) = {
+                let name_bytes = file_name_os.as_bytes();
+                (name_bytes == b".git", name_bytes.starts_with(b"."))
+            };
+            #[cfg(not(unix))]
+            let (is_git, is_hidden) = {
+                let name_s = file_name_os.to_string_lossy();
+                (name_s == ".git", name_s.starts_with('.'))
+            };
+            if is_git {
                 continue;
             }
-            if !rule.include_hidden && name_bytes.starts_with(b".") {
+            if !rule.include_hidden && is_hidden {
                 continue;
             }
 
@@ -290,8 +303,13 @@ pub fn run_smart_search_with_cancel(
             }
 
             if ft.is_dir() {
+                #[cfg(unix)]
                 if let Ok(meta) = fs::symlink_metadata(&path)
                     && seen_dir_inodes.insert((meta.dev(), meta.ino()))
+                {
+                    stack.push(path);
+                }
+                #[cfg(not(unix))]
                 {
                     stack.push(path);
                 }
@@ -340,6 +358,10 @@ pub fn run_smart_search_with_cancel(
             }
 
             let name_lower = name.to_lowercase();
+            #[cfg(unix)]
+            let mode = meta.permissions().mode();
+            #[cfg(not(unix))]
+            let mode = if meta.permissions().readonly() { 0o444 } else { 0o644 };
             let candidate = TopKEntry {
                 entry: FileEntry {
                     path,
@@ -348,7 +370,7 @@ pub fn run_smart_search_with_cancel(
                     is_symlink: false,
                     size,
                     modified,
-                    mode: meta.permissions().mode(),
+                    mode,
                 },
                 name_lower,
             };
@@ -400,66 +422,80 @@ fn sanitize_id(id: &str, idx: usize) -> String {
 }
 
 fn escape_ini_os_str(s: &OsStr) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        match std::str::from_utf8(&bytes[idx..]) {
-            Ok(valid) => {
-                out.push_str(&escape_ini(valid));
-                break;
-            }
-            Err(err) => {
-                let valid_len = err.valid_up_to();
-                if valid_len > 0 {
-                    let valid = std::str::from_utf8(&bytes[idx..idx + valid_len]).unwrap();
+    #[cfg(unix)]
+    {
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(bytes.len());
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            match std::str::from_utf8(&bytes[idx..]) {
+                Ok(valid) => {
                     out.push_str(&escape_ini(valid));
-                    idx += valid_len;
+                    break;
                 }
-                let bad_len = err.error_len().unwrap_or(bytes.len() - idx);
-                for &b in &bytes[idx..idx + bad_len] {
-                    out.push_str(&format!("\\x{b:02x}"));
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        let valid = std::str::from_utf8(&bytes[idx..idx + valid_len]).unwrap();
+                        out.push_str(&escape_ini(valid));
+                        idx += valid_len;
+                    }
+                    let bad_len = err.error_len().unwrap_or(bytes.len() - idx);
+                    for &b in &bytes[idx..idx + bad_len] {
+                        out.push_str(&format!("\\x{b:02x}"));
+                    }
+                    idx += bad_len;
                 }
-                idx += bad_len;
             }
         }
+        out
     }
-    out
+    #[cfg(not(unix))]
+    {
+        escape_ini(&s.to_string_lossy())
+    }
 }
 
 fn unescape_ini_os_str(s: &str) -> OsString {
-    let mut out: Vec<u8> = Vec::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push(b'\n'),
-                Some('r') => out.push(b'\r'),
-                Some('\\') => out.push(b'\\'),
-                Some('x') => {
-                    let mut look = chars.clone();
-                    if let (Some(h1), Some(h2)) = (look.next(), look.next())
-                        && let (Some(d1), Some(d2)) = (h1.to_digit(16), h2.to_digit(16))
-                    {
-                        out.push(((d1 << 4) | d2) as u8);
-                        chars = look;
-                    } else {
-                        out.extend_from_slice(b"\\x");
+    #[cfg(unix)]
+    {
+        let mut out: Vec<u8> = Vec::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push(b'\n'),
+                    Some('r') => out.push(b'\r'),
+                    Some('\\') => out.push(b'\\'),
+                    Some('x') => {
+                        let mut look = chars.clone();
+                        if let (Some(h1), Some(h2)) = (look.next(), look.next())
+                            && let (Some(d1), Some(d2)) = (h1.to_digit(16), h2.to_digit(16))
+                        {
+                            out.push(((d1 << 4) | d2) as u8);
+                            chars = look;
+                        } else {
+                            out.extend_from_slice(b"\\x");
+                        }
                     }
+                    Some(other) => {
+                        out.push(b'\\');
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                    }
+                    None => out.push(b'\\'),
                 }
-                Some(other) => {
-                    out.push(b'\\');
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
-                }
-                None => out.push(b'\\'),
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
             }
-        } else {
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
         }
+        OsString::from_vec(out)
     }
-    OsString::from_vec(out)
+    #[cfg(not(unix))]
+    {
+        OsString::from(unescape_ini(s))
+    }
 }
 
 fn escape_ini(s: &str) -> String {
@@ -497,7 +533,7 @@ fn unescape_ini(s: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;

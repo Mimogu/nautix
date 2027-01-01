@@ -2296,6 +2296,7 @@ TAG:track=3/12
         assert!(!is_known_non_image_extension(Path::new("mystery.dat")));
     }
 
+    #[cfg(unix)]
     fn make_fifo(path: &Path) {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
@@ -2369,6 +2370,7 @@ TAG:track=3/12
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn probes_and_preview_skip_fifos_and_gvfs_without_blocking() {
         let tmp = TempDir::new("fifo-gvfs");

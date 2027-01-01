@@ -690,6 +690,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn keep_original_preserves_gif_ico_non_utf8_stem_and_atomic_save_leaves_no_zero_byte_file() {
         use std::os::unix::ffi::OsStrExt;

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -525,6 +526,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn query_git_status_blocks_core_fsmonitor_rce_and_passes_hardening_flags() {
         use std::os::unix::fs::PermissionsExt;
@@ -621,6 +623,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_b);
     }
 
+    #[cfg(unix)]
     #[test]
     fn query_git_status_skips_gvfs_paths_without_spawning_git() {
         use std::os::unix::fs::PermissionsExt;
@@ -651,6 +654,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn query_git_status_times_out_cleanly_on_hung_git_process_group() {
         use std::os::unix::fs::PermissionsExt;

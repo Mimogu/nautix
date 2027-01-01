@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -161,10 +163,13 @@ pub fn scan_duplicates_sync(
     }
 
     let mut size_buckets: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    #[cfg(unix)]
     let mut seen_file_inodes: HashSet<(u64, u64)> = HashSet::new();
+    #[cfg(unix)]
     let mut seen_dir_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut scanned_files = 0usize;
 
+    #[cfg(unix)]
     if let Ok(root_meta) = fs::metadata(root) {
         seen_dir_inodes.insert((root_meta.dev(), root_meta.ino()));
     }
@@ -199,13 +204,24 @@ pub fn scan_duplicates_sync(
                 };
             }
             let path = entry.path();
-            let Some(name_bytes) = path.file_name().map(|n| n.as_bytes()) else {
-                continue;
+            #[cfg(unix)]
+            let (is_git, is_hidden) = {
+                let Some(name_bytes) = path.file_name().map(|n| n.as_bytes()) else {
+                    continue;
+                };
+                (name_bytes == b".git", name_bytes.starts_with(b"."))
             };
-            if name_bytes == b".git" {
+            #[cfg(not(unix))]
+            let (is_git, is_hidden) = {
+                let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+                    continue;
+                };
+                (name == ".git", name.starts_with('.'))
+            };
+            if is_git {
                 continue;
             }
-            if !include_hidden && name_bytes.starts_with(b".") {
+            if !include_hidden && is_hidden {
                 continue;
             }
             if fs_ops::is_gvfs_path(&path) || is_pseudo_fs_path(&path) {
@@ -218,7 +234,14 @@ pub fn scan_duplicates_sync(
                 continue;
             }
             if meta.is_dir() {
-                if seen_dir_inodes.insert((meta.dev(), meta.ino())) {
+                #[cfg(unix)]
+                {
+                    if seen_dir_inodes.insert((meta.dev(), meta.ino())) {
+                        stack.push(path);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
                     stack.push(path);
                 }
             } else if meta.is_file() {
@@ -227,6 +250,7 @@ pub fn scan_duplicates_sync(
                     continue;
                 }
                 // Hardlinks share the same (dev, ino) and reclaim 0 bytes; never report as duplicates.
+                #[cfg(unix)]
                 if !seen_file_inodes.insert((meta.dev(), meta.ino())) {
                     continue;
                 }

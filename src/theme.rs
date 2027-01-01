@@ -402,6 +402,7 @@ fn system_font_search_dirs() -> Vec<PathBuf> {
         "/usr/share/fonts/opentype/fira",
         "/usr/share/fonts/google-noto",
         "/usr/share/fonts",
+        "C:\\Windows\\Fonts",
     ] {
         let p = PathBuf::from(d);
         if p.is_dir() && !dirs.contains(&p) {

@@ -1,7 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -911,8 +910,6 @@ fn build_action_sh_command(command: &str, current_dir: &Path, selected: &[PathBu
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    // Keep any unused byte-safety check clean.
-    let _ = current_dir.as_os_str().as_bytes();
     if current_dir.is_dir() {
         cmd.current_dir(current_dir);
     }
@@ -1303,7 +1300,7 @@ pub fn check_action_availability(
     check_shell_expr(&action.command, caps)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};

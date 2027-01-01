@@ -1,5 +1,8 @@
+#[cfg(unix)]
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -12,6 +15,7 @@ use std::time::{Duration, Instant};
 pub const MAX_DRAWER_LINES: usize = 500;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const EVENT_CHANNEL_CAP: usize = 1024;
+#[cfg(unix)]
 const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(150);
 const FINISHED_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -82,6 +86,7 @@ impl Drop for CmdRunner {
 }
 
 impl CmdRunner {
+    #[cfg(unix)]
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<CmdJob>();
         let (ev_tx, ev_rx) = mpsc::sync_channel::<(u64, CmdEvent)>(EVENT_CHANNEL_CAP);
@@ -389,6 +394,162 @@ impl CmdRunner {
         }
     }
 
+    #[cfg(not(unix))]
+    pub fn spawn(repaint_ctx: egui::Context) -> Self {
+        use std::io::{BufRead, BufReader};
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<CmdJob>();
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<(u64, CmdEvent)>(EVENT_CHANNEL_CAP);
+        let active_job = Arc::new(Mutex::new(ActiveJobState::default()));
+        let latest_job_id = Arc::new(AtomicU64::new(0));
+        let running = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let active_ref = Arc::clone(&active_job);
+        let latest_ref = Arc::clone(&latest_job_id);
+        let run_ref = Arc::clone(&running);
+        let shutdown_ref = Arc::clone(&shutdown);
+
+        let handle = thread::Builder::new()
+            .name("nautix-cmd-drawer".to_owned())
+            .spawn(move || {
+                while let Ok(mut job) = cmd_rx.recv() {
+                    while let Ok(newer) = cmd_rx.try_recv() {
+                        job = newer;
+                    }
+                    if shutdown_ref.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let trimmed = job.command.trim();
+                    if trimmed.is_empty() || job.cancel.load(Ordering::SeqCst) {
+                        if latest_ref.load(Ordering::SeqCst) == job.id {
+                            run_ref.store(false, Ordering::SeqCst);
+                        }
+                        continue;
+                    }
+                    run_ref.store(true, Ordering::SeqCst);
+                    let spawn_res = Command::new("cmd")
+                        .args(["/C", trimmed])
+                        .current_dir(&job.dir)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn();
+                    match spawn_res {
+                        Err(e) => {
+                            if latest_ref.load(Ordering::SeqCst) == job.id {
+                                run_ref.store(false, Ordering::SeqCst);
+                            }
+                            let _ = send_event_bounded(
+                                &ev_tx,
+                                job.id,
+                                CmdEvent::Error(format!("Failed to start command: {e}")),
+                                &repaint_ctx,
+                                &job.cancel,
+                                &shutdown_ref,
+                                &latest_ref,
+                            );
+                        }
+                        Ok(mut child) => {
+                            if let Ok(mut guard) = active_ref.lock() {
+                                guard.job_id = job.id;
+                                guard.pgid = Some(child.id());
+                            }
+                            let out_handle = child.stdout.take().map(|out| {
+                                let tx = ev_tx.clone();
+                                let ctx = repaint_ctx.clone();
+                                let cancel = Arc::clone(&job.cancel);
+                                let sd = Arc::clone(&shutdown_ref);
+                                let latest = Arc::clone(&latest_ref);
+                                let jid = job.id;
+                                thread::spawn(move || {
+                                    for line in BufReader::new(out).lines().map_while(Result::ok) {
+                                        if cancel.load(Ordering::Relaxed) || sd.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        let _ = send_event_bounded(
+                                            &tx,
+                                            jid,
+                                            CmdEvent::Line(CmdOutputLine { text: line, is_stderr: false }),
+                                            &ctx,
+                                            &cancel,
+                                            &sd,
+                                            &latest,
+                                        );
+                                    }
+                                })
+                            });
+                            let err_handle = child.stderr.take().map(|err| {
+                                let tx = ev_tx.clone();
+                                let ctx = repaint_ctx.clone();
+                                let cancel = Arc::clone(&job.cancel);
+                                let sd = Arc::clone(&shutdown_ref);
+                                let latest = Arc::clone(&latest_ref);
+                                let jid = job.id;
+                                thread::spawn(move || {
+                                    for line in BufReader::new(err).lines().map_while(Result::ok) {
+                                        if cancel.load(Ordering::Relaxed) || sd.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        let _ = send_event_bounded(
+                                            &tx,
+                                            jid,
+                                            CmdEvent::Line(CmdOutputLine { text: line, is_stderr: true }),
+                                            &ctx,
+                                            &cancel,
+                                            &sd,
+                                            &latest,
+                                        );
+                                    }
+                                })
+                            });
+                            let code = loop {
+                                if job.cancel.load(Ordering::SeqCst) || shutdown_ref.load(Ordering::SeqCst) {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break None;
+                                }
+                                match child.try_wait() {
+                                    Ok(Some(st)) => break st.code(),
+                                    Ok(None) => thread::sleep(Duration::from_millis(20)),
+                                    Err(_) => break None,
+                                }
+                            };
+                            if let Some(h) = out_handle { let _ = h.join(); }
+                            if let Some(h) = err_handle { let _ = h.join(); }
+                            if let Ok(mut guard) = active_ref.lock()
+                                && guard.job_id == job.id
+                            {
+                                guard.pgid = None;
+                            }
+                            if latest_ref.load(Ordering::SeqCst) == job.id {
+                                run_ref.store(false, Ordering::SeqCst);
+                                let _ = send_finished_bounded(
+                                    &ev_tx,
+                                    job.id,
+                                    CmdEvent::Finished(code),
+                                    &repaint_ctx,
+                                    &shutdown_ref,
+                                    &latest_ref,
+                                );
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn command drawer worker");
+
+        Self {
+            cmd_tx: Some(cmd_tx),
+            ev_rx: Some(ev_rx),
+            active_job,
+            latest_job_id,
+            running,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
     pub fn run(&self, dir: PathBuf, command: String) {
         if command.trim().is_empty() {
             return;
@@ -453,6 +614,7 @@ impl CmdRunner {
 
 /// Non-blocking check whether direct child `pid` has exited, leaving it unreaped (`WNOWAIT`)
 /// so the OS cannot recycle `pid` before `active_job.pgid` is cleared.
+#[cfg(unix)]
 fn child_exited_unreaped(pid: u32) -> io::Result<bool> {
     if pid == 0 {
         return Ok(true);
@@ -479,6 +641,7 @@ fn child_exited_unreaped(pid: u32) -> io::Result<bool> {
     }
 }
 
+#[cfg(unix)]
 fn set_nonblocking(fd: libc::c_int) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -692,6 +855,7 @@ fn send_finished_bounded(
     }
 }
 
+#[cfg(unix)]
 fn kill_process_group(pid: u32) {
     if let Ok(pgid) = i32::try_from(pid)
         && pgid > 0
@@ -705,7 +869,10 @@ fn kill_process_group(pid: u32) {
     }
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

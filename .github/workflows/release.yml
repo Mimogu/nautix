@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux AppImage & Tarball
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build & AppImage dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxi-dev libxrandr-dev libgl1-mesa-dev desktop-file-utils file
+      - uses: Swatinem/rust-cache@v2
+      - name: Determine version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package AppImage & tarball
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p dist
+
+          # 1. Portable Linux tarball
+          STAGE="dist/nautix-${VER}-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/nautix "$STAGE/nautix"
+          cp assets/nautix.desktop assets/nautix.svg README.md "$STAGE/"
+          tar -C dist -czf "dist/nautix-${VER}-linux-x86_64.tar.gz" "nautix-${VER}-linux-x86_64"
+          rm -rf "$STAGE"
+
+          # 2. AppImage (standard AppDir layout)
+          APPDIR="AppDir"
+          rm -rf "$APPDIR"
+          mkdir -p "$APPDIR/usr/bin" \
+                   "$APPDIR/usr/share/applications" \
+                   "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+          install -Dm755 target/release/nautix "$APPDIR/usr/bin/nautix"
+          install -Dm644 assets/nautix.desktop "$APPDIR/usr/share/applications/nautix.desktop"
+          install -Dm644 assets/nautix.desktop "$APPDIR/nautix.desktop"
+          install -Dm644 assets/nautix.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/nautix.svg"
+          install -Dm644 assets/nautix.svg "$APPDIR/nautix.svg"
+          ln -sf nautix.svg "$APPDIR/.DirIcon"
+
+          printf '#!/usr/bin/env bash\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/nautix" "$@"\n' > "$APPDIR/AppRun"
+          chmod +x "$APPDIR/AppRun"
+
+          curl -fsSL -o appimagetool.AppImage \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool.AppImage \
+            "$APPDIR" "dist/Nautix-${VER}-x86_64.AppImage"
+          chmod +x "dist/Nautix-${VER}-x86_64.AppImage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            dist/Nautix-*.AppImage
+            dist/nautix-*-linux-x86_64.tar.gz
+
+  build-windows:
+    name: Build Windows .exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Determine version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build release executable
+        run: cargo build --release --locked
+      - name: Stage Windows artifacts
+        shell: bash
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p dist
+          cp target/release/nautix.exe "dist/nautix-${VER}-windows-x86_64.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: dist/nautix-*-windows-x86_64.exe
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Determine tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-files
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Nautix ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## Nautix ${{ steps.meta.outputs.tag }}
+
+            ### Downloads
+            - **Linux AppImage:** `Nautix-${{ steps.meta.outputs.tag }}-x86_64.AppImage` (`chmod +x` and run on Wayland or X11)
+            - **Linux Tarball:** `nautix-*-linux-x86_64.tar.gz` (binary + `.desktop` + `.svg` icon)
+            - **Windows Executable:** `nautix-*-windows-x86_64.exe` (native 64-bit Windows build)
+            - **Checksums:** `SHA256SUMS.txt`
+          files: release-files/*

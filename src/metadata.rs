@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
@@ -245,6 +246,7 @@ impl MetadataStore {
     }
 }
 
+#[cfg(unix)]
 fn is_xattr_unsupported(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
@@ -252,6 +254,12 @@ fn is_xattr_unsupported(err: &io::Error) -> bool {
     )
 }
 
+#[cfg(not(unix))]
+fn is_xattr_unsupported(_err: &io::Error) -> bool {
+    true
+}
+
+#[cfg(unix)]
 fn read_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
@@ -291,6 +299,12 @@ fn read_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     Err(io::Error::other("xattr value grew too large"))
 }
 
+#[cfg(not(unix))]
+fn read_xattr(_path: &Path, _name: &str) -> io::Result<Option<Vec<u8>>> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "xattr unavailable"))
+}
+
+#[cfg(unix)]
 fn write_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
@@ -313,6 +327,12 @@ fn write_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     }
 }
 
+#[cfg(not(unix))]
+fn write_xattr(_path: &Path, _name: &str, _value: &[u8]) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "xattr unavailable"))
+}
+
+#[cfg(unix)]
 fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
@@ -330,6 +350,11 @@ fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
             Err(err)
         }
     }
+}
+
+#[cfg(not(unix))]
+fn remove_xattr(_path: &Path, _name: &str) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "xattr unavailable"))
 }
 
 fn parse_metadata_ini(content: &str) -> MetadataStore {
@@ -1292,7 +1317,14 @@ fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     if decoded.contains(&0) {
         return None;
     }
-    Some(PathBuf::from(OsString::from_vec(decoded)))
+    #[cfg(unix)]
+    {
+        Some(PathBuf::from(OsString::from_vec(decoded)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(decoded).ok().map(PathBuf::from)
+    }
 }
 
 // ---------------------------------------------------------------------------

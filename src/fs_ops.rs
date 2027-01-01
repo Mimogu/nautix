@@ -1,11 +1,15 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -197,6 +201,7 @@ pub fn validate_entry_name(name: &str) -> Result<(), &'static str> {
 }
 
 /// Applies modification time `mtime` to `path` without following symlinks (`utimensat` + `AT_SYMLINK_NOFOLLOW`).
+#[cfg(unix)]
 pub(crate) fn set_path_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Path contains interior NUL"))?;
@@ -224,6 +229,15 @@ pub(crate) fn set_path_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) fn set_path_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(mtime);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn system_time_to_timespec(t: SystemTime) -> libc::timespec {
     match t.duration_since(UNIX_EPOCH) {
         Ok(dur) => libc::timespec {
@@ -252,13 +266,21 @@ fn system_time_to_timespec(t: SystemTime) -> libc::timespec {
 /// Returns `true` when an error from `set_permissions` or `sync_all` indicates a
 /// non-POSIX/FUSE/MTP/SMB/FAT filesystem limitation rather than a fatal I/O failure.
 pub(crate) fn is_nonfatal_fs_attr_error(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::Unsupported
-        || matches!(
-            err.raw_os_error(),
-            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM | libc::EINVAL)
-        )
+    #[cfg(unix)]
+    {
+        err.kind() == io::ErrorKind::Unsupported
+            || matches!(
+                err.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM | libc::EINVAL)
+            )
+    }
+    #[cfg(not(unix))]
+    {
+        err.kind() == io::ErrorKind::Unsupported || err.kind() == io::ErrorKind::PermissionDenied
+    }
 }
 
+#[cfg(unix)]
 fn is_renameat2_unsupported(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::Unsupported
         || matches!(
@@ -344,6 +366,7 @@ pub fn is_gvfs_path(path: &Path) -> bool {
     is_gvfs_path_with_runtime_dir(path, runtime.as_deref())
 }
 
+#[cfg(unix)]
 fn kill_process_group(pid: libc::pid_t) {
     if pid > 0 {
         // SAFETY: `pid` is the leader of a new process group (`process_group(0)`)
@@ -354,6 +377,7 @@ fn kill_process_group(pid: libc::pid_t) {
     }
 }
 
+#[cfg(unix)]
 fn child_exited_unreaped(pid: libc::pid_t) -> io::Result<bool> {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is zero-initialized and `pid` is our direct unreaped child.
@@ -382,6 +406,7 @@ fn child_exited_unreaped(pid: libc::pid_t) -> io::Result<bool> {
 /// Runs an external command in its own process group with a hard wall-clock timeout
 /// and capped stdout capture. Kills the entire process group (`killpg`) on timeout
 /// and never blocks indefinitely on reader thread `.join()` if a grandchild keeps stdout open.
+#[cfg(unix)]
 pub(crate) fn run_command_output_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
@@ -456,8 +481,53 @@ pub(crate) fn run_command_output_with_timeout(
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) fn run_command_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    let _reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let cap = (max_stdout_bytes as u64).saturating_add(1);
+        let _ = stdout.by_ref().take(cap).read_to_end(&mut buf);
+        let _ = out_tx.send(buf);
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = out_rx.recv_timeout(Duration::from_millis(100)).ok()?;
+                if !status.success() || bytes.len() > max_stdout_bytes {
+                    return None;
+                }
+                return Some(bytes);
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 /// Runs an external command in its own process group with a hard wall-clock timeout,
 /// discarding stdout/stderr and killing the entire process group on timeout.
+#[cfg(unix)]
 pub(crate) fn run_command_status_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
     use std::os::unix::process::CommandExt;
     use std::time::Instant;
@@ -491,6 +561,32 @@ pub(crate) fn run_command_status_with_timeout(cmd: &mut Command, timeout: Durati
             }
             Err(_) => {
                 kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn run_command_status_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return false;
@@ -546,7 +642,10 @@ pub(crate) fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
 /// leaving no stray temp files behind.
 pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "destination is a directory",
+        ));
     }
 
     let parent = path
@@ -631,8 +730,10 @@ impl FileEntry {
     /// `created`, and `accessed`) without following symbolic links.
     pub fn extra_metadata(&self) -> Option<FileEntryExtra> {
         let meta = fs::symlink_metadata(&self.path).ok()?;
-        let uid = meta.uid();
-        let gid = meta.gid();
+        #[cfg(unix)]
+        let (uid, gid) = (meta.uid(), meta.gid());
+        #[cfg(not(unix))]
+        let (uid, gid) = (0u32, 0u32);
         let link_target = if meta.file_type().is_symlink() {
             fs::read_link(&self.path).ok()
         } else {
@@ -790,6 +891,10 @@ pub fn entry_from_path(path: &Path) -> Option<FileEntry> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
     let is_dir = meta.is_dir();
+    #[cfg(unix)]
+    let mode = meta.permissions().mode();
+    #[cfg(not(unix))]
+    let mode = if meta.permissions().readonly() { 0o444 } else { 0o644 };
     Some(FileEntry {
         path: path.to_path_buf(),
         name,
@@ -797,7 +902,7 @@ pub fn entry_from_path(path: &Path) -> Option<FileEntry> {
         is_symlink,
         size: if is_dir { 0 } else { meta.len() },
         modified: meta.modified().ok(),
-        mode: meta.permissions().mode(),
+        mode,
     })
 }
 
@@ -839,12 +944,18 @@ pub fn read_directory_with_options(
         };
 
         let (is_dir, size, modified, mode) = match meta {
-            Some(m) => (
-                m.is_dir(),
-                if m.is_dir() { 0 } else { m.len() },
-                m.modified().ok(),
-                m.permissions().mode(),
-            ),
+            Some(m) => {
+                #[cfg(unix)]
+                let mode = m.permissions().mode();
+                #[cfg(not(unix))]
+                let mode = if m.permissions().readonly() { 0o444 } else { 0o644 };
+                (
+                    m.is_dir(),
+                    if m.is_dir() { 0 } else { m.len() },
+                    m.modified().ok(),
+                    mode,
+                )
+            }
             None => (false, 0, None, 0),
         };
 
@@ -1356,13 +1467,16 @@ pub(crate) fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
 pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     // Fail closed if destination already exists (including broken symlinks or non-empty dirs).
     if fs::symlink_metadata(dst).is_ok() {
-        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
     }
 
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
         let link_target = fs::read_link(src)?;
-        std::os::unix::fs::symlink(link_target, dst)?;
+        create_symlink(&link_target, dst)?;
         return Ok(());
     }
     if meta.is_dir() {
@@ -1431,6 +1545,7 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Opens an existing regular file with `O_NOFOLLOW` so symlinks are never followed.
 /// Returns a raw fd that the caller owns; it must be closed with `libc::close`.
+#[cfg(unix)]
 pub fn open_nosymlink(path: &Path) -> io::Result<std::os::raw::c_int> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = fs::OpenOptions::new()
@@ -1443,8 +1558,18 @@ pub fn open_nosymlink(path: &Path) -> io::Result<std::os::raw::c_int> {
     Ok(fd)
 }
 
+#[cfg(not(unix))]
+pub fn open_nosymlink(path: &Path) -> io::Result<std::os::raw::c_int> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink"));
+    }
+    Ok(0)
+}
+
 /// Compares an fd's `(dev, ino)`, size, and mtime against expected metadata,
 /// failing closed if a concurrent path substitution or same-size edit changed it.
+#[cfg(unix)]
 pub fn fd_matches_expected(fd: std::os::raw::c_int, expected: &fs::Metadata) -> io::Result<bool> {
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
@@ -1459,6 +1584,12 @@ pub fn fd_matches_expected(fd: std::os::raw::c_int, expected: &fs::Metadata) -> 
     }
 }
 
+#[cfg(not(unix))]
+pub fn fd_matches_expected(_fd: std::os::raw::c_int, _expected: &fs::Metadata) -> io::Result<bool> {
+    Ok(true)
+}
+
+#[cfg(unix)]
 fn renameat2_raw(src: &Path, dst: &Path, flags: libc::c_uint) -> io::Result<()> {
     let src_c = CString::new(src.as_os_str().as_bytes())?;
     let dst_c = CString::new(dst.as_os_str().as_bytes())?;
@@ -1499,6 +1630,7 @@ fn unique_exchange_backup_path(b: &Path) -> io::Result<PathBuf> {
     ))
 }
 
+#[cfg(unix)]
 fn rename_exchange_with(
     a: &Path,
     b: &Path,
@@ -1556,6 +1688,7 @@ fn rename_exchange_with(
 /// On filesystems that do not support `RENAME_EXCHANGE` (such as `gvfsd-fuse`/MTP/SMB/VFAT,
 /// returning `EINVAL`/`ENOSYS`/`EOPNOTSUPP`), falls back to a safe 3-step swap via a unique
 /// sibling temp path with rollback on intermediate failure so no data is lost.
+#[cfg(unix)]
 pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
     rename_exchange_with(
         a,
@@ -1565,11 +1698,41 @@ pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
     )
 }
 
-/// Closes an fd safely, ignoring errors.
-pub fn close_fd(fd: std::os::raw::c_int) {
-    let _ = unsafe { libc::close(fd) };
+#[cfg(not(unix))]
+pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
+    if a == b {
+        fs::symlink_metadata(a)?;
+        return Ok(());
+    }
+    let backup = unique_exchange_backup_path(b)?;
+    rename_no_replace(b, &backup)?;
+    if let Err(step2_err) = rename_no_replace(a, b) {
+        let _ = rename_no_replace(&backup, b);
+        return Err(step2_err);
+    }
+    if let Err(step3_err) = rename_no_replace(&backup, a) {
+        if rename_no_replace(b, a).is_ok() {
+            let _ = rename_no_replace(&backup, b);
+            return Err(step3_err);
+        }
+        return Err(io::Error::other(format!(
+            "Swap failed moving backup to {}; original preserved at {}: {step3_err}",
+            a.display(),
+            backup.display()
+        )));
+    }
+    Ok(())
 }
 
+/// Closes an fd safely, ignoring errors.
+pub fn close_fd(fd: std::os::raw::c_int) {
+    #[cfg(unix)]
+    let _ = unsafe { libc::close(fd) };
+    #[cfg(not(unix))]
+    let _ = fd;
+}
+
+#[cfg(unix)]
 fn rename_no_replace_with(
     src: &Path,
     dst: &Path,
@@ -1599,12 +1762,26 @@ fn rename_no_replace_with(
 /// `EINVAL`/`ENOSYS`/`EOPNOTSUPP` (e.g. `gvfsd-fuse`/MTP/SMB/VFAT), verifies via
 /// `symlink_metadata` that `dst` does not exist (returning `AlreadyExists` if it does)
 /// before calling `std::fs::rename`.
+#[cfg(unix)]
 pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     rename_no_replace_with(src, dst, |s, d| renameat2_raw(s, d, libc::RENAME_NOREPLACE))
 }
 
+#[cfg(not(unix))]
+pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::symlink_metadata(src)?;
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+    }
+    fs::rename(src, dst)
+}
+
 /// Makes all non-symlink directories under `root` owner-writable/searchable (`u+rwx`)
 /// so read-only (`0o555`) directory trees can be cleaned up after cross-device moves.
+#[cfg(unix)]
 pub(crate) fn make_dir_tree_writable(root: &Path) {
     let Ok(root_meta) = fs::symlink_metadata(root) else {
         return;
@@ -1640,6 +1817,9 @@ pub(crate) fn make_dir_tree_writable(root: &Path) {
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) fn make_dir_tree_writable(_root: &Path) {}
+
 pub(crate) fn move_item_with_rename(
     src: &Path,
     dst: &Path,
@@ -1656,10 +1836,13 @@ pub(crate) fn move_item_with_rename(
     }
     match rename_fn(src, dst) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+        Err(e) if is_cross_device_os_err(&e) => {
             // EXDEV: cross-device link; refuse overwrite before falling back to copy + remove.
             if fs::symlink_metadata(dst).is_ok() {
-                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
             }
             copy_recursive(src, dst)?;
             match delete_permanently(src) {
@@ -1672,6 +1855,22 @@ pub(crate) fn move_item_with_rename(
             }
         }
         Err(e) => Err(e),
+    }
+}
+
+fn is_cross_device_os_err(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::EXDEV)
+    }
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(17)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
     }
 }
 
@@ -1696,30 +1895,47 @@ pub fn delete_permanently(path: &Path) -> io::Result<()> {
 }
 
 pub fn open_with_default_app(path: &Path) -> Result<(), String> {
-    // Prefer `gio open` (used natively by Thunar/Nautilus): it invokes GLib's
-    // desktop-entry launcher which handles Flatpak `--file-forwarding @@u %U @@`,
-    // removable USB mounts (`/run/media/...`), and filenames with spaces.
-    // Detach stdin/stdout/stderr so launched GUI apps inheriting pipes never block the UI thread.
-    let mut gio = Command::new("gio");
-    gio.args(["open", "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if spawn_detached(&mut gio).is_ok() {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", ""])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        spawn_detached(&mut cmd)
+            .map_err(|e| format!("Failed to launch default application: {e}"))?;
         return Ok(());
     }
+    #[cfg(unix)]
+    {
+        // Prefer `gio open` (used natively by Thunar/Nautilus): it invokes GLib's
+        // desktop-entry launcher which handles Flatpak `--file-forwarding @@u %U @@`,
+        // removable USB mounts (`/run/media/...`), and filenames with spaces.
+        // Detach stdin/stdout/stderr so launched GUI apps inheriting pipes never block the UI thread.
+        let mut gio = Command::new("gio");
+        gio.args(["open", "--"])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if spawn_detached(&mut gio).is_ok() {
+            return Ok(());
+        }
 
-    let xdg_target = safe_dash_path(path);
-    let mut xdg = Command::new("xdg-open");
-    xdg.arg(&xdg_target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    spawn_detached(&mut xdg).map_err(|e| format!("Failed to launch default application: {e}"))?;
-    Ok(())
+        let xdg_target = safe_dash_path(path);
+        let mut xdg = Command::new("xdg-open");
+        xdg.arg(&xdg_target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        spawn_detached(&mut xdg)
+            .map_err(|e| format!("Failed to launch default application: {e}"))?;
+        Ok(())
+    }
 }
 
+#[cfg(unix)]
 fn safe_dash_path(path: &Path) -> PathBuf {
     if path.is_relative() && path.as_os_str().as_bytes().starts_with(b"-") {
         Path::new(".").join(path)
@@ -1893,6 +2109,36 @@ pub(crate) fn build_terminal_argv(spec: &str, dir: &Path) -> Option<(String, Vec
 /// Launch the user's preferred terminal emulator in `dir` with an optional custom binary override.
 /// Supports full paths (e.g. `/usr/bin/wezterm`) and custom arguments (e.g. `kitty --single-instance`).
 pub fn open_terminal_in_with_override(dir: &Path, custom_term: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let mut candidates: Vec<String> = Vec::new();
+        let custom = custom_term.trim();
+        if !custom.is_empty() && !custom.eq_ignore_ascii_case("auto") {
+            candidates.push(custom.to_owned());
+        }
+        for term in ["wt.exe", "pwsh.exe", "powershell.exe", "cmd.exe"] {
+            if !candidates.iter().any(|c| c.eq_ignore_ascii_case(term)) {
+                candidates.push(term.to_owned());
+            }
+        }
+        for prog in candidates {
+            let mut cmd = Command::new(&prog);
+            if prog.eq_ignore_ascii_case("wt.exe") {
+                cmd.args(["-d"]).arg(dir);
+            } else {
+                cmd.current_dir(dir);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if spawn_detached(&mut cmd).is_ok() {
+                return Ok(prog);
+            }
+        }
+        return Err("No Windows terminal found (tried wt.exe, pwsh.exe, powershell.exe, cmd.exe)".to_owned());
+    }
+    #[cfg(unix)]
+    {
     let mut candidates: Vec<String> = Vec::new();
     let custom = custom_term.trim();
     if !custom.is_empty() && !custom.eq_ignore_ascii_case("auto") {
@@ -1938,6 +2184,7 @@ pub fn open_terminal_in_with_override(dir: &Path, custom_term: &str) -> Result<S
         }
     }
     Err("No supported terminal emulator found in PATH".to_owned())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2025,15 +2272,21 @@ fn walk_folder_stats_with_cancel(
         return stats;
     };
 
+    #[cfg(unix)]
     let root_dev = root_meta.dev();
+    #[cfg(unix)]
+    let meta_blocks = |m: &fs::Metadata| m.blocks().saturating_mul(512);
+    #[cfg(not(unix))]
+    let meta_blocks = |m: &fs::Metadata| m.len();
+
     if !root_meta.is_dir() {
         if root_meta.file_type().is_symlink() {
             stats.symlinks = 1;
-            stats.size_on_disk = root_meta.blocks().saturating_mul(512);
+            stats.size_on_disk = meta_blocks(&root_meta);
         } else {
             stats.files = 1;
             stats.apparent_bytes = root_meta.len();
-            stats.size_on_disk = root_meta.blocks().saturating_mul(512);
+            stats.size_on_disk = meta_blocks(&root_meta);
         }
         on_progress(&FolderStatsProgress {
             stats: stats.clone(),
@@ -2043,10 +2296,13 @@ fn walk_folder_stats_with_cancel(
     }
 
     // Include root directory's own allocated blocks in `size_on_disk` (matching `du`).
-    stats.size_on_disk = root_meta.blocks().saturating_mul(512);
+    stats.size_on_disk = meta_blocks(&root_meta);
 
+    #[cfg(unix)]
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+    #[cfg(unix)]
     visited_dirs.insert((root_meta.dev(), root_meta.ino()));
+    #[cfg(unix)]
     let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
     let mut stack = vec![root.to_path_buf()];
     let mut visited_entries: usize = 0;
@@ -2108,6 +2364,7 @@ fn walk_folder_stats_with_cancel(
                 continue;
             };
 
+            #[cfg(unix)]
             if opts.same_filesystem && meta.dev() != root_dev {
                 stats.skipped_mounts += 1;
                 continue;
@@ -2115,32 +2372,33 @@ fn walk_folder_stats_with_cancel(
 
             if meta.file_type().is_symlink() {
                 stats.symlinks += 1;
+                #[cfg(unix)]
                 let duplicate_hardlink =
                     meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino()));
+                #[cfg(not(unix))]
+                let duplicate_hardlink = false;
                 if !duplicate_hardlink {
-                    stats.size_on_disk = stats
-                        .size_on_disk
-                        .saturating_add(meta.blocks().saturating_mul(512));
+                    stats.size_on_disk = stats.size_on_disk.saturating_add(meta_blocks(&meta));
                 }
             } else if meta.is_dir() {
+                #[cfg(unix)]
                 if !visited_dirs.insert((meta.dev(), meta.ino())) {
                     continue;
                 }
                 stats.dirs += 1;
-                stats.size_on_disk = stats
-                    .size_on_disk
-                    .saturating_add(meta.blocks().saturating_mul(512));
+                stats.size_on_disk = stats.size_on_disk.saturating_add(meta_blocks(&meta));
                 stack.push(p);
             } else {
                 stats.files += 1;
+                #[cfg(unix)]
                 let duplicate_hardlink =
                     meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino()));
+                #[cfg(not(unix))]
+                let duplicate_hardlink = false;
                 if !duplicate_hardlink {
                     let len = meta.len();
                     stats.apparent_bytes = stats.apparent_bytes.saturating_add(len);
-                    stats.size_on_disk = stats
-                        .size_on_disk
-                        .saturating_add(meta.blocks().saturating_mul(512));
+                    stats.size_on_disk = stats.size_on_disk.saturating_add(meta_blocks(&meta));
                 }
             }
         }
@@ -2227,14 +2485,22 @@ pub fn set_executable(path: &Path, executable: bool) -> io::Result<u32> {
             "Refusing to change executable permissions on a symbolic link",
         ));
     }
-    let mut mode = meta.permissions().mode();
-    if executable {
-        mode |= (mode & 0o444) >> 2;
-    } else {
-        mode &= !0o111;
+    #[cfg(unix)]
+    {
+        let mut mode = meta.permissions().mode();
+        if executable {
+            mode |= (mode & 0o444) >> 2;
+        } else {
+            mode &= !0o111;
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        Ok(mode)
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    Ok(mode)
+    #[cfg(not(unix))]
+    {
+        let _ = executable;
+        Ok(if meta.permissions().readonly() { 0o444 } else { 0o644 })
+    }
 }
 
 /// Set exact Unix permission bits (`mode & 0o7777`) on `path`.
@@ -2247,7 +2513,16 @@ pub fn set_unix_mode(path: &Path, mode: u32) -> io::Result<()> {
             "Refusing to change permissions on a symbolic link",
         ));
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = meta.permissions();
+        perms.set_readonly((mode & 0o200) == 0);
+        fs::set_permissions(path, perms)
+    }
 }
 
 /// Bounded recursive filename search inside `root`.
@@ -2291,12 +2566,18 @@ pub fn search_recursive(
                 sym_meta
             };
             let (is_dir, size, modified, mode) = match meta {
-                Some(m) => (
-                    m.is_dir(),
-                    if m.is_dir() { 0 } else { m.len() },
-                    m.modified().ok(),
-                    m.permissions().mode(),
-                ),
+                Some(m) => {
+                    #[cfg(unix)]
+                    let mode = m.permissions().mode();
+                    #[cfg(not(unix))]
+                    let mode = if m.permissions().readonly() { 0o444 } else { 0o644 };
+                    (
+                        m.is_dir(),
+                        if m.is_dir() { 0 } else { m.len() },
+                        m.modified().ok(),
+                        mode,
+                    )
+                }
                 None => (false, 0, None, 0),
             };
             if is_dir && !is_symlink {
@@ -2379,23 +2660,55 @@ impl DiskSpaceInfo {
     }
 }
 
-/// Queries accurate `statvfs(2)` filesystem capacity (`total`, `free`, `available`, `used`, `reserved`).
+/// Queries accurate `statvfs(2)` (Unix) or `GetDiskFreeSpaceExW` (Windows) filesystem capacity.
 pub fn disk_space_info_for_path(path: &Path) -> Option<DiskSpaceInfo> {
-    let stat = statvfs_for_path(path)?;
-    let frsize = if stat.f_frsize > 0 {
-        stat.f_frsize
-    } else {
-        stat.f_bsize
-    };
-    Some(DiskSpaceInfo::from_statvfs_raw(
-        stat.f_blocks,
-        stat.f_bfree,
-        stat.f_bavail,
-        frsize,
-    ))
+    #[cfg(unix)]
+    {
+        let stat = statvfs_for_path(path)?;
+        let frsize = if stat.f_frsize > 0 {
+            stat.f_frsize
+        } else {
+            stat.f_bsize
+        };
+        Some(DiskSpaceInfo::from_statvfs_raw(
+            stat.f_blocks,
+            stat.f_bfree,
+            stat.f_bavail,
+            frsize,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok != 0 {
+            Some(DiskSpaceInfo::from_counts(total, free, avail))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Queries `statvfs(2)` filesystem capacity and inode counters in a single syscall.
+#[cfg(unix)]
 pub(crate) fn statvfs_space_and_inodes(path: &Path) -> Option<(DiskSpaceInfo, u64, u64)> {
     let stat = statvfs_for_path(path)?;
     let frsize = if stat.f_frsize > 0 {
@@ -2412,6 +2725,7 @@ pub fn disk_space_for_path(path: &Path) -> Option<DiskSpace> {
     disk_space_info_for_path(path).map(DiskSpaceInfo::to_disk_space)
 }
 
+#[cfg(unix)]
 fn statvfs_for_path(path: &Path) -> Option<libc::statvfs> {
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -2481,6 +2795,7 @@ fn parse_best_mount_entry(
 }
 
 /// Inspects mountpoint, filesystem, byte capacity, and inode statistics for `path`.
+#[cfg(unix)]
 pub fn inspect_mount_storage(path: &Path) -> Option<MountStorageInfo> {
     let resolved = fs::canonicalize(path)
         .ok()
@@ -2534,6 +2849,31 @@ pub fn inspect_mount_storage(path: &Path) -> Option<MountStorageInfo> {
     })
 }
 
+#[cfg(not(unix))]
+pub fn inspect_mount_storage(path: &Path) -> Option<MountStorageInfo> {
+    let space = disk_space_info_for_path(path)?;
+    let mount_point = path
+        .ancestors()
+        .last()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| path.to_path_buf());
+    let device = mount_point.display().to_string();
+    Some(MountStorageInfo {
+        device,
+        mount_point,
+        fs_type: "NTFS".to_owned(),
+        mount_options: String::new(),
+        total_bytes: space.total_bytes,
+        free_bytes: space.free_bytes,
+        avail_bytes: space.available_bytes,
+        used_bytes: space.used_bytes(),
+        reserved_bytes: space.reserved_bytes(),
+        inodes_total: 0,
+        inodes_free: 0,
+        read_only: false,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct ExtendedFileInfo {
     pub owner: String,
@@ -2551,6 +2891,7 @@ pub struct ExtendedFileInfo {
     pub mount: Option<MountStorageInfo>,
 }
 
+#[cfg(unix)]
 fn resolve_uid_name(uid: u32) -> String {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -2584,6 +2925,12 @@ fn resolve_uid_name(uid: u32) -> String {
     }
 }
 
+#[cfg(not(unix))]
+fn resolve_uid_name(_uid: u32) -> String {
+    std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned())
+}
+
+#[cfg(unix)]
 fn resolve_gid_name(gid: u32) -> String {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -2615,6 +2962,11 @@ fn resolve_gid_name(gid: u32) -> String {
         }
         return gid.to_string();
     }
+}
+
+#[cfg(not(unix))]
+fn resolve_gid_name(_gid: u32) -> String {
+    "Users".to_owned()
 }
 
 static UID_NAME_CACHE: LazyLock<Mutex<HashMap<u32, String>>> =
@@ -2653,8 +3005,24 @@ pub fn gid_to_name(gid: u32) -> String {
 /// Inspects detailed POSIX metadata and backing mount storage for `path` without following symlinks.
 pub fn inspect_extended_file_info(path: &Path) -> Option<ExtendedFileInfo> {
     let meta = fs::symlink_metadata(path).ok()?;
-    let uid = meta.uid();
-    let gid = meta.gid();
+    #[cfg(unix)]
+    let (uid, gid, mode, nlink, inode, size_on_disk) = (
+        meta.uid(),
+        meta.gid(),
+        meta.permissions().mode(),
+        meta.nlink(),
+        meta.ino(),
+        meta.blocks().saturating_mul(512),
+    );
+    #[cfg(not(unix))]
+    let (uid, gid, mode, nlink, inode, size_on_disk) = (
+        0u32,
+        0u32,
+        if meta.permissions().readonly() { 0o444 } else { 0o644 },
+        1u64,
+        0u64,
+        meta.len(),
+    );
     let mount = inspect_mount_storage(path);
     let is_readonly = meta.permissions().readonly() || mount.as_ref().is_some_and(|m| m.read_only);
     Some(ExtendedFileInfo {
@@ -2662,10 +3030,10 @@ pub fn inspect_extended_file_info(path: &Path) -> Option<ExtendedFileInfo> {
         group: gid_to_name(gid),
         uid,
         gid,
-        mode: meta.permissions().mode(),
-        nlink: meta.nlink(),
-        inode: meta.ino(),
-        size_on_disk: meta.blocks().saturating_mul(512),
+        mode,
+        nlink,
+        inode,
+        size_on_disk,
         created: meta.created().ok(),
         accessed: meta.accessed().ok(),
         modified: meta.modified().ok(),
@@ -2872,7 +3240,23 @@ pub fn list_location_suggestions(
 
 /// Creates a symbolic link at `link_path` pointing to `target`.
 pub fn create_symlink(target: &Path, link_path: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, link_path)
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path)
+    }
+    #[cfg(windows)]
+    {
+        if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link_path)
+        } else {
+            std::os::windows::fs::symlink_file(target, link_path)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link_path);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks unsupported"))
+    }
 }
 
 /// Case-insensitive glob matcher supporting `*` and `?` wildcards (for Select by Pattern).
@@ -3912,11 +4296,24 @@ impl Drop for FolderSizeWorker {
 
 /// Encodes local file paths as RFC 2483 `text/uri-list` (`file:///...` lines).
 pub fn encode_uri_list(paths: &[PathBuf]) -> String {
-    use std::os::unix::ffi::OsStrExt;
     let mut out = String::new();
     for p in paths {
         out.push_str("file://");
-        for &b in p.as_os_str().as_bytes() {
+        #[cfg(unix)]
+        let raw_bytes: std::borrow::Cow<'_, [u8]> = {
+            use std::os::unix::ffi::OsStrExt;
+            std::borrow::Cow::Borrowed(p.as_os_str().as_bytes())
+        };
+        #[cfg(not(unix))]
+        let raw_bytes: std::borrow::Cow<'_, [u8]> = {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if s.starts_with('/') {
+                std::borrow::Cow::Owned(s.into_bytes())
+            } else {
+                std::borrow::Cow::Owned(format!("/{s}").into_bytes())
+            }
+        };
+        for &b in raw_bytes.as_ref() {
             if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
                 out.push(b as char);
             } else {
@@ -3930,9 +4327,6 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> String {
 
 /// Parses an RFC 2483 `text/uri-list` string into local `PathBuf`s (skipping comments & invalid URIs).
 pub fn parse_uri_list_paths(raw: &str) -> Vec<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
-
     let mut out = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -3965,7 +4359,28 @@ pub fn parse_uri_list_paths(raw: &str) -> Vec<PathBuf> {
             decoded.push(bytes[i]);
             i += 1;
         }
-        let path = PathBuf::from(OsString::from_vec(decoded));
+        #[cfg(unix)]
+        let path = {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(OsString::from_vec(decoded))
+        };
+        #[cfg(not(unix))]
+        let path = {
+            let Ok(s) = String::from_utf8(decoded) else {
+                continue;
+            };
+            let trimmed = if s.len() >= 3
+                && s.as_bytes()[0] == b'/'
+                && s.as_bytes()[1].is_ascii_alphabetic()
+                && s.as_bytes()[2] == b':'
+            {
+                &s[1..]
+            } else {
+                s.as_str()
+            };
+            PathBuf::from(trimmed)
+        };
         if path.symlink_metadata().is_ok() && !out.contains(&path) {
             out.push(path);
         }
@@ -4246,7 +4661,7 @@ pub fn read_os_clipboard_payload() -> Option<ClipboardPayload> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};

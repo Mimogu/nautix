@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -485,12 +486,18 @@ pub fn search_recursive_faceted(
                 sym_meta
             };
             let (is_dir, size, modified, mode) = match meta {
-                Some(m) => (
-                    m.is_dir(),
-                    if m.is_dir() { 0 } else { m.len() },
-                    m.modified().ok(),
-                    m.permissions().mode(),
-                ),
+                Some(m) => {
+                    #[cfg(unix)]
+                    let mode = m.permissions().mode();
+                    #[cfg(not(unix))]
+                    let mode = if m.permissions().readonly() { 0o444 } else { 0o644 };
+                    (
+                        m.is_dir(),
+                        if m.is_dir() { 0 } else { m.len() },
+                        m.modified().ok(),
+                        mode,
+                    )
+                }
                 None => (false, 0, None, 0),
             };
             if is_dir && !is_symlink {

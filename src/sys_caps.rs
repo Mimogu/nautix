@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -537,8 +538,21 @@ fn default_gvfs_mount_dirs() -> Vec<PathBuf> {
 }
 
 pub fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    #[cfg(unix)]
+    {
+        fs::metadata(path)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::metadata(path).is_ok_and(|m| {
+            m.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "exe" | "cmd" | "bat" | "com"))
+        })
+    }
 }
 
 fn scan_path_executables(path_dirs: &[PathBuf]) -> HashMap<String, PathBuf> {

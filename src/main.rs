@@ -33,6 +33,7 @@ mod trash_ops;
 mod watcher;
 
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
@@ -60,6 +61,7 @@ enum CliOutcome {
     },
 }
 
+#[cfg(unix)]
 fn decode_file_uri_bytes(raw: &[u8]) -> Option<PathBuf> {
     let rest = if let Some(r) = raw.strip_prefix(b"file://localhost") {
         r
@@ -87,12 +89,62 @@ fn decode_file_uri_bytes(raw: &[u8]) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_vec(decoded)))
 }
 
-fn resolve_cli_path(arg: &OsStr, cwd: &Path) -> Option<PathBuf> {
-    let raw_bytes = arg.as_bytes();
-    let parsed = if raw_bytes.starts_with(b"file://") {
-        decode_file_uri_bytes(raw_bytes)?
+#[cfg(not(unix))]
+fn decode_file_uri_bytes(raw: &[u8]) -> Option<PathBuf> {
+    let rest = if let Some(r) = raw.strip_prefix(b"file://localhost") {
+        r
     } else {
-        PathBuf::from(arg)
+        raw.strip_prefix(b"file://")?
+    };
+    let mut decoded = Vec::with_capacity(rest.len());
+    let mut i = 0usize;
+    while i < rest.len() {
+        if rest[i] == b'%'
+            && i + 2 < rest.len()
+            && let Ok(hex) = std::str::from_utf8(&rest[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(val);
+            i += 3;
+            continue;
+        }
+        decoded.push(rest[i]);
+        i += 1;
+    }
+    let s = String::from_utf8(decoded).ok()?;
+    let trimmed = if s.len() >= 3
+        && s.as_bytes()[0] == b'/'
+        && s.as_bytes()[1].is_ascii_alphabetic()
+        && s.as_bytes()[2] == b':'
+    {
+        &s[1..]
+    } else {
+        s.as_str()
+    };
+    Some(PathBuf::from(trimmed))
+}
+
+fn resolve_cli_path(arg: &OsStr, cwd: &Path) -> Option<PathBuf> {
+    let parsed = {
+        #[cfg(unix)]
+        {
+            let raw_bytes = arg.as_bytes();
+            if raw_bytes.starts_with(b"file://") {
+                decode_file_uri_bytes(raw_bytes)?
+            } else {
+                PathBuf::from(arg)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(s) = arg.to_str()
+                && s.starts_with("file://")
+            {
+                decode_file_uri_bytes(s.as_bytes())?
+            } else {
+                PathBuf::from(arg)
+            }
+        }
     };
     if parsed.as_os_str().is_empty() {
         return None;
@@ -155,7 +207,17 @@ where
             if arg == "-V" || arg == "--version" {
                 return (CliOutcome::Version, warnings);
             }
-            if arg.as_bytes().starts_with(b"-") && arg.as_bytes().len() > 1 {
+            let starts_with_dash = {
+                #[cfg(unix)]
+                {
+                    arg.as_bytes().starts_with(b"-") && arg.as_bytes().len() > 1
+                }
+                #[cfg(not(unix))]
+                {
+                    arg.to_str().is_some_and(|s| s.starts_with('-') && s.len() > 1)
+                }
+            };
+            if starts_with_dash {
                 warnings.push(format!(
                     "nautix: ignoring unknown option '{}'",
                     arg.to_string_lossy()
