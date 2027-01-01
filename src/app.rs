@@ -39917,6 +39917,11 @@ mod tests {
         app.floating_windows.clear();
 
         // 5. Empty-space context menu labels "Open Terminal Here (Foot)" (preserving "Open Terminal Here")
+        app.caps_rx = None;
+        let mut caps_term = (*app.sys_caps).clone();
+        caps_term.terminals.installed = vec![sys_caps::DetectedApp::new("foot", "Foot")];
+        caps_term.terminals.env_terminal = None;
+        app.sys_caps = Arc::new(caps_term);
         run_frame(&ctx, &mut app, 1200.0, 760.0);
         let pane_rect = app.pane_rects[0].expect("left pane rect must exist");
         let right_click_empty = egui::pos2(pane_rect.center().x, pane_rect.bottom() - 40.0);
