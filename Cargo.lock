@@ -842,6 +842,7 @@ dependencies = [
  "egui-winit",
  "egui_glow",
  "egui_system_font_provider",
+ "glow",
  "glutin",
  "glutin-winit",
  "image",
@@ -2108,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "nautix"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ashpd",
  "chrono",

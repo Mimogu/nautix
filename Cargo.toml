@@ -1,11 +1,11 @@
 [package]
 name = "nautix"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Nautix — fast native Linux GUI file manager written in Rust with egui/eframe"
 
 [dependencies]
-eframe = "0.38"
+eframe = { version = "0.38", features = ["wgpu", "glow"] }
 egui = "0.38"
 trash = "5.4"
 chrono = "0.4"

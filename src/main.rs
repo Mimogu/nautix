@@ -305,23 +305,39 @@ fn main() -> eframe::Result {
     };
     let fallback_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1240.0, 780.0])
-        .with_min_inner_size([740.0, 460.0])
-        .with_app_id("nautix");
-    if let Some(icon) = load_app_icon() {
-        viewport = viewport.with_icon(icon);
-    }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        clipboard_shortcuts: cfg!(not(windows)),
-        ..Default::default()
+    let build_options = |renderer: eframe::Renderer| {
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_inner_size([1240.0, 780.0])
+            .with_min_inner_size([740.0, 460.0])
+            .with_app_id("nautix");
+        if let Some(icon) = load_app_icon() {
+            viewport = viewport.with_icon(icon);
+        }
+        eframe::NativeOptions {
+            viewport,
+            renderer,
+            clipboard_shortcuts: cfg!(not(windows)),
+            ..Default::default()
+        }
     };
 
-    eframe::run_native(
+    let primary_renderer = match std::env::var("NAUTIX_RENDERER")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "gl" | "glow" | "opengl" => eframe::Renderer::Glow,
+        _ => eframe::Renderer::Wgpu,
+    };
+
+    let start_dir_fb = explicit_start_dir.clone();
+    let fallback_dir_fb = fallback_dir.clone();
+    let remote_uri_fb = startup_remote_uri.clone();
+
+    let first_res = eframe::run_native(
         "Nautix",
-        options,
+        build_options(primary_renderer),
         Box::new(move |cc| {
             Ok(Box::new(app::NautixApp::new(
                 cc,
@@ -330,7 +346,28 @@ fn main() -> eframe::Result {
                 startup_remote_uri,
             )))
         }),
-    )
+    );
+
+    if let Err(err) = first_res {
+        if primary_renderer != eframe::Renderer::Glow {
+            eprintln!("nautix: wgpu initialization failed ({err}); falling back to OpenGL (glow)");
+            return eframe::run_native(
+                "Nautix",
+                build_options(eframe::Renderer::Glow),
+                Box::new(move |cc| {
+                    Ok(Box::new(app::NautixApp::new(
+                        cc,
+                        start_dir_fb,
+                        fallback_dir_fb,
+                        remote_uri_fb,
+                    )))
+                }),
+            );
+        }
+        return Err(err);
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

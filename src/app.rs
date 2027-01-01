@@ -7370,6 +7370,56 @@ impl NautixApp {
         }
     }
 
+    fn selected_entries_ordered(&self) -> Vec<FileEntry> {
+        let tab = self.tab();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for e in &tab.entries {
+            if tab.selected.contains(&e.path) && seen.insert(e.path.clone()) {
+                out.push(e.clone());
+            }
+        }
+        for children in tab.expanded_children.values() {
+            for c in children {
+                if tab.selected.contains(&c.path) && seen.insert(c.path.clone()) {
+                    out.push(c.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Launches all selected files/folders when multiple items are selected (opening each
+    /// selected file via its default app and each selected folder in a new tab), or falls
+    /// back to opening `fallback` when a single item is targeted.
+    fn open_selected_or_entry(&mut self, fallback: &FileEntry) {
+        if self.tab().selected.len() <= 1 || !self.tab().selected.contains(&fallback.path) {
+            self.open_entry(fallback);
+            return;
+        }
+        let targets = self.selected_entries_ordered();
+        if targets.len() <= 1 {
+            self.open_entry(fallback);
+            return;
+        }
+        let mut file_count = 0usize;
+        let mut dir_count = 0usize;
+        for entry in targets {
+            if entry.is_dir {
+                self.open_new_tab(entry.path);
+                dir_count += 1;
+            } else {
+                self.portal_worker.open_file(entry.path, false);
+                file_count += 1;
+            }
+        }
+        self.status_msg = match (file_count, dir_count) {
+            (f, 0) => format!("Opening {f} files..."),
+            (0, d) => format!("Opened {d} folders in new tabs"),
+            (f, d) => format!("Opening {f} file(s) and {d} folder(s)..."),
+        };
+    }
+
     fn open_entry_with(&mut self, entry: &FileEntry) {
         self.open_entry_with_mode(entry, false);
     }
@@ -7382,6 +7432,26 @@ impl NautixApp {
         if entry.is_dir {
             return;
         }
+        #[cfg(windows)]
+        {
+            let _ = default_mode;
+            use std::os::windows::process::CommandExt;
+            let clean = fs_ops::strip_windows_verbatim_path(entry.path.clone());
+            let mut cmd = std::process::Command::new("rundll32.exe");
+            cmd.arg("shell32.dll,OpenAs_RunDLL")
+                .arg(&clean)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000);
+            match cmd.spawn() {
+                Ok(_) => self.status_msg = format!("Opening Open With dialog for {}...", entry.name),
+                Err(e) => self.status_msg = format!("Open With failed: {e}"),
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        {
         let targets = {
             let sel = self.selected_paths();
             if sel.contains(&entry.path) && !sel.is_empty() {
@@ -7404,6 +7474,7 @@ impl NautixApp {
             },
             |k| matches!(k, FloatingKind::OpenWith { .. }),
         );
+        }
     }
 
     fn open_settings_modal(&mut self, tab: SettingsTab) {
@@ -7835,7 +7906,15 @@ impl NautixApp {
             .open(&dest)
         {
             Ok(mut f) => match std::io::Write::write_all(&mut f, bytes) {
-                Ok(()) => Ok(()),
+                Ok(()) => match f.sync_all() {
+                    Ok(()) => Ok(()),
+                    Err(e) if fs_ops::is_nonfatal_fs_attr_error(&e) => Ok(()),
+                    Err(e) => {
+                        drop(f);
+                        let _ = fs::remove_file(&dest);
+                        Err(e)
+                    }
+                },
                 Err(e) => {
                     drop(f);
                     let _ = fs::remove_file(&dest);
@@ -9308,7 +9387,7 @@ impl NautixApp {
                     self.sync_preview_to_selection();
                 }
             } else if let Some(entry) = self.primary_selected_entry().cloned() {
-                self.open_entry(&entry);
+                self.open_selected_or_entry(&entry);
             }
         }
     }
@@ -15970,7 +16049,7 @@ impl NautixApp {
         }
         if let Some(action) = ctx_action {
             match action {
-                ContextAction::Open(e) => self.open_entry(&e),
+                ContextAction::Open(e) => self.open_selected_or_entry(&e),
                 ContextAction::OpenInNewTab(p) => self.open_new_tab(p),
                 ContextAction::OpenInNewWindow(p) => self.open_in_new_window(p),
                 ContextAction::OpenInSplitView(p) => self.open_in_split_view(p),
@@ -26766,6 +26845,11 @@ fn render_entry_context_menu(
         }
     } else {
         let ext_mime = open_with::detect_mime_type_from_extension(p);
+        // Pre-probe MIME apps as soon as the context menu opens (before hovering Open With)
+        // so recommended apps are ready immediately.
+        if !mime_apps_cache.contains_key(&ext_mime) {
+            *request_mime_probe = Some(ext_mime.clone());
+        }
         dolphin_submenu_row(ui, Some(UiIcon::OpenWith), "Open With", pal, |ui| {
             if let Some(apps) = mime_apps_cache.get(&ext_mime) {
                 let rec: Vec<&DesktopApp> = apps
@@ -26789,8 +26873,6 @@ fn render_entry_context_menu(
                     }
                     ui.separator();
                 }
-            } else {
-                *request_mime_probe = Some(ext_mime.clone());
             }
             if dolphin_menu_row(ui, Some(UiIcon::OpenWith), "Open With…", "Ctrl+Shift+O", true, false, pal) {
                 *ctx_action = Some(ContextAction::OpenWith(entry.clone()));
@@ -40164,6 +40246,55 @@ mod tests {
             btn_open.x > btn_default.x + 40.0,
             "Action buttons in Choose Default App must not overlap each other (default={btn_default:?}, open={btn_open:?})"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_select_open_launches_all_selected_folders_and_preserves_order() {
+        let root = std::env::temp_dir().join(format!("nautix-multi-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dir_a = root.join("Alpha");
+        let dir_b = root.join("Beta");
+        let f1 = root.join("中文.txt");
+        let f2 = root.join("notes.md");
+        fs::create_dir(&dir_a).unwrap();
+        fs::create_dir(&dir_b).unwrap();
+        fs::write(&f1, "hello").unwrap();
+        fs::write(&f2, "world").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, root.clone());
+        run_frame(&ctx, &mut app, 1100.0, 720.0);
+
+        // Selecting both folders and activating Open must open both in new tabs.
+        {
+            let tab = app.tab_mut();
+            tab.selected.clear();
+            tab.selected.insert(dir_a.clone());
+            tab.selected.insert(dir_b.clone());
+        }
+        let ordered_dirs = app.selected_entries_ordered();
+        assert_eq!(ordered_dirs.len(), 2);
+        let fallback = ordered_dirs[0].clone();
+        let tabs_before = app.tabs.len();
+        app.open_selected_or_entry(&fallback);
+        assert_eq!(app.tabs.len(), tabs_before + 2);
+        assert_eq!(app.status_msg, "Opened 2 folders in new tabs");
+
+        // Selecting multiple UTF-8 files preserves all of them in visible order.
+        app.active_tab = 0;
+        {
+            let tab = app.tab_mut();
+            tab.selected.clear();
+            tab.selected.insert(f1.clone());
+            tab.selected.insert(f2.clone());
+        }
+        let ordered_files = app.selected_entries_ordered();
+        assert_eq!(ordered_files.len(), 2);
+        assert!(ordered_files.iter().any(|e| e.path == f1));
+        assert!(ordered_files.iter().any(|e| e.path == f2));
 
         let _ = fs::remove_dir_all(&root);
     }

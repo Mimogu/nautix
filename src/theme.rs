@@ -1896,45 +1896,91 @@ fn pick_font_with_auto(
     }
 }
 
-fn find_symbol_fallback_path(caps: &FontCaps) -> Option<PathBuf> {
-    // 1. Dynamic fontconfig symbol font match (strictly .ttf/.otf)
+/// Dynamically discovers installed Unicode/international script fallback fonts (CJK, Arabic,
+/// Hebrew, Devanagari, Thai, Symbols) strictly as `.ttf`/`.otf` without requiring any font
+/// package to be installed.
+fn discover_unicode_fallback_paths(caps: &FontCaps, already_loaded: &[PathBuf]) -> Vec<PathBuf> {
+    const MAX_FALLBACKS: usize = 6;
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if found.len() >= MAX_FALLBACKS {
+            return;
+        }
+        if !p.is_file() || !is_supported_egui_font_path(&p) {
+            return;
+        }
+        if already_loaded.iter().any(|a| a == &p) || found.iter().any(|a| a == &p) {
+            return;
+        }
+        found.push(p);
+    };
+
+    // 1. Dynamic fontconfig matches across scripts (CJK, Arabic, Indic, Hebrew, Thai, Symbols)
     for needle in [
+        "noto sans cjk",
+        "noto sans sc",
+        "noto sans jp",
+        "noto sans kr",
+        "source han sans",
+        "wenquanyi",
+        "noto sans arabic",
+        "noto sans hebrew",
+        "noto sans devanagari",
+        "noto sans thai",
         "symbols nerd font",
         "noto sans symbols 2",
         "noto sans symbols",
         "dejavu sans",
     ] {
         for f in caps.ui_fonts.iter().chain(caps.mono_fonts.iter()) {
-            if f.family.to_ascii_lowercase().contains(needle)
-                && f.path.is_file()
-                && is_supported_egui_font_path(&f.path)
-            {
-                return Some(f.path.clone());
+            if f.family.to_ascii_lowercase().contains(needle) {
+                push_unique(f.path.clone());
+                break;
             }
         }
     }
 
-    // 2. Safe static fallback paths when fontconfig is unavailable
-    let symbol_candidates = [
-        "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf",
-        "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
-        "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/google-noto/NotoSansSymbols-Regular.ttf",
-        "/usr/share/fonts/google-noto-vf/NotoSansSymbols[wght].ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-    ];
-    for path in symbol_candidates {
-        let p = Path::new(path);
-        if p.is_file() && is_supported_egui_font_path(p) {
-            return Some(p.to_path_buf());
+    // 2. Safe OS-specific fallback paths when fontconfig is unavailable (minimal Linux & Windows)
+    #[cfg(windows)]
+    {
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts_dir = windir.join("Fonts");
+        for file in [
+            "malgun.ttf",
+            "tahoma.ttf",
+            "Nirmala.ttf",
+            "leelawui.ttf",
+            "seguisym.ttf",
+            "arialuni.ttf",
+        ] {
+            push_unique(fonts_dir.join(file));
         }
     }
-    None
+    #[cfg(not(windows))]
+    {
+        for path in [
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.otf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.otf",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.otf",
+            "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansThai-Regular.ttf",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttf",
+            "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ] {
+            push_unique(PathBuf::from(path));
+        }
+    }
+
+    found
 }
 
 /// Loads user-selected (or `"auto"`) system sans-serif, semibold, and monospace fonts into egui
@@ -1955,6 +2001,7 @@ pub fn install_fonts_with_caps(
         .cloned()
         .unwrap_or_default();
 
+    let mut loaded_paths: Vec<PathBuf> = Vec::new();
     if let Some(sans) = pick_font_with_auto(
         &sans_opts,
         sans_id,
@@ -1962,6 +2009,7 @@ pub fn install_fonts_with_caps(
         caps.auto_ui_path.as_deref(),
     ) {
         if let Ok(bytes) = std::fs::read(&sans.path) {
+            loaded_paths.push(sans.path.clone());
             fonts.font_data.insert(
                 "ui_sans".to_owned(),
                 std::sync::Arc::new(egui::FontData::from_owned(bytes)),
@@ -1977,6 +2025,7 @@ pub fn install_fonts_with_caps(
         if let Some(ref bp) = sans.bold_path
             && let Ok(bytes) = std::fs::read(bp)
         {
+            loaded_paths.push(bp.clone());
             fonts.font_data.insert(
                 "ui_semibold".to_owned(),
                 std::sync::Arc::new(egui::FontData::from_owned(bytes)),
@@ -1996,6 +2045,7 @@ pub fn install_fonts_with_caps(
         caps.auto_mono_path.as_deref(),
     ) && let Ok(bytes) = std::fs::read(&mono.path)
     {
+        loaded_paths.push(mono.path.clone());
         fonts.font_data.insert(
             "ui_mono".to_owned(),
             std::sync::Arc::new(egui::FontData::from_owned(bytes)),
@@ -2007,28 +2057,32 @@ pub fn install_fonts_with_caps(
             .insert(0, "ui_mono".to_owned());
     }
 
-    if let Some(sym_path) = find_symbol_fallback_path(caps)
-        && let Ok(bytes) = std::fs::read(&sym_path)
+    for (idx, fb_path) in discover_unicode_fallback_paths(caps, &loaded_paths)
+        .into_iter()
+        .enumerate()
     {
-        fonts.font_data.insert(
-            "ui_symbols".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default()
-            .push("ui_symbols".to_owned());
-        fonts
-            .families
-            .entry(egui::FontFamily::Name("semibold".into()))
-            .or_default()
-            .push("ui_symbols".to_owned());
-        fonts
-            .families
-            .entry(egui::FontFamily::Monospace)
-            .or_default()
-            .push("ui_symbols".to_owned());
+        if let Ok(bytes) = std::fs::read(&fb_path) {
+            let key = format!("ui_unicode_fb_{idx}");
+            fonts.font_data.insert(
+                key.clone(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push(key.clone());
+            fonts
+                .families
+                .entry(egui::FontFamily::Name("semibold".into()))
+                .or_default()
+                .push(key.clone());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push(key);
+        }
     }
 
     ctx.set_fonts(fonts);

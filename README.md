@@ -11,7 +11,7 @@
     <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/Platform-Linux%20(X11%20%26%20Wayland)%20%7C%20Windows-blue?style=flat-square" alt="Linux X11 & Wayland and Windows" />
     <img src="https://img.shields.io/badge/GUI-egui%20%2F%20eframe-6366f1?style=flat-square" alt="egui / eframe" />
-    <img src="https://img.shields.io/badge/Tests-436%20passing-10b981?style=flat-square" alt="436 tests passing" />
+    <img src="https://img.shields.io/badge/Tests-438%20passing-10b981?style=flat-square" alt="438 tests passing" />
   </p>
 
   <p>
@@ -49,6 +49,8 @@ Nautix combines the responsiveness of a native Rust GUI with the depth of a desk
 - **5 Built-In Themes Including Adaptive Wallpaper Sync**: Switch instantly between **Obsidian**, **Midnight**, **Emerald**, **Daylight**, and **Adaptive** (auto-matches your desktop wallpaper / Material You / KDE / pywal / Windows accent colors live). Supports **List**, **Grid**, and **Compact** views, per-folder view/zoom memory, customizable Details columns, and **Selection Mode (`Space`)**.
 - **Fully Dynamic Runtime (Zero Mandatory Extras)**: Nautix dynamically loads only what your system has at runtime — **Wayland is not required on X11-only Linux**, X11 is not required on Wayland-only Linux, and Windows builds statically link the MSVC runtime (no Visual C++ Redistributable required). Optional tools (external terminals, archive tools, diff GUIs, MIME defaults, UDisks2, GVFS) are probed automatically (`Settings → System`) and degrade gracefully when absent.
 - **Built-In Productivity Tools**: KRename-style token **Bulk Rename**, **Duplicate Finder**, **Inside-File Content Search** (ripgrep-accelerated with pure-Rust fallback), **Smart Search**, **Archive Peek & Auto-Subfolder Extract**, **Non-Destructive Folder Merge**, and **Git Branch & Status Badges**.
+- **Multi-Language UTF-8 & NTFS Ready**: Full UTF-8 support across filenames, previews, search, and bulk rename (Chinese, Japanese, Korean, Arabic, Hebrew, Indic, Thai, Emoji) with dynamic system Unicode font fallback on both Linux and Windows. Supports **NTFS** natively on Windows and via `ntfs3` / `ntfs-3g` (`fuseblk`) on Linux with automatic `xattr` → sidecar fallback.
+- **Safety & Security First**: Atomic `fsync`-backed config & file writes (`File::sync_all()`), **zero listening network ports**, **zero telemetry**, and a strictly local-only embedded terminal (`F4`).
 
 ---
 
@@ -233,7 +235,8 @@ See [docs/CONTROLS.md](docs/CONTROLS.md) for the complete shortcuts and interact
 
 Nautix enforces strict filesystem safety invariants (`SAFE-01` through `SAFE-10`), documented in [docs/SAFETY.md](docs/SAFETY.md):
 
-- **Atomic file exchange** with file-descriptor pre-verification (`SAFE-01`) and no-replace rename history (`SAFE-02`).
+- **Atomic file exchange & `fsync` durability**: Uses `File::sync_all()` on atomic config saves, `.trashinfo` records, clipboard pastes, and file copies/overwrites (`SAFE-01`), with no-replace rename history (`SAFE-02`).
+- **Zero listening ports & local-only execution**: Nautix never binds a network server socket and makes zero background network calls; turning off a firewall does not expose Nautix. The embedded terminal (`F4`) and command drawer run strictly locally as your own user.
 - **Destructive folder replacement refused (`SAFE-04`)**: Non-empty folders are never silently overwritten — use non-destructive recursive **Merge**, **Skip**, or **Auto-Rename**.
 - **Exact FreeDesktop Trash restore (`SAFE-06`)**: Tracks exact `TrashEntryId` records and refuses ambiguous restores.
 - **Two-phase bulk-rename rollback (`SAFE-10`)** and **snapshot-verified undo** with Cancel-default confirmation (`SAFE-03`).

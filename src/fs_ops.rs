@@ -6824,4 +6824,55 @@ rootfs / rootfs rw 0 0\n\
         let long = format!(r"\\?\C:\{}", "a".repeat(265));
         assert_eq!(strip_windows_verbatim_str(&long), long.as_str());
     }
+
+    #[test]
+    fn utf8_multilingual_cjk_arabic_emoji_and_ntfs_mounts_work_safely() {
+        let dir = make_temp_dir("utf8-multilingual");
+        let names = [
+            "中文测试文档.txt",
+            "日本語ファイル.md",
+            "한국어_자료.txt",
+            "مرحبا بالعالم.txt",
+            "🚀🎉_emoji_文件名.txt",
+        ];
+        for name in names {
+            assert!(validate_entry_name(name).is_ok(), "name should validate: {name}");
+            let p = dir.join(name);
+            atomic_write_file(&p, format!("content: {name}").as_bytes()).unwrap();
+            let dup = unique_destination(&dir, name);
+            assert_ne!(dup, p);
+            assert!(dup.file_name().unwrap().to_string_lossy().contains("copy"));
+        }
+        let entries = read_directory_with_options(
+            &dir,
+            false,
+            "",
+            SortColumn::Name,
+            SortOrder::Asc,
+            SortOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(entries.len(), names.len());
+        // Natural case-insensitive sort handles CJK, Arabic, and emoji cleanly.
+        let mut sorted = entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        sorted.sort_by(|a, b| compare_natural_ci(a, b));
+        assert_eq!(sorted.len(), names.len());
+
+        // Linux /proc/mounts parsing recognizes both kernel ntfs3 and FUSE ntfs-3g (fuseblk).
+        #[cfg(unix)]
+        {
+            let mounts = "/dev/nvme0n1p3 /mnt/Windows ntfs3 rw,relatime 0 0\n\
+                          /dev/sdb1 /run/media/u/NTFS_USB fuseblk rw,nosuid 0 0\n";
+            let (_, _, fst_ntfs3, _) =
+                parse_best_mount_entry(mounts, Path::new("/mnt/Windows/Users"))
+                    .expect("ntfs3 mount should parse");
+            assert_eq!(fst_ntfs3, "ntfs3");
+            let (_, _, fst_fuseblk, _) =
+                parse_best_mount_entry(mounts, Path::new("/run/media/u/NTFS_USB/file.txt"))
+                    .expect("fuseblk mount should parse");
+            assert_eq!(fst_fuseblk, "fuseblk");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

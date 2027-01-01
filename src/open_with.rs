@@ -309,10 +309,78 @@ pub fn set_default_app(mime: &str, desktop_id: &str) -> Result<(), String> {
 /// non-NoDisplay apps sorted alphabetically.
 pub fn discover_apps_for_mime(mime: &str) -> Vec<DesktopApp> {
     let dirs = application_search_dirs();
-    let gio_info = query_gio_mime(mime);
+    let mut gio_info = query_gio_mime(mime);
+    if gio_info.default_id.is_none() && gio_info.recommended.is_empty() {
+        gio_info = query_mimeapps_list(mime);
+    }
     let mut apps = scan_desktop_dirs(&dirs);
     classify_and_sort_apps(&mut apps, mime, &gio_info);
     apps
+}
+
+/// Pure-Rust `mimeapps.list` fallback when `gio` is unavailable (e.g. minimal X11 Linux).
+fn query_mimeapps_list(mime: &str) -> GioMimeInfo {
+    let mut candidates = Vec::new();
+    if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        candidates.push(cfg.join("mimeapps.list"));
+    } else if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".config/mimeapps.list"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local/share/applications/mimeapps.list"));
+    }
+    candidates.push(PathBuf::from("/usr/share/applications/mimeapps.list"));
+
+    let mut info = GioMimeInfo::default();
+    for path in candidates {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        parse_mimeapps_list_into(&content, mime, &mut info);
+    }
+    info
+}
+
+fn parse_mimeapps_list_into(content: &str, target_mime: &str, info: &mut GioMimeInfo) {
+    let mut section = "";
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = inner.trim();
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case(target_mime) {
+            continue;
+        }
+        for id in v.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            match section {
+                "Default Applications" => {
+                    if info.default_id.is_none() {
+                        info.default_id = Some(id.to_owned());
+                    }
+                    if !info.recommended.iter().any(|r| r == id) {
+                        info.recommended.push(id.to_owned());
+                    }
+                }
+                "Added Associations" => {
+                    if !info.recommended.iter().any(|r| r == id) {
+                        info.recommended.push(id.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn application_search_dirs() -> Vec<PathBuf> {
@@ -338,24 +406,21 @@ fn application_search_dirs() -> Vec<PathBuf> {
         push_unique(home.join(".local/share/flatpak/exports/share/applications"));
     }
 
-    // Respect XDG_DATA_DIRS (default /usr/local/share:/usr/share).
-    let xdg_data_dirs = std::env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty());
-    let mut added_from_env = false;
-    if let Some(raw_dirs) = xdg_data_dirs {
+    // Respect XDG_DATA_DIRS, and always include standard system application dirs as fallbacks
+    // so custom XDG_DATA_DIRS (e.g. AppImage/Flatpak/Nix/minimal X11) never hide system apps.
+    if let Some(raw_dirs) = std::env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
         for base in std::env::split_paths(&raw_dirs) {
             if base.is_absolute() {
                 push_unique(base.join("applications"));
-                added_from_env = true;
             }
         }
     }
-    if !added_from_env {
-        push_unique(PathBuf::from("/usr/local/share/applications"));
-        push_unique(PathBuf::from("/usr/share/applications"));
-    }
+    push_unique(PathBuf::from("/usr/local/share/applications"));
+    push_unique(PathBuf::from("/usr/share/applications"));
     push_unique(PathBuf::from(
         "/var/lib/flatpak/exports/share/applications",
     ));
+    push_unique(PathBuf::from("/var/lib/snapd/desktop/applications"));
     dirs
 }
 
