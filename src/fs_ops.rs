@@ -2769,6 +2769,7 @@ pub struct FmPrefs {
     pub show_tags_sidebar: bool,
     pub show_smart_searches_sidebar: bool,
     pub show_recent_sidebar: bool,
+    pub show_recent_files_sidebar: bool,
     pub show_drives_sidebar: bool,
     pub show_network_sidebar: bool,
     pub show_trash_sidebar: bool,
@@ -2866,6 +2867,7 @@ impl Default for FmPrefs {
             show_tags_sidebar: true,
             show_smart_searches_sidebar: true,
             show_recent_sidebar: true,
+            show_recent_files_sidebar: false,
             show_drives_sidebar: true,
             show_network_sidebar: true,
             show_trash_sidebar: true,
@@ -3102,6 +3104,9 @@ impl FmPrefs {
                     prefs.show_smart_searches_sidebar = raw_val == "true"
                 }
                 "show_recent_sidebar" => prefs.show_recent_sidebar = raw_val == "true",
+                "show_recent_files_sidebar" => {
+                    prefs.show_recent_files_sidebar = raw_val == "true"
+                }
                 "show_drives_sidebar" => prefs.show_drives_sidebar = raw_val == "true",
                 "show_network_sidebar" => prefs.show_network_sidebar = raw_val == "true",
                 "show_trash_sidebar" => prefs.show_trash_sidebar = raw_val == "true",
@@ -3241,7 +3246,7 @@ impl FmPrefs {
         let zoom_pct = ((self.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
         let synced_thumb = (112.0 * zoom_pct as f32 / 100.0).round().clamp(56.0, 224.0);
         let mut out = format!(
-            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\nview_mode={}\ngrid_mode={}\nzoom_percent={}\nthumb_size={:.0}\nsession_active_tab={}\nsplit_view={}\nsort_col={}\nsort_order={}\nsize_col_w={:.0}\nmod_col_w={:.0}\nperms_col_w={:.0}\nsidebar_width={:.0}\npreview_width={:.0}\ndisk_usage_mode={}\nshow_places_sidebar={}\nshow_tags_sidebar={}\nshow_smart_searches_sidebar={}\nshow_recent_sidebar={}\nshow_drives_sidebar={}\nshow_network_sidebar={}\nshow_trash_sidebar={}\nmax_recent_folders={}\nfont_scale={:.2}\nui_font={}\nmono_font={}\ncompact_toolbar={}\nrow_density={}\ngrid_label_lines={}\nshow_git_badges={}\nshow_drive_bars={}\nshow_video_badges={}\nsingle_click_open={}\nconfirm_trash={}\nconfirm_permanent_delete={}\nrestore_session_tabs={}\nremember_folder_views={}\nstartup_mode={}\nstartup_custom_dir={}\nenable_type_ahead={}\ninline_rename_enabled={}\ndestructive_dialog_focus_confirm={}\ndouble_click_empty_goes_up={}\nspring_loaded_folders={}\nauto_select_created={}\nshow_toast_notifications={}\nshow_selection_checkboxes={}\nsmooth_scrolling={}\ndirs_first={}\nnatural_sort={}\ncase_sensitive_sort={}\nsort_hidden_last={}\ngroup_by={}\nsize_format={}\ndate_format={}\nshow_col_type={}\nshow_col_size={}\nshow_col_modified={}\nshow_col_perms={}\nthumbs_enabled={}\nthumbs_images={}\nthumbs_videos={}\nthumbs_audio={}\nthumbs_pdfs={}\nthumbs_svgs={}\nfolder_previews={}\nmax_thumb_image_mb={}\nmax_text_preview_kb={}\ncustom_terminal={}\n",
+            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\nview_mode={}\ngrid_mode={}\nzoom_percent={}\nthumb_size={:.0}\nsession_active_tab={}\nsplit_view={}\nsort_col={}\nsort_order={}\nsize_col_w={:.0}\nmod_col_w={:.0}\nperms_col_w={:.0}\nsidebar_width={:.0}\npreview_width={:.0}\ndisk_usage_mode={}\nshow_places_sidebar={}\nshow_tags_sidebar={}\nshow_smart_searches_sidebar={}\nshow_recent_sidebar={}\nshow_recent_files_sidebar={}\nshow_drives_sidebar={}\nshow_network_sidebar={}\nshow_trash_sidebar={}\nmax_recent_folders={}\nfont_scale={:.2}\nui_font={}\nmono_font={}\ncompact_toolbar={}\nrow_density={}\ngrid_label_lines={}\nshow_git_badges={}\nshow_drive_bars={}\nshow_video_badges={}\nsingle_click_open={}\nconfirm_trash={}\nconfirm_permanent_delete={}\nrestore_session_tabs={}\nremember_folder_views={}\nstartup_mode={}\nstartup_custom_dir={}\nenable_type_ahead={}\ninline_rename_enabled={}\ndestructive_dialog_focus_confirm={}\ndouble_click_empty_goes_up={}\nspring_loaded_folders={}\nauto_select_created={}\nshow_toast_notifications={}\nshow_selection_checkboxes={}\nsmooth_scrolling={}\ndirs_first={}\nnatural_sort={}\ncase_sensitive_sort={}\nsort_hidden_last={}\ngroup_by={}\nsize_format={}\ndate_format={}\nshow_col_type={}\nshow_col_size={}\nshow_col_modified={}\nshow_col_perms={}\nthumbs_enabled={}\nthumbs_images={}\nthumbs_videos={}\nthumbs_audio={}\nthumbs_pdfs={}\nthumbs_svgs={}\nfolder_previews={}\nmax_thumb_image_mb={}\nmax_text_preview_kb={}\ncustom_terminal={}\n",
             escape_prefs_value(&self.theme),
             self.show_hidden,
             self.show_preview,
@@ -3264,6 +3269,7 @@ impl FmPrefs {
             self.show_tags_sidebar,
             self.show_smart_searches_sidebar,
             self.show_recent_sidebar,
+            self.show_recent_files_sidebar,
             self.show_drives_sidebar,
             self.show_network_sidebar,
             self.show_trash_sidebar,

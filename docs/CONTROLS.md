@@ -22,7 +22,7 @@ This is a source inventory, not a claim that all bindings work on live Wayland. 
 
 ## Settings checklist
 
-`src/fs_ops.rs` defines 86 preference fields (removed dead `show_bookmarks_sidebar` and redundant `grid_mode`/`thumb_size` struct fields while preserving backward-compatible INI load migration and derived save keys; added `confirm_dnd_action`, `show_folders_panel`, `show_hidden_places`, and `show_col_{ext,owner,group,link_target,created,rating,comment,tags}`), including session state. `src/app.rs` lists eight Material 3 card-based tabs with `theme::m3_switch` toggle rows. In a temporary profile, test each tab by pointer and keyboard; change a value, inspect its live effect, restart, then restore defaults and compare with the original profile. Track persisted state outside `FmPrefs` separately.
+`src/fs_ops.rs` defines 87 preference fields (removed dead `show_bookmarks_sidebar` and redundant `grid_mode`/`thumb_size` struct fields while preserving backward-compatible INI load migration and derived save keys; added `confirm_dnd_action`, `show_folders_panel`, `show_recent_files_sidebar`, `show_hidden_places`, and `show_col_{ext,owner,group,link_target,created,rating,comment,tags}`), including session state. `src/app.rs` lists eight Material 3 card-based tabs with `theme::m3_switch` toggle rows. In a temporary profile, test each tab by pointer and keyboard; change a value, inspect its live effect, restart, then restore defaults and compare with the original profile. Track persisted state outside `FmPrefs` separately.
 
 | Tab | First round-trip to check |
 |---|---|
@@ -30,7 +30,7 @@ This is a source inventory, not a claim that all bindings work on live Wayland. 
 | Behavior | Toggle single-click, hover `+`/`✓` selection badges, and confirm focus. Check selection modifiers, Enter and Escape independently, with disposable files. |
 | Views & Sorting | Change grouping, hidden columns and sort, switch folders with folder memory on and off. |
 | Thumbnails & Preview | Toggle Images, Videos, **Audio album covers** (`thumbs_audio`), PDFs, SVGs, folder previews, and `max_text_preview_kb` (live-refreshes preview). |
-| Sidebar | Obsolete `Show Bookmarks` toggle retired (`UI-06`; migrated pins stay under unified `PLACES`). Exposes `Show Places`, `Show Trash`, `Show Tags`, `Show Smart Searches`, `Show Recent Folders`, `Show Drives`, and `Show Network / Remote`. |
+| Sidebar | Obsolete `Show Bookmarks` toggle retired (`UI-06`; migrated pins stay under unified `PLACES`). Exposes `Folders Tree Panel (F7)`, `Expand Places section`, `Show Trash in Places`, `Expand Tags`, `Expand Smart Searches`, `Expand Recent Folders`, `Expand Recent Files`, `Expand Drives`, and `Expand Network / Remote`. |
 | Toolbar | Hide Terminal, restart, restore it without relying on the hidden button. |
 | Shortcuts | Rebind Toggle Hidden, verify recorder blocks `Delete`, reload and reset via the UI. Check the separate shortcuts store. |
 | Advanced | Custom terminal, Manage Custom Actions, Clear Thumbnail Cache, Clear Recent Folders (duplicate Reset button removed; persistent footer `Reset to Defaults` resets fonts, `split_view`, thumbs, and preview). |
@@ -53,6 +53,7 @@ Every field in `FmPrefs`, grouped by source default. These are not necessarily t
 | 210, 300, false | `sidebar_width`, `preview_width`, `disk_usage_mode` | Hide, resize, relaunch; verify background scans stop when disabled. |
 | true | `show_places_sidebar`, `show_tags_sidebar`, `show_smart_searches_sidebar` | Distinguish collapsed from hidden; empty sections and custom pins (`show_bookmarks_sidebar` struct field removed; legacy key ignored on load). |
 | true | `show_recent_sidebar`, `show_drives_sidebar`, `show_network_sidebar`, `show_trash_sidebar` | Toggle with and without data; check independent results. |
+| false | `show_recent_files_sidebar` | Collapsible `RECENT FILES` sidebar section (lazy-loaded on expand and persisted across restarts). |
 | 15 | `max_recent_folders` | Test bounds 4 and 30; truncate only the history. |
 | false, normal, 3 | `compact_toolbar`, `row_density`, `grid_label_lines` | Long names and large fonts in each layout. |
 | true | `show_git_badges`, `show_drive_bars`, `show_video_badges` | Check each flag on an applicable fixture. |

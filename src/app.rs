@@ -1500,7 +1500,7 @@ pub struct RustFmApp {
     places_store: PlacesStore,
     places_path: Option<PathBuf>,
     folder_tree: FolderTreeModel,
-    show_recent_files_sidebar: bool,
+    folders_section_expanded: bool,
     recent_files_cache: Vec<RecentFileEntry>,
     recent_files_loaded: bool,
     shortcut_store: ShortcutStore,
@@ -1867,7 +1867,7 @@ impl RustFmApp {
             places_store,
             places_path,
             folder_tree,
-            show_recent_files_sidebar: false,
+            folders_section_expanded: true,
             recent_files_cache: Vec::new(),
             recent_files_loaded: false,
             shortcut_store,
@@ -4979,6 +4979,7 @@ impl RustFmApp {
         self.prefs.show_folders_panel = !self.prefs.show_folders_panel;
         if self.prefs.show_folders_panel {
             self.show_sidebar = true;
+            self.folders_section_expanded = true;
             let dir = self.tab().current_dir.clone();
             self.folder_tree.set_show_hidden(self.show_hidden);
             self.folder_tree.expand_to_path(&dir);
@@ -9035,6 +9036,8 @@ impl RustFmApp {
                 } else {
                     egui::Stroke::new(0.75, pal.outline_variant)
                 };
+                let mut close_clicked = false;
+                let mut close_hovered = false;
                 let frame_resp = egui::Frame::new()
                     .fill(fill)
                     .stroke(stroke)
@@ -9128,6 +9131,7 @@ impl RustFmApp {
 
                             if tab_count > 1 && !is_pinned {
                                 let (cr, cresp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                                close_hovered = cresp.hovered();
                                 if cresp.hovered() {
                                     ui.painter().rect_filled(cr, 5.0, pal.surface_highest);
                                 }
@@ -9139,10 +9143,34 @@ impl RustFmApp {
                                 );
                                 if cresp.on_hover_text(format!("Close tab ({close_sc})")).clicked() {
                                     close_idx = Some(idx);
+                                    close_clicked = true;
                                 }
                             }
                         });
                     });
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::unique(("test_tab_pill_rect", idx)),
+                        frame_resp.response.rect,
+                    );
+                });
+                // Make the entire tab pill rect (including frame padding) respond to
+                // left-click switch and middle-click close without shadowing `×`, drag, or context menu.
+                if frame_resp.response.hovered() && !close_hovered && !close_clicked {
+                    let (prim_click, mid_click) = ui.input(|i| {
+                        (
+                            i.pointer.primary_clicked(),
+                            i.pointer.button_clicked(egui::PointerButton::Middle),
+                        )
+                    });
+                    if prim_click && switch_to.is_none() {
+                        switch_to = Some(idx);
+                    }
+                    if mid_click && close_idx.is_none() && tab_count > 1 && !is_pinned {
+                        close_idx = Some(idx);
+                    }
+                }
                 if frame_resp.response.dnd_hover_payload::<TabDragPayload>().is_some()
                     || (!tab.in_trash
                         && frame_resp.response.dnd_hover_payload::<DragPayload>().is_some())
@@ -10438,7 +10466,19 @@ impl RustFmApp {
             // Overflow / Compact Toolbar menu (`⋮`) — 100% Material 3 `dolphin_menu_row` with icons & aligned shortcuts!
             let more_resp = icon_button(ui, true, UiIcon::MoreVert, &pal)
                 .on_hover_text("More tools & Compact Toolbar toggle");
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::unique("test_overflow_btn_rect"), more_resp.rect);
+            });
             egui::Popup::menu(&more_resp).show(|ui| {
+                ui.set_min_width(304.0);
+                ui.set_max_width(324.0);
+                let max_menu_h = (ui.ctx().content_rect().height() - 96.0).max(260.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("overflow_toolbar_menu_scroll")
+                    .max_height(max_menu_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                 ui.set_min_width(304.0);
                 ui.set_max_width(324.0);
                 if dolphin_menu_row(
@@ -10476,15 +10516,23 @@ impl RustFmApp {
                 }
                 if dolphin_menu_row(
                     ui,
-                    Some(UiIcon::Filter),
+                    Some(if self.tab().filter_bar_open {
+                        UiIcon::CheckCircle
+                    } else {
+                        UiIcon::Filter
+                    }),
                     "Filter Bar",
                     &sc_filter,
                     true,
                     false,
                     &pal,
                 ) {
-                    self.tab_mut().filter_bar_open = true;
-                    self.focus_filter_next = true;
+                    if self.tab().filter_bar_open {
+                        self.clear_and_close_filter_bar();
+                    } else {
+                        self.tab_mut().filter_bar_open = true;
+                        self.focus_filter_next = true;
+                    }
                     ui.close();
                 }
                 ui.separator();
@@ -10722,6 +10770,7 @@ impl RustFmApp {
                     self.open_shortcuts_help();
                     ui.close();
                 }
+                    });
             });
         });
 
@@ -10778,42 +10827,116 @@ impl RustFmApp {
             .id_salt("sidebar_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-            // Compact Dolphin Folders Tree (`F7`) pill toggle in sidebar header
+            // Full-width 2-segment pill switcher: [ Places | Folders ]
             let sc_folders = self
                 .shortcut_store
                 .label(ShortcutAction::ToggleFoldersPanel)
                 .to_owned();
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if icon_label_toggle_button(
-                    ui,
-                    self.prefs.show_folders_panel,
-                    UiIcon::FolderTree,
-                    "Folders",
-                    &pal,
-                )
-                .on_hover_text(format!("Toggle Folders Tree panel ({sc_folders})"))
-                .clicked()
-                {
-                    self.prefs.show_folders_panel = !self.prefs.show_folders_panel;
-                    if self.prefs.show_folders_panel {
-                        self.folder_tree.set_show_hidden(self.show_hidden);
-                        self.folder_tree.expand_to_path(&current_dir);
-                    }
-                    sidebar_toggled = true;
-                }
-            });
+            egui::Frame::new()
+                .fill(pal.surface_low)
+                .stroke(egui::Stroke::new(0.75, pal.outline_variant))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::same(3))
+                .show(ui, |ui| {
+                    let bar_w = (ui.available_width() - 2.0).max(120.0);
+                    let gap = 3.0;
+                    let seg_w = ((bar_w - gap) * 0.5).max(48.0);
+                    let show_icon = seg_w >= 72.0;
+                    let segments = [
+                        (
+                            false,
+                            UiIcon::Home,
+                            "Places",
+                            "Places, Recent, Drives & Network".to_owned(),
+                        ),
+                        (
+                            true,
+                            UiIcon::FolderTree,
+                            "Folders",
+                            format!("Hierarchical Folders Tree ({sc_folders})"),
+                        ),
+                    ];
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (is_folders_seg, icon, lbl, tip) in segments {
+                            let active = self.prefs.show_folders_panel == is_folders_seg;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(seg_w, 26.0),
+                                egui::Sense::click(),
+                            );
+                            if active {
+                                ui.painter().rect_filled(rect, 7.5, pal.primary_container);
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(rect, 7.5, pal.surface_highest);
+                            }
+                            let fg = if active {
+                                pal.on_primary_container
+                            } else if resp.hovered() {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            };
+                            let font = if active {
+                                theme::semibold_font(12.0)
+                            } else {
+                                egui::FontId::proportional(12.0)
+                            };
+                            let tw = ui
+                                .painter()
+                                .layout_no_wrap(lbl.to_owned(), font.clone(), fg)
+                                .size()
+                                .x;
+                            if show_icon {
+                                let total_w = 13.0 + 5.0 + tw;
+                                let start_x = rect.center().x - total_w * 0.5;
+                                let ir = egui::Rect::from_center_size(
+                                    egui::pos2(start_x + 6.5, rect.center().y),
+                                    egui::vec2(13.0, 13.0),
+                                );
+                                icons::paint_ui_icon(ui.painter(), ir, icon, fg);
+                                ui.painter().text(
+                                    egui::pos2(start_x + 18.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    lbl,
+                                    font,
+                                    fg,
+                                );
+                            } else {
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    lbl,
+                                    font,
+                                    fg,
+                                );
+                            }
+                            if resp.on_hover_text(tip).clicked()
+                                && self.prefs.show_folders_panel != is_folders_seg
+                            {
+                                self.prefs.show_folders_panel = is_folders_seg;
+                                if is_folders_seg {
+                                    self.folders_section_expanded = true;
+                                    self.folder_tree.set_show_hidden(self.show_hidden);
+                                    self.folder_tree.expand_to_path(&current_dir);
+                                }
+                                sidebar_toggled = true;
+                            }
+                        }
+                    });
+                });
             ui.add_space(6.0);
 
-            // Dolphin `F7` Hierarchical Folders Tree Panel
+            // Mode-switched sidebar body: Folders Tree mode OR Places/Recent/Drives/Network mode
             if self.prefs.show_folders_panel {
-                if sidebar_section_header(ui, true, "FOLDERS", &pal).clicked() {
-                    self.prefs.show_folders_panel = false;
-                    sidebar_toggled = true;
+                if sidebar_section_header(ui, self.folders_section_expanded, "FOLDERS", &pal)
+                    .clicked()
+                {
+                    self.folders_section_expanded = !self.folders_section_expanded;
                 }
-                ui.add_space(3.0);
-                let tree_rows = self.folder_tree.visible_rows();
-                for row in tree_rows {
+                if self.folders_section_expanded {
+                    ui.add_space(3.0);
+                    let tree_rows = self.folder_tree.visible_rows();
+                    for row in tree_rows {
                     let indent = (row.depth as f32 * 14.0).min(112.0);
                     if row.is_more_placeholder {
                         let w = ui.available_width().max(60.0);
@@ -10946,8 +11069,9 @@ impl RustFmApp {
                         open_tab_target = Some(row.path.clone());
                     }
                 }
+                }
                 ui.add_space(10.0);
-            }
+            } else {
 
             // Unified Customizable Dolphin-style PLACES (drag folders onto header to pin, drag rows to reorder!)
             let hidden_places_cnt = self.places_store.hidden_count();
@@ -11123,45 +11247,45 @@ impl RustFmApp {
                         }
                     });
                 }
-            }
 
-            // Trash Browser entry in Sidebar (with item count + drag-to-trash!)
-            if self.prefs.show_trash_sidebar {
-                let trash_label = if self.trash_count > 0 {
-                    format!("Trash ({})", self.trash_count)
-                } else {
-                    "Trash".to_owned()
-                };
-                let trash_resp = sidebar_nav_row(ui, in_trash, &trash_label, Some(UiIcon::Trash), 0.0, &pal)
-                    .on_hover_text("Browse Trash — drag files here to trash them");
-                if trash_resp.dnd_hover_payload::<DragPayload>().is_some() {
-                    ui.painter().rect_stroke(
-                        trash_resp.rect.expand(1.5),
-                        6.0,
-                        egui::Stroke::new(1.5, pal.danger),
-                        egui::StrokeKind::Outside,
-                    );
-                }
-                if let Some(payload) = trash_resp.dnd_release_payload::<DragPayload>() {
-                    drop_to_trash = Some(payload.paths.clone());
-                }
-                if trash_resp.clicked() {
-                    open_trash = true;
-                }
-                let can_empty_trash = self.trash_count > 0;
-                trash_resp.context_menu(|ui| {
-                    ui.set_min_width(216.0);
-                    ui.set_max_width(250.0);
-                    if dolphin_menu_row(ui, Some(UiIcon::OpenFile), "Open Trash", "", true, false, &pal) {
+                // Trash Browser entry inside PLACES (collapses cleanly with PLACES!)
+                if self.prefs.show_trash_sidebar {
+                    let trash_label = if self.trash_count > 0 {
+                        format!("Trash ({})", self.trash_count)
+                    } else {
+                        "Trash".to_owned()
+                    };
+                    let trash_resp = sidebar_nav_row(ui, in_trash, &trash_label, Some(UiIcon::Trash), 0.0, &pal)
+                        .on_hover_text("Browse Trash — drag files here to trash them");
+                    if trash_resp.dnd_hover_payload::<DragPayload>().is_some() {
+                        ui.painter().rect_stroke(
+                            trash_resp.rect.expand(1.5),
+                            6.0,
+                            egui::Stroke::new(1.5, pal.danger),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    if let Some(payload) = trash_resp.dnd_release_payload::<DragPayload>() {
+                        drop_to_trash = Some(payload.paths.clone());
+                    }
+                    if trash_resp.clicked() {
                         open_trash = true;
-                        ui.close();
                     }
-                    ui.separator();
-                    if dolphin_menu_row(ui, Some(UiIcon::Trash), "Empty Trash", "", can_empty_trash, true, &pal) {
-                        ask_empty_trash = true;
-                        ui.close();
-                    }
-                });
+                    let can_empty_trash = self.trash_count > 0;
+                    trash_resp.context_menu(|ui| {
+                        ui.set_min_width(216.0);
+                        ui.set_max_width(250.0);
+                        if dolphin_menu_row(ui, Some(UiIcon::OpenFile), "Open Trash", "", true, false, &pal) {
+                            open_trash = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if dolphin_menu_row(ui, Some(UiIcon::Trash), "Empty Trash", "", can_empty_trash, true, &pal) {
+                            ask_empty_trash = true;
+                            ui.close();
+                        }
+                    });
+                }
             }
 
             // (Bookmarks are now unified inside customizable Dolphin-style PLACES above!)
@@ -11343,23 +11467,24 @@ impl RustFmApp {
                 }
             }
 
-            // Collapsible RECENT FILES (powered by FreeDesktop recently-used.xbel, lazy-loaded!)
+            // Collapsible RECENT FILES (powered by FreeDesktop recently-used.xbel, lazy-loaded & persisted!)
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if sidebar_section_header(
                     ui,
-                    self.show_recent_files_sidebar,
+                    self.prefs.show_recent_files_sidebar,
                     "RECENT FILES",
                     &pal,
                 )
                 .clicked()
                 {
-                    self.show_recent_files_sidebar = !self.show_recent_files_sidebar;
-                    if self.show_recent_files_sidebar && !self.recent_files_loaded {
+                    self.prefs.show_recent_files_sidebar = !self.prefs.show_recent_files_sidebar;
+                    sidebar_toggled = true;
+                    if self.prefs.show_recent_files_sidebar && !self.recent_files_loaded {
                         refresh_recent_files = true;
                     }
                 }
-                if self.show_recent_files_sidebar {
+                if self.prefs.show_recent_files_sidebar {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if compact_icon_button(ui, UiIcon::Refresh, pal.text_primary, &pal)
                             .on_hover_text("Refresh recent files")
@@ -11370,7 +11495,10 @@ impl RustFmApp {
                     });
                 }
             });
-            if self.show_recent_files_sidebar {
+            if self.prefs.show_recent_files_sidebar && !self.recent_files_loaded {
+                refresh_recent_files = true;
+            }
+            if self.prefs.show_recent_files_sidebar {
                 ui.add_space(2.0);
                 if self.recent_files_cache.is_empty() {
                     ui.label(
@@ -12235,6 +12363,7 @@ impl RustFmApp {
                     open_connect_server = true;
                 }
             }
+            } // end Places mode
         });
 
         if sidebar_toggled {
@@ -22380,27 +22509,45 @@ impl RustFmApp {
                                                 SettingsTab::Sidebar => {
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Sidebar Sections").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Sidebar Mode & Sections").font(theme::semibold_font(13.5)));
                                                         ui.add_space(4.0);
-                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_places_sidebar, "Show Places", None, &pal) {
+                                                        if m3_setting_switch_row(
+                                                            ui,
+                                                            &mut self.prefs.show_folders_panel,
+                                                            "Folders Tree Panel (F7)",
+                                                            Some("Switch sidebar between Places and hierarchical Folders tree"),
+                                                            &pal,
+                                                        ) {
+                                                            if self.prefs.show_folders_panel {
+                                                                self.folders_section_expanded = true;
+                                                                let dir = self.tab().current_dir.clone();
+                                                                self.folder_tree.set_show_hidden(self.show_hidden);
+                                                                self.folder_tree.expand_to_path(&dir);
+                                                            }
                                                             prefs_dirty = true;
                                                         }
-                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_trash_sidebar, "Show Trash", None, &pal) {
+                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_places_sidebar, "Expand Places section", None, &pal) {
                                                             prefs_dirty = true;
                                                         }
-                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_tags_sidebar, "Show Tags", None, &pal) {
+                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_trash_sidebar, "Show Trash in Places", None, &pal) {
                                                             prefs_dirty = true;
                                                         }
-                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_smart_searches_sidebar, "Show Smart Searches", None, &pal) {
+                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_tags_sidebar, "Expand Tags", None, &pal) {
                                                             prefs_dirty = true;
                                                         }
-                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_recent_sidebar, "Show Recent Folders", None, &pal) {
+                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_smart_searches_sidebar, "Expand Smart Searches", None, &pal) {
                                                             prefs_dirty = true;
                                                         }
-                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_drives_sidebar, "Show Drives", None, &pal) {
+                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_recent_sidebar, "Expand Recent Folders", None, &pal) {
                                                             prefs_dirty = true;
                                                         }
-                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_network_sidebar, "Show Network / Remote", None, &pal) {
+                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_recent_files_sidebar, "Expand Recent Files", None, &pal) {
+                                                            prefs_dirty = true;
+                                                        }
+                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_drives_sidebar, "Expand Drives", None, &pal) {
+                                                            prefs_dirty = true;
+                                                        }
+                                                        if m3_setting_switch_row(ui, &mut self.prefs.show_network_sidebar, "Expand Network / Remote", None, &pal) {
                                                             prefs_dirty = true;
                                                         }
                                                     });
@@ -22436,7 +22583,7 @@ impl RustFmApp {
                                                             ("search", "Recursive & Content Search"),
                                                             ("actions", "Custom Actions"),
                                                             ("cmd_drawer", "Quick Command Drawer"),
-                                                            ("terminal", "Open Terminal Here"),
+                                                            ("terminal", "Embedded Terminal Panel"),
                                                             ("theme", "Theme Switcher"),
                                                         ];
                                                         for (key, label) in toolbar_items {
@@ -27002,6 +27149,13 @@ impl RustFmApp {
                     self.toggle_terminal_panel();
                 }
             }
+            theme::m3_chip(
+                ui,
+                "Command Drawer",
+                pal.primary_container,
+                pal.on_primary_container,
+            );
+            ui.separator();
             ui.label(
                 egui::RichText::new(format!("{dir_label}$"))
                     .monospace()
@@ -29069,7 +29223,7 @@ mod tests {
             },
             places_path: None,
             folder_tree,
-            show_recent_files_sidebar: false,
+            folders_section_expanded: true,
             recent_files_cache: Vec::new(),
             recent_files_loaded: false,
             shortcut_store: ShortcutStore::default(),
@@ -30574,8 +30728,12 @@ mod tests {
                     "Obsolete Show Bookmarks toggle must be retired from Settings -> Sidebar"
                 );
                 assert!(
-                    find_text_center_in_shapes(&shapes, "Show Places").is_some(),
-                    "Show Places must remain visible in Settings -> Sidebar"
+                    find_text_center_in_shapes(&shapes, "Expand Places section").is_some(),
+                    "Expand Places section must remain visible in Settings -> Sidebar"
+                );
+                assert!(
+                    find_text_center_in_shapes(&shapes, "Folders Tree Panel (F7)").is_some(),
+                    "Folders Tree Panel (F7) must be visible in Settings -> Sidebar"
                 );
             }
         }
@@ -36792,7 +36950,9 @@ mod tests {
             "Folders Tree must auto-expand to navigated directory"
         );
 
-        // 2. Places hide / show hidden / EditPlace
+        // 2. Places hide / show hidden / EditPlace (switch back from Folders mode to Places mode)
+        send_key_frame(&ctx, &mut app, egui::Key::F7, egui::Modifiers::NONE, w, h);
+        assert!(!app.prefs.show_folders_panel, "Second F7 must switch back to Places mode");
         app.places_store.items = vec![PlaceItem {
             label: "Docs".to_owned(),
             path: canon_sub.clone(),
@@ -37611,6 +37771,151 @@ mod tests {
         let new_idx = app.tabs.len() - 1;
         app.close_tab(new_idx);
         app.clear_preview();
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sidebar_places_folders_switcher_collapse_and_no_orphaned_trash() {
+        let root = make_app_test_dir("sidebar-places-folders-switcher");
+        let sub = root.join("SubFolder");
+        fs::create_dir(&sub).unwrap();
+        let prefs_file = root.join("prefs.ini");
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut app = new_headless_app(&ctx, root.clone());
+        app.prefs_path = Some(prefs_file.clone());
+        app.prefs.show_folders_panel = false;
+        app.prefs.show_places_sidebar = true;
+        app.prefs.show_trash_sidebar = true;
+
+        // 1. Default Places mode shows PLACES + Trash and does NOT show FOLDERS
+        let shapes = run_frame_shapes(&ctx, &mut app, 1280.0, 800.0);
+        assert!(shapes_contain_substring(&shapes, "Places"));
+        assert!(shapes_contain_substring(&shapes, "Folders"));
+        assert!(shapes_contain_substring(&shapes, "▾ PLACES"));
+        assert!(shapes_contain_substring(&shapes, "Trash"));
+        assert!(!shapes_contain_substring(&shapes, "▾ FOLDERS"));
+
+        // 2. Collapsing ▾ PLACES hides Trash cleanly (no orphaned Trash row!)
+        click_button_by_label(&ctx, &mut app, "▾ PLACES", 1280.0, 800.0);
+        assert!(!app.prefs.show_places_sidebar);
+        let shapes = run_frame_shapes(&ctx, &mut app, 1280.0, 800.0);
+        assert!(shapes_contain_substring(&shapes, "▸ PLACES"));
+        assert!(
+            !shapes_contain_substring(&shapes, "Trash"),
+            "Trash must collapse inside PLACES and never appear orphaned under ▸ PLACES"
+        );
+
+        // 3. Clicking "Folders" segment switches to Folders mode (renders ONLY FOLDERS tree)
+        click_button_by_label(&ctx, &mut app, "Folders", 1280.0, 800.0);
+        assert!(app.prefs.show_folders_panel);
+        assert!(app.folders_section_expanded);
+        let shapes = run_frame_shapes(&ctx, &mut app, 1280.0, 800.0);
+        assert!(shapes_contain_substring(&shapes, "▾ FOLDERS"));
+        assert!(
+            !shapes_contain_substring(&shapes, "▸ PLACES")
+                && !shapes_contain_substring(&shapes, "▾ PLACES"),
+            "Folders mode must render only FOLDERS tree without PLACES"
+        );
+
+        // 4. Clicking ▾ FOLDERS collapses in-place to ▸ FOLDERS WITHOUT switching back to Places!
+        click_button_by_label(&ctx, &mut app, "▾ FOLDERS", 1280.0, 800.0);
+        assert!(
+            app.prefs.show_folders_panel,
+            "Clicking ▾ FOLDERS must stay in Folders mode"
+        );
+        assert!(
+            !app.folders_section_expanded,
+            "Clicking ▾ FOLDERS must collapse FOLDERS section in-place"
+        );
+        let shapes = run_frame_shapes(&ctx, &mut app, 1280.0, 800.0);
+        assert!(shapes_contain_substring(&shapes, "▸ FOLDERS"));
+        assert!(!shapes_contain_substring(&shapes, "PLACES"));
+
+        // Clicking ▸ FOLDERS expands it again in-place
+        click_button_by_label(&ctx, &mut app, "▸ FOLDERS", 1280.0, 800.0);
+        assert!(app.prefs.show_folders_panel);
+        assert!(app.folders_section_expanded);
+
+        // 5. Clicking "Places" segment switches back to Places mode cleanly
+        click_button_by_label(&ctx, &mut app, "Places", 1280.0, 800.0);
+        assert!(!app.prefs.show_folders_panel);
+        let reloaded = FmPrefs::load_from(&prefs_file);
+        assert!(!reloaded.show_folders_panel);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overflow_filter_bar_toggle_tab_padding_click_cmd_drawer_chip_and_recent_files_prefs() {
+        let root = make_app_test_dir("ui-polish-controls");
+        let sub = root.join("AlphaDir");
+        fs::create_dir(&sub).unwrap();
+        let prefs_file = root.join("prefs.ini");
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut app = new_headless_app(&ctx, root.clone());
+        app.prefs_path = Some(prefs_file.clone());
+
+        // 1. Overflow ⋮ Filter Bar toggles open AND close cleanly
+        run_frame(&ctx, &mut app, 1280.0, 720.0);
+        run_frame(&ctx, &mut app, 1280.0, 720.0);
+        let more_rect: egui::Rect = ctx
+            .data(|d| d.get_temp(egui::Id::unique("test_overflow_btn_rect")))
+            .expect("overflow button rect");
+        assert!(!app.tab().filter_bar_open);
+        click_pos(&ctx, &mut app, more_rect.center(), 1280.0, 720.0);
+        click_button_by_label(&ctx, &mut app, "Filter Bar", 1280.0, 720.0);
+        assert!(app.tab().filter_bar_open, "Overflow Filter Bar must open filter bar");
+
+        // Re-open Overflow ⋮ and click Filter Bar again to close it
+        click_pos(&ctx, &mut app, more_rect.center(), 1280.0, 720.0);
+        click_button_by_label(&ctx, &mut app, "Filter Bar", 1280.0, 720.0);
+        assert!(
+            !app.tab().filter_bar_open,
+            "Overflow Filter Bar must toggle filter bar closed when already open"
+        );
+
+        // 2. Tab pill left frame padding responds to left-click tab switch
+        app.open_new_tab(sub.clone());
+        app.active_tab = 0;
+        run_frame(&ctx, &mut app, 1280.0, 720.0);
+        let tab1_rect: egui::Rect = ctx
+            .data(|d| d.get_temp(egui::Id::unique(("test_tab_pill_rect", 1usize))))
+            .expect("tab 1 pill rect");
+        let left_pad_pos = egui::pos2(tab1_rect.left() + 4.0, tab1_rect.center().y);
+        click_pos(&ctx, &mut app, left_pad_pos, 1280.0, 720.0);
+        assert_eq!(
+            app.active_tab, 1,
+            "Clicking left frame padding of tab pill must switch to that tab"
+        );
+
+        // 3. Command Drawer renders symmetric [Terminal] + [Command Drawer] chip
+        app.show_cmd_drawer = true;
+        let shapes = run_frame_shapes(&ctx, &mut app, 1280.0, 720.0);
+        assert!(shapes_contain_substring(&shapes, "Terminal"));
+        assert!(shapes_contain_substring(&shapes, "Command Drawer"));
+        app.show_cmd_drawer = false;
+
+        // 4. show_recent_files_sidebar persists in FmPrefs INI round-trip
+        assert!(!app.prefs.show_recent_files_sidebar);
+        app.prefs.show_recent_files_sidebar = true;
+        app.save_prefs();
+        let reloaded = FmPrefs::load_from(&prefs_file);
+        assert!(
+            reloaded.show_recent_files_sidebar,
+            "show_recent_files_sidebar=true must round-trip through prefs.ini"
+        );
+        app.prefs.show_recent_files_sidebar = false;
+        app.save_prefs();
+        let reloaded2 = FmPrefs::load_from(&prefs_file);
+        assert!(
+            !reloaded2.show_recent_files_sidebar,
+            "show_recent_files_sidebar=false must round-trip through prefs.ini"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
