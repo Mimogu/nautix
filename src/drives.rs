@@ -219,7 +219,7 @@ impl DriveWorker {
         };
 
         thread::Builder::new()
-            .name("rust-fm-drives".to_owned())
+            .name("nautix-drives".to_owned())
             .spawn(move || {
                 let mut udisks = pollster::block_on(connect_udisks());
 
@@ -3742,7 +3742,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-blocker-test-{}-{nanos}",
+            "nautix-blocker-test-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3799,7 +3799,7 @@ Volume(2): iPhone 15
             .unwrap_or_default()
             .as_nanos();
         let mock_gvfs = std::env::temp_dir().join(format!(
-            "rust-fm-gvfs-phone-test-{}-{nanos}",
+            "nautix-gvfs-phone-test-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&mock_gvfs).unwrap();
@@ -3853,7 +3853,7 @@ Volume(2): iPhone 15
             .as_nanos();
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-drives-{tag}-{}-{nanos}-{n}",
+            "nautix-drives-{tag}-{}-{nanos}-{n}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();

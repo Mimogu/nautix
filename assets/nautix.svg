@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Nautix File Manager">
+  <defs>
+    <linearGradient id="tabGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="100%" stop-color="#0F1D3A"/>
+    </linearGradient>
+    <linearGradient id="bodyGrad" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="55%" stop-color="#1448C4"/>
+      <stop offset="100%" stop-color="#0D2357"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7AAEFF" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#7AAEFF" stop-opacity="0.15"/>
+    </linearGradient>
+    <linearGradient id="needleNorth" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#E2EEFF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="needleSouth" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7AAEFF"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Back folder shell & geometric tab -->
+  <path d="M16 30 C16 23.4 21.4 18 28 18 L51.5 18 C55.2 18 58.6 19.8 60.8 22.8 L66.5 30.5 L100 30.5 C106.6 30.5 112 35.9 112 42.5 L112 96 C112 102.6 106.6 108 100 108 L28 108 C21.4 108 16 102.6 16 96 Z" fill="url(#tabGrad)"/>
+
+  <!-- Subtle luminous sheet divider -->
+  <rect x="24" y="34" width="80" height="10" rx="5" fill="#7AAEFF" fill-opacity="0.32"/>
+
+  <!-- Front folder body -->
+  <rect x="12" y="38" width="104" height="72" rx="14" fill="url(#bodyGrad)"/>
+  <rect x="13" y="39" width="102" height="70" rx="13" fill="none" stroke="url(#rimGrad)" stroke-width="2"/>
+
+  <!-- Compass outer ring -->
+  <circle cx="64" cy="74" r="24" fill="#0B1220" fill-opacity="0.32" stroke="#7AAEFF" stroke-width="2.5"/>
+
+  <!-- Cardinal tick marks -->
+  <g stroke="#DCEBFF" stroke-width="2" stroke-linecap="round" opacity="0.75">
+    <line x1="64" y1="53.5" x2="64" y2="57.5"/>
+    <line x1="64" y1="90.5" x2="64" y2="94.5"/>
+    <line x1="43.5" y1="74" x2="47.5" y2="74"/>
+    <line x1="80.5" y1="74" x2="84.5" y2="74"/>
+  </g>
+
+  <!-- Nautical compass needle (NE / SW diagonal) -->
+  <polygon points="78.5,59.5 68.5,78.5 59.5,69.5" fill="url(#needleNorth)"/>
+  <polygon points="49.5,88.5 59.5,69.5 68.5,78.5" fill="url(#needleSouth)"/>
+
+  <!-- Center pivot -->
+  <circle cx="64" cy="74" r="4" fill="#0B1220" stroke="#FFFFFF" stroke-width="2"/>
+</svg>

@@ -588,11 +588,11 @@ where
             continue;
         }
         let parent = src.parent().unwrap_or_else(|| Path::new("."));
-        let mut temp = parent.join(format!(".rust-fm-bulkrename-{pid}-{i}"));
+        let mut temp = parent.join(format!(".nautix-bulkrename-{pid}-{i}"));
         let mut salt = 0u32;
         while temp.exists() || fs::symlink_metadata(&temp).is_ok() {
             salt += 1;
-            temp = parent.join(format!(".rust-fm-bulkrename-{pid}-{i}-{salt}"));
+            temp = parent.join(format!(".nautix-bulkrename-{pid}-{i}-{salt}"));
         }
         if let Err(e) = rename_fn(src, &temp) {
             let mut rollback_errors = Vec::new();
@@ -685,7 +685,7 @@ mod tests {
             .as_nanos();
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir()
-            .join(format!("rust-fm-bulk-test-{label}-{nanos}-{n}"));
+            .join(format!("nautix-bulk-test-{label}-{nanos}-{n}"));
         fs::create_dir_all(&p).unwrap();
         p
     }

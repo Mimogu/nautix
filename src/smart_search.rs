@@ -31,7 +31,7 @@ pub struct SmartSearchStore {
 
 impl SmartSearchStore {
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|dir| dir.join("rust-fm").join("smart_searches.ini"))
+        crate::fs_ops::app_config_dir().map(|dir| dir.join("smart_searches.ini"))
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -110,7 +110,7 @@ impl SmartSearchStore {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        let mut out = String::from("# rust-fm smart saved searches\n\n");
+        let mut out = String::from("# nautix smart saved searches\n\n");
         for (idx, rule) in self.items.iter().enumerate() {
             let id = sanitize_id(&rule.id, idx);
             out.push('[');
@@ -507,7 +507,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("rust_fm_smart_search_{prefix}_{nanos}"));
+        let dir = std::env::temp_dir().join(format!("nautix_smart_search_{prefix}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

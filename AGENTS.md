@@ -1,4 +1,4 @@
-# Rust-FM development
+# Nautix development
 
 Read [the roadmap](ROADMAP.md) and the relevant rows of [the behavior audit](docs/FEATURE_MATRIX.md) before changing the app. Check `git status --short` first: the working tree may include work not in HEAD, including whole modules. Preserve it. Do not install a binary, publish or commit without authorization.
 

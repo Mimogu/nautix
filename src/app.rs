@@ -50,6 +50,7 @@ use crate::remote::{
 };
 use crate::shortcuts::{KeyChord, ShortcutAction, ShortcutConflict, ShortcutStore};
 use crate::smart_search::{self, SmartSearch, SmartSearchStore};
+use crate::sys_caps::{self, SystemCapabilities};
 use crate::tags::{TagColor, TagDef, TagStore};
 use crate::templates;
 use crate::terminal_panel::{TermColor, TerminalPanel};
@@ -914,6 +915,7 @@ enum SettingsTab {
     Toolbar,
     Shortcuts,
     Advanced,
+    System,
 }
 
 #[derive(Clone)]
@@ -983,6 +985,18 @@ enum PropertiesTab {
     Checksums,
 }
 
+struct PropertiesProbeResult {
+    ext_info: Option<ExtendedFileInfo>,
+    video_meta: Option<VideoMeta>,
+    audio_meta: Option<AudioMeta>,
+    image_meta: Option<ImageMeta>,
+    pdf_pages: Option<usize>,
+    archive_entries: Option<usize>,
+    mime_type: Option<String>,
+    default_app: Option<String>,
+    cover_image: Option<egui::ColorImage>,
+}
+
 #[allow(clippy::large_enum_variant)]
 enum FloatingKind {
     BulkRename {
@@ -1006,6 +1020,9 @@ enum FloatingKind {
         archive_entries: Option<usize>,
         mime_type: Option<String>,
         default_app: Option<String>,
+        default_app_user_set: bool,
+        probe_rx: Option<Receiver<PropertiesProbeResult>>,
+        probing: bool,
         sha256: Sha256State,
         verify_hash: String,
         cover_tex: Option<egui::TextureHandle>,
@@ -1428,7 +1445,7 @@ struct FolderSizeEntry {
     unreadable: usize,
 }
 
-pub struct RustFmApp {
+pub struct NautixApp {
     egui_ctx: egui::Context,
     tabs: Vec<TabState>,
     active_tab: usize,
@@ -1449,6 +1466,7 @@ pub struct RustFmApp {
     size_col_w: f32,
     mod_col_w: f32,
     perms_col_w: f32,
+    zoom_percent: u16,
     thumb_size: f32,
     show_hidden: bool,
     show_preview: bool,
@@ -1568,6 +1586,14 @@ pub struct RustFmApp {
     next_search_gen: u64,
     sans_fonts: Vec<theme::FontOption>,
     mono_fonts: Vec<theme::FontOption>,
+    sys_caps: Arc<SystemCapabilities>,
+    caps_rx: Option<Receiver<Arc<SystemCapabilities>>>,
+    caps_scanning: bool,
+    mime_apps_cache: HashMap<String, Vec<DesktopApp>>,
+    mime_apps_pending: HashSet<String>,
+    mime_apps_tx: Sender<(String, Vec<DesktopApp>)>,
+    mime_apps_rx: Receiver<(String, Vec<DesktopApp>)>,
+    custom_terminal_custom_mode: bool,
 
     preview_worker: PreviewWorker,
     preview_gen: u64,
@@ -1596,13 +1622,18 @@ pub struct RustFmApp {
     prefs_path: Option<PathBuf>,
 }
 
-impl RustFmApp {
+impl NautixApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         explicit_start_dir: Option<PathBuf>,
         fallback_dir: PathBuf,
         startup_remote_uri: Option<String>,
     ) -> Self {
+        if let Err(err) = fs_ops::migrate_legacy_config_if_needed() {
+            eprintln!("nautix: legacy config migration warning: {err}");
+        }
+        let sys_caps = Arc::new(SystemCapabilities::detect_fast());
+        sys_caps::update_global(Arc::clone(&sys_caps));
         let prefs_path = FmPrefs::default_path();
         let prefs = prefs_path
             .as_deref()
@@ -1614,15 +1645,32 @@ impl RustFmApp {
             .map(fs_ops::load_folder_view_props)
             .unwrap_or_default();
         let theme_id = ThemeId::from_key(&prefs.theme);
-        let (sans_fonts, mono_fonts) = theme::discover_system_fonts();
-        if prefs.ui_font == "auto" && prefs.mono_font == "auto" {
-            theme::install_fonts(&cc.egui_ctx);
-        } else {
-            theme::install_fonts_with_choice(&cc.egui_ctx, &prefs.ui_font, &prefs.mono_font);
-        }
+        let (sans_fonts, mono_fonts) = theme::discover_system_fonts_from_caps(&sys_caps.fonts);
+        theme::install_fonts_with_caps(
+            &cc.egui_ctx,
+            &prefs.ui_font,
+            &prefs.mono_font,
+            &sys_caps.fonts,
+        );
         theme::apply_theme_scaled(&cc.egui_ctx, theme_id, prefs.font_scale);
+        let init_pal = theme::palette(theme_id);
+        thumbs::set_folder_theme_color(init_pal.folder_color);
         thumbs::set_folder_previews_enabled(prefs.folder_previews);
         thumbs::set_max_thumb_image_bytes(prefs.max_thumb_image_mb.saturating_mul(1024 * 1024));
+
+        let (caps_tx, caps_rx) = mpsc::channel();
+        {
+            let ctx_caps = cc.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("nautix-sys-caps".to_owned())
+                .spawn(move || {
+                    let full = Arc::new(SystemCapabilities::detect());
+                    sys_caps::update_global(Arc::clone(&full));
+                    let _ = caps_tx.send(full);
+                    ctx_caps.request_repaint();
+                });
+        }
+        let (mime_apps_tx, mime_apps_rx) = mpsc::channel();
 
         let places_path = PlacesStore::default_places_path();
         let places_store = places_path
@@ -1676,7 +1724,7 @@ impl RustFmApp {
             .as_deref()
             .filter(|p| p.exists())
             .map(custom_actions::load_actions_from)
-            .unwrap_or_else(custom_actions::default_starter_actions);
+            .unwrap_or_else(|| custom_actions::default_starter_actions_for(&sys_caps));
         let watcher = FolderWatcher::new(ctx.clone());
 
         // Session restore / startup location
@@ -1737,13 +1785,14 @@ impl RustFmApp {
         let sort_col = SortColumn::from_key(&prefs.sort_col);
         let sort_order = SortOrder::from_key(&prefs.sort_order);
         let default_view_mode = ViewMode::from_key(&prefs.view_mode);
+        let global_zoom = ((prefs.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
         let default_view_props = FolderViewProps {
             view_mode: Some(default_view_mode.key().to_owned()),
             sort_col: Some(sort_col.key().to_owned()),
             sort_order: Some(sort_order.key().to_owned()),
             show_hidden: Some(prefs.show_hidden),
             group_by: Some(prefs.group_by.clone()),
-            zoom_percent: Some(((prefs.zoom_percent.clamp(50, 200) + 5) / 10) * 10),
+            zoom_percent: Some(global_zoom),
             dirs_first: Some(prefs.dirs_first),
             sort_hidden_last: Some(prefs.sort_hidden_last),
         };
@@ -1774,12 +1823,10 @@ impl RustFmApp {
         let mod_col_w = prefs.mod_col_w.clamp(90.0, 260.0);
         let perms_col_w = prefs.perms_col_w.clamp(64.0, 180.0);
         let mut prefs = prefs;
+        prefs.zoom_percent = global_zoom;
         if let Some(ref ip) = initial_props {
             if let Some(gb) = ip.group_by.as_deref() {
                 prefs.group_by = gb.to_owned();
-            }
-            if let Some(zp) = ip.zoom_percent {
-                prefs.zoom_percent = ((zp.clamp(50, 200) + 5) / 10) * 10;
             }
             if let Some(df) = ip.dirs_first {
                 prefs.dirs_first = df;
@@ -1788,8 +1835,25 @@ impl RustFmApp {
                 prefs.sort_hidden_last = shl;
             }
         }
-        let zoom_percent = ((prefs.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
+        let zoom_percent = if prefs.per_folder_zoom {
+            folder_views
+                .get(&tabs[active_tab].current_dir)
+                .and_then(|p| p.zoom_percent)
+                .map(|zp| ((zp.clamp(50, 200) + 5) / 10) * 10)
+                .unwrap_or(global_zoom)
+        } else {
+            global_zoom
+        };
         let thumb_size = (112.0 * zoom_percent as f32 / 100.0).round().clamp(56.0, 224.0);
+        let custom_terminal_custom_mode = {
+            let eff = effective_terminal_override(&prefs.custom_terminal);
+            !eff.is_empty()
+                && !sys_caps
+                    .terminals
+                    .installed
+                    .iter()
+                    .any(|t| t.bin == eff)
+        };
         let show_hidden = initial_props
             .as_ref()
             .and_then(|p| p.show_hidden)
@@ -1820,6 +1884,7 @@ impl RustFmApp {
             size_col_w,
             mod_col_w,
             perms_col_w,
+            zoom_percent,
             thumb_size,
             show_hidden,
             show_preview,
@@ -1938,6 +2003,14 @@ impl RustFmApp {
             next_search_gen: 1,
             sans_fonts,
             mono_fonts,
+            sys_caps,
+            caps_rx: Some(caps_rx),
+            caps_scanning: true,
+            mime_apps_cache: HashMap::new(),
+            mime_apps_pending: HashSet::new(),
+            mime_apps_tx,
+            mime_apps_rx,
+            custom_terminal_custom_mode,
             preview_worker,
             preview_gen: 0,
             preview_path: None,
@@ -2449,22 +2522,37 @@ impl RustFmApp {
     }
 
     fn zoom_scale(&self) -> f32 {
-        self.prefs.zoom_percent.clamp(50, 200) as f32 / 100.0
+        self.zoom_percent.clamp(50, 200) as f32 / 100.0
     }
 
     fn set_zoom_percent(&mut self, pct: u16) {
         let snapped = ((pct.clamp(50, 200) + 5) / 10) * 10;
-        self.prefs.zoom_percent = snapped;
+        self.zoom_percent = snapped;
         self.thumb_size = (112.0 * snapped as f32 / 100.0)
             .round()
             .clamp(56.0, 224.0);
-        self.record_current_folder_view_props();
-        self.save_prefs();
+        if self.prefs.per_folder_zoom {
+            if !self.tab().in_trash {
+                let dir = self.tab().current_dir.clone();
+                if self.prefs.remember_folder_views {
+                    let props = self.current_view_props();
+                    self.folder_views.insert(dir, props);
+                } else {
+                    let entry = self.folder_views.entry(dir).or_default();
+                    entry.zoom_percent = Some(snapped);
+                }
+                self.save_folder_views();
+            }
+        } else {
+            self.prefs.zoom_percent = snapped;
+            self.default_view_props.zoom_percent = Some(snapped);
+            self.save_prefs();
+        }
         self.status_msg = format!("Zoom: {snapped}%");
     }
 
     fn step_zoom(&mut self, delta_pct: i32) {
-        let cur = self.prefs.zoom_percent as i32;
+        let cur = self.zoom_percent as i32;
         let next = (cur + delta_pct).clamp(50, 200) as u16;
         self.set_zoom_percent(next);
     }
@@ -2475,7 +2563,8 @@ impl RustFmApp {
             "comfortable" => 36.0,
             _ => 30.0,
         };
-        (base * self.zoom_scale()).round().clamp(20.0, 56.0)
+        let font_boost = theme::sanitize_font_scale(self.prefs.font_scale).max(1.0);
+        (base * self.zoom_scale() * font_boost).round().clamp(20.0, 68.0)
     }
 
     fn reset_settings_to_defaults(&mut self, ctx: &egui::Context) {
@@ -2483,7 +2572,8 @@ impl RustFmApp {
         self.theme = ThemeId::from_key(&def.theme);
         self.view_mode = ViewMode::from_key(&def.view_mode);
         self.default_view_mode = self.view_mode;
-        self.thumb_size = (112.0 * def.zoom_percent as f32 / 100.0)
+        self.zoom_percent = ((def.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
+        self.thumb_size = (112.0 * self.zoom_percent as f32 / 100.0)
             .round()
             .clamp(56.0, 224.0);
         self.show_hidden = def.show_hidden;
@@ -2501,14 +2591,22 @@ impl RustFmApp {
         self.mod_col_w = def.mod_col_w;
         self.perms_col_w = def.perms_col_w;
         self.prefs = def;
+        self.custom_terminal_custom_mode = false;
         self.sync_default_view_props_from_prefs();
+        let pal = theme::palette(self.theme);
+        thumbs::set_folder_theme_color(pal.folder_color);
         thumbs::set_folder_previews_enabled(self.prefs.folder_previews);
         thumbs::set_max_thumb_image_bytes(self.prefs.max_thumb_image_mb.saturating_mul(1024 * 1024));
         self.thumb_worker.clear_pending();
         self.thumbs.clear();
         self.preview_path = None;
         self.preview_modified = None;
-        theme::install_fonts_with_choice(ctx, &self.prefs.ui_font, &self.prefs.mono_font);
+        theme::install_fonts_with_caps(
+            ctx,
+            &self.prefs.ui_font,
+            &self.prefs.mono_font,
+            &self.sys_caps.fonts,
+        );
         theme::apply_theme_scaled(ctx, self.theme, self.prefs.font_scale);
         self.reload_all_panes();
         self.sync_preview_to_selection();
@@ -2531,7 +2629,11 @@ impl RustFmApp {
             sort_order: Some(self.sort_order.key().to_owned()),
             show_hidden: Some(self.show_hidden),
             group_by: Some(self.prefs.group_by.clone()),
-            zoom_percent: Some(((self.prefs.zoom_percent.clamp(50, 200) + 5) / 10) * 10),
+            zoom_percent: if self.prefs.per_folder_zoom {
+                Some(((self.zoom_percent.clamp(50, 200) + 5) / 10) * 10)
+            } else {
+                None
+            },
             dirs_first: Some(self.prefs.dirs_first),
             sort_hidden_last: Some(self.prefs.sort_hidden_last),
         }
@@ -2560,7 +2662,7 @@ impl RustFmApp {
     }
 
     fn open_adjust_view_style_modal(&mut self) {
-        let zoom_percent = ((self.prefs.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
+        let zoom_percent = ((self.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
         self.push_modal(Modal::AdjustViewStyle {
             view_mode: self.view_mode,
             sort_col: self.sort_col,
@@ -2594,7 +2696,11 @@ impl RustFmApp {
         }
         if let Some(zp) = props.zoom_percent {
             let snapped = ((zp.clamp(50, 200) + 5) / 10) * 10;
-            self.prefs.zoom_percent = snapped;
+            self.zoom_percent = snapped;
+            if matches!(scope, ViewStyleApplyScope::AllFoldersDefault) || !self.prefs.per_folder_zoom
+            {
+                self.prefs.zoom_percent = snapped;
+            }
             self.thumb_size = (112.0 * snapped as f32 / 100.0)
                 .round()
                 .clamp(56.0, 224.0);
@@ -2718,72 +2824,77 @@ impl RustFmApp {
     }
 
     fn apply_folder_view_for_active_dir(&mut self) {
-        if self.tab().in_trash || !self.prefs.remember_folder_views {
+        if self.tab().in_trash {
             return;
         }
         let dir = self.tab().current_dir.clone();
         let props = self.folder_views.get(&dir).cloned();
         let def = self.default_view_props.clone();
 
-        let next_vm = props
-            .as_ref()
-            .and_then(|p| p.view_mode.as_deref())
-            .or(def.view_mode.as_deref())
-            .map(ViewMode::from_key)
-            .unwrap_or(self.default_view_mode);
-        let next_sc = props
-            .as_ref()
-            .and_then(|p| p.sort_col.as_deref())
-            .or(def.sort_col.as_deref())
-            .map(SortColumn::from_key)
-            .unwrap_or(SortColumn::Name);
-        let next_so = props
-            .as_ref()
-            .and_then(|p| p.sort_order.as_deref())
-            .or(def.sort_order.as_deref())
-            .map(SortOrder::from_key)
-            .unwrap_or(SortOrder::Asc);
-        let next_hidden = props
-            .as_ref()
-            .and_then(|p| p.show_hidden)
-            .or(def.show_hidden)
-            .unwrap_or(self.prefs.show_hidden);
-        let next_gb = props
-            .as_ref()
-            .and_then(|p| p.group_by.as_deref())
-            .or(def.group_by.as_deref())
-            .unwrap_or("none")
-            .to_owned();
-        let next_zoom = props
-            .as_ref()
-            .and_then(|p| p.zoom_percent)
-            .or(def.zoom_percent)
-            .unwrap_or(100);
-        let next_dirs_first = props
-            .as_ref()
-            .and_then(|p| p.dirs_first)
-            .or(def.dirs_first)
-            .unwrap_or(true);
-        let next_hidden_last = props
-            .as_ref()
-            .and_then(|p| p.sort_hidden_last)
-            .or(def.sort_hidden_last)
-            .unwrap_or(false);
+        if self.prefs.remember_folder_views {
+            let next_vm = props
+                .as_ref()
+                .and_then(|p| p.view_mode.as_deref())
+                .or(def.view_mode.as_deref())
+                .map(ViewMode::from_key)
+                .unwrap_or(self.default_view_mode);
+            let next_sc = props
+                .as_ref()
+                .and_then(|p| p.sort_col.as_deref())
+                .or(def.sort_col.as_deref())
+                .map(SortColumn::from_key)
+                .unwrap_or(SortColumn::Name);
+            let next_so = props
+                .as_ref()
+                .and_then(|p| p.sort_order.as_deref())
+                .or(def.sort_order.as_deref())
+                .map(SortOrder::from_key)
+                .unwrap_or(SortOrder::Asc);
+            let next_hidden = props
+                .as_ref()
+                .and_then(|p| p.show_hidden)
+                .or(def.show_hidden)
+                .unwrap_or(self.prefs.show_hidden);
+            let next_gb = props
+                .as_ref()
+                .and_then(|p| p.group_by.as_deref())
+                .or(def.group_by.as_deref())
+                .unwrap_or("none")
+                .to_owned();
+            let next_dirs_first = props
+                .as_ref()
+                .and_then(|p| p.dirs_first)
+                .or(def.dirs_first)
+                .unwrap_or(true);
+            let next_hidden_last = props
+                .as_ref()
+                .and_then(|p| p.sort_hidden_last)
+                .or(def.sort_hidden_last)
+                .unwrap_or(false);
 
-        self.view_mode = next_vm;
-        self.sort_col = next_sc;
-        self.sort_order = next_so;
-        self.show_hidden = next_hidden;
-        self.folder_tree.set_show_hidden(next_hidden);
-        self.prefs.group_by = next_gb;
-        let snapped_zoom = ((next_zoom.clamp(50, 200) + 5) / 10) * 10;
-        self.prefs.zoom_percent = snapped_zoom;
-        self.thumb_size = (112.0 * snapped_zoom as f32 / 100.0)
-            .round()
-            .clamp(56.0, 224.0);
-        self.prefs.dirs_first = next_dirs_first;
-        self.prefs.sort_hidden_last = next_hidden_last;
-        self.tab_mut().cached_list_rows = None;
+            self.view_mode = next_vm;
+            self.sort_col = next_sc;
+            self.sort_order = next_so;
+            self.show_hidden = next_hidden;
+            self.folder_tree.set_show_hidden(next_hidden);
+            self.prefs.group_by = next_gb;
+            self.prefs.dirs_first = next_dirs_first;
+            self.prefs.sort_hidden_last = next_hidden_last;
+            self.tab_mut().cached_list_rows = None;
+        }
+
+        if self.prefs.per_folder_zoom {
+            let next_zoom = props
+                .as_ref()
+                .and_then(|p| p.zoom_percent)
+                .or(def.zoom_percent)
+                .unwrap_or(self.prefs.zoom_percent);
+            let snapped_zoom = ((next_zoom.clamp(50, 200) + 5) / 10) * 10;
+            self.zoom_percent = snapped_zoom;
+            self.thumb_size = (112.0 * snapped_zoom as f32 / 100.0)
+                .round()
+                .clamp(56.0, 224.0);
+        }
     }
 
     fn save_metadata(&mut self) {
@@ -4515,8 +4626,65 @@ impl RustFmApp {
         } else {
             theme::apply_theme_scaled(ctx, next, self.prefs.font_scale);
         }
+        let pal = theme::palette(next);
+        thumbs::set_folder_theme_color(pal.folder_color);
+        self.thumbs.retain(|p, _| !p.is_dir());
         self.save_prefs();
         self.status_msg = format!("Theme: {}", next.label());
+    }
+
+    fn start_sys_caps_rescan(&mut self, ctx: &egui::Context) {
+        if self.caps_scanning {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.caps_rx = Some(rx);
+        self.caps_scanning = true;
+        let _ = std::thread::Builder::new()
+            .name("nautix-sys-caps-rescan".to_owned())
+            .spawn(move || {
+                let fresh = sys_caps::refresh();
+                let _ = tx.send(fresh);
+                ctx_clone.request_repaint();
+            });
+    }
+
+    fn request_mime_apps_probe(&mut self, mime: String) {
+        if mime.is_empty()
+            || self.mime_apps_cache.contains_key(&mime)
+            || !self.mime_apps_pending.insert(mime.clone())
+        {
+            return;
+        }
+        let tx = self.mime_apps_tx.clone();
+        let ctx_clone = self.egui_ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("nautix-mime-apps".to_owned())
+            .spawn(move || {
+                let apps = open_with::discover_apps_for_mime(&mime);
+                let _ = tx.send((mime, apps));
+                ctx_clone.request_repaint();
+            });
+    }
+
+    fn refresh_open_properties_default_app(&mut self, mime: &str, desktop_id: &str) {
+        let friendly = friendly_default_app_name(mime, desktop_id);
+        for win in &mut self.floating_windows {
+            if let FloatingKind::Properties {
+                mime_type,
+                default_app,
+                default_app_user_set,
+                ..
+            } = &mut win.kind
+                && mime_type.as_deref() == Some(mime)
+            {
+                *default_app = Some(friendly.clone());
+                *default_app_user_set = true;
+            }
+        }
+        self.mime_apps_cache.remove(mime);
+        self.mime_apps_pending.remove(mime);
     }
 
     fn save_places(&mut self) {
@@ -4824,67 +4992,95 @@ impl RustFmApp {
         } else {
             None
         };
-        let ext_info = if is_gvfs {
-            None
-        } else {
-            fs_ops::inspect_extended_file_info(&entry.path)
-        };
-        let video_meta = if !is_gvfs && !entry.is_dir && is_thumbnailable_video(&entry.path) {
-            preview::probe_video_meta(&entry.path)
+        let initial_mime = if !entry.is_dir && !is_gvfs {
+            Some(open_with::detect_mime_type_from_extension(&entry.path))
         } else {
             None
-        };
-        let audio_meta = if !is_gvfs && !entry.is_dir && is_thumbnailable_audio(&entry.path) {
-            preview::probe_audio_meta(&entry.path)
-        } else {
-            None
-        };
-        let image_meta = if !is_gvfs
-            && !entry.is_dir
-            && is_thumbnailable_image(&entry.path)
-            && !is_thumbnailable_svg(&entry.path)
-        {
-            preview::probe_image_meta(&entry.path)
-        } else {
-            None
-        };
-        let pdf_pages = if !is_gvfs && !entry.is_dir && is_thumbnailable_pdf(&entry.path) {
-            preview::probe_pdf_page_count(&entry.path)
-        } else {
-            None
-        };
-        let archive_entries = if !is_gvfs && !entry.is_dir && archives::is_peekable_archive(&entry.path) {
-            archives::list_archive_contents(&entry.path, 5000)
-                .ok()
-                .map(|v| v.len())
-        } else {
-            None
-        };
-        let (mime_type, default_app) = if !entry.is_dir && !is_gvfs {
-            let m = open_with::detect_mime_type(&entry.path);
-            let d = open_with::current_default_app(&m)
-                .map(|id| friendly_default_app_name(&m, &id));
-            (Some(m), d)
-        } else {
-            (None, None)
         };
         let cover_tex = self.thumbs.get(&entry.path).and_then(|c| match &c.state {
             ThumbState::Ready(texture, _) => Some(texture.clone()),
             _ => None,
-        }).or_else(|| {
-            if !is_gvfs && !entry.is_dir && is_thumbnailable_audio(&entry.path) {
-                let img = thumbs::extract_audio_cover(&entry.path, 160)?;
-                let size = [img.width() as usize, img.height() as usize];
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                Some(self.egui_ctx.load_texture(
-                    format!("props_cover_{}", entry.path.display()),
-                    color_img,
-                    egui::TextureOptions::LINEAR,
-                ))
-            } else {
-                None
-            }
         });
+        let (probe_rx, probing) = if !is_gvfs {
+            let (tx, rx) = mpsc::channel();
+            let probe_path = entry.path.clone();
+            let probe_is_dir = entry.is_dir;
+            let need_cover = cover_tex.is_none() && !probe_is_dir && is_thumbnailable_audio(&probe_path);
+            let caps_for_probe = Arc::clone(&self.sys_caps);
+            let ctx_probe = self.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("nautix-props-probe".to_owned())
+                .spawn(move || {
+                    let ext_info = fs_ops::inspect_extended_file_info(&probe_path);
+                    let video_meta = if !probe_is_dir && is_thumbnailable_video(&probe_path) {
+                        preview::probe_video_meta(&probe_path)
+                    } else {
+                        None
+                    };
+                    let audio_meta = if !probe_is_dir && is_thumbnailable_audio(&probe_path) {
+                        preview::probe_audio_meta(&probe_path)
+                    } else {
+                        None
+                    };
+                    let image_meta = if !probe_is_dir
+                        && is_thumbnailable_image(&probe_path)
+                        && !is_thumbnailable_svg(&probe_path)
+                    {
+                        preview::probe_image_meta(&probe_path)
+                    } else {
+                        None
+                    };
+                    let pdf_pages = if !probe_is_dir && is_thumbnailable_pdf(&probe_path) {
+                        preview::probe_pdf_page_count(&probe_path)
+                    } else {
+                        None
+                    };
+                    let archive_entries = if !probe_is_dir
+                        && archives::can_peek_with(&probe_path, &caps_for_probe.archives)
+                    {
+                        archives::list_archive_contents_with_caps(
+                            &probe_path,
+                            5000,
+                            &caps_for_probe.archives,
+                        )
+                        .ok()
+                        .map(|v| v.len())
+                    } else {
+                        None
+                    };
+                    let (mime_type, default_app) = if !probe_is_dir {
+                        let m = open_with::detect_mime_type(&probe_path);
+                        let d = open_with::current_default_app(&m)
+                            .map(|id| friendly_default_app_name(&m, &id));
+                        (Some(m), d)
+                    } else {
+                        (None, None)
+                    };
+                    let cover_image = if need_cover {
+                        thumbs::extract_audio_cover(&probe_path, 160).map(|img| {
+                            let size = [img.width() as usize, img.height() as usize];
+                            egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())
+                        })
+                    } else {
+                        None
+                    };
+                    let _ = tx.send(PropertiesProbeResult {
+                        ext_info,
+                        video_meta,
+                        audio_meta,
+                        image_meta,
+                        pdf_pages,
+                        archive_entries,
+                        mime_type,
+                        default_app,
+                        cover_image,
+                    });
+                    ctx_probe.request_repaint();
+                });
+            (Some(rx), true)
+        } else {
+            (None, false)
+        };
         let sha256 = if auto_hash && !entry.is_dir && !entry.is_symlink && !is_gvfs {
             let p = entry.path.clone();
             let ctx_clone = self.egui_ctx.clone();
@@ -4910,14 +5106,17 @@ impl RustFmApp {
             stats_job,
             stats_running,
             symlink_target,
-            ext_info: ext_info.map(Box::new),
-            video_meta: video_meta.map(Box::new),
-            audio_meta: audio_meta.map(Box::new),
-            image_meta,
-            pdf_pages,
-            archive_entries,
-            mime_type,
-            default_app,
+            ext_info: None,
+            video_meta: None,
+            audio_meta: None,
+            image_meta: None,
+            pdf_pages: None,
+            archive_entries: None,
+            mime_type: initial_mime,
+            default_app: None,
+            default_app_user_set: false,
+            probe_rx,
+            probing,
             sha256,
             verify_hash: String::new(),
             cover_tex,
@@ -6338,13 +6537,55 @@ impl RustFmApp {
             self.tab_mut().cached_list_rows = None;
         }
 
-        // 0a. Async Properties FolderStatsJob live polling
+        // 0a. Async SystemCapabilities probe & MIME app discovery polling
+        if let Some(rx) = &self.caps_rx {
+            match rx.try_recv() {
+                Ok(full_caps) => {
+                    self.sys_caps = full_caps;
+                    self.caps_rx = None;
+                    self.caps_scanning = false;
+                    let (sans, mono) = theme::discover_system_fonts_from_caps(&self.sys_caps.fonts);
+                    self.sans_fonts = sans;
+                    self.mono_fonts = mono;
+                    theme::install_fonts_with_caps(
+                        ctx,
+                        &self.prefs.ui_font,
+                        &self.prefs.mono_font,
+                        &self.sys_caps.fonts,
+                    );
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.caps_rx = None;
+                    self.caps_scanning = false;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        while let Ok((mime, apps)) = self.mime_apps_rx.try_recv() {
+            self.mime_apps_pending.remove(&mime);
+            self.mime_apps_cache.insert(mime, apps);
+        }
+
+        // 0a1. Async Properties FolderStatsJob & Metadata probe live polling
         let mut any_props_stats_running = false;
         for win in &mut self.floating_windows {
             if let FloatingKind::Properties {
+                entry,
                 stats,
                 stats_job,
                 stats_running,
+                ext_info,
+                video_meta,
+                audio_meta,
+                image_meta,
+                pdf_pages,
+                archive_entries,
+                mime_type,
+                default_app,
+                default_app_user_set,
+                probe_rx,
+                probing,
+                cover_tex,
                 ..
             } = &mut win.kind
             {
@@ -6357,7 +6598,41 @@ impl RustFmApp {
                         *stats_job = None;
                     }
                 }
-                if *stats_running {
+                if let Some(rx) = probe_rx.as_ref() {
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            *ext_info = res.ext_info.map(Box::new);
+                            *video_meta = res.video_meta.map(Box::new);
+                            *audio_meta = res.audio_meta.map(Box::new);
+                            *image_meta = res.image_meta;
+                            *pdf_pages = res.pdf_pages;
+                            *archive_entries = res.archive_entries;
+                            if res.mime_type.is_some() {
+                                *mime_type = res.mime_type;
+                            }
+                            if !*default_app_user_set {
+                                *default_app = res.default_app;
+                            }
+                            if cover_tex.is_none()
+                                && let Some(color_img) = res.cover_image
+                            {
+                                *cover_tex = Some(ctx.load_texture(
+                                    format!("props_cover_{}", entry.path.display()),
+                                    color_img,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                            *probe_rx = None;
+                            *probing = false;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            *probe_rx = None;
+                            *probing = false;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+                if *stats_running || *probing {
                     any_props_stats_running = true;
                 }
             }
@@ -6734,6 +7009,7 @@ impl RustFmApp {
             cancelled,
             completed_pairs,
             replacements,
+            merged_dirs,
             errors,
             target_dir,
         }) = finished_ev
@@ -6746,17 +7022,40 @@ impl RustFmApp {
             self.active_transfer = None;
             self.conflict_apply_all = false;
             let mut undoable_count = 0usize;
-            if !replacements.is_empty() {
-                // Older path-based undo records may now refer to the replaced file.
+            let mut tags_dirty = false;
+            if !replacements.is_empty() || !merged_dirs.is_empty() {
+                // Older path-based undo records may now refer to replaced or merged destinations.
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.last_undo_not_redoable = None;
+            }
+            if !replacements.is_empty() {
                 for (src, dst) in &replacements {
                     self.tag_store.remove_path(dst);
                     if op == TransferOp::Move {
                         self.tag_store.rename_path(src, dst);
                     }
                 }
+                tags_dirty = true;
+            }
+            if !merged_dirs.is_empty() {
+                // Preserve destination folder tags on Merge; only fold in source tags if Move emptied & removed src.
+                for m in &merged_dirs {
+                    if op == TransferOp::Move && m.src_removed {
+                        for tag in self.tag_store.tags_for(&m.src) {
+                            if !self.tag_store.has_tag(&m.dst, &tag.name) {
+                                self.tag_store.toggle_tag(&m.dst, &tag.name, tag.color);
+                                tags_dirty = true;
+                            }
+                        }
+                        if !self.tag_store.tags_for(&m.src).is_empty() {
+                            self.tag_store.remove_path(&m.src);
+                            tags_dirty = true;
+                        }
+                    }
+                }
+            }
+            if tags_dirty {
                 self.save_tags();
             }
             if !completed_pairs.is_empty() {
@@ -6812,13 +7111,20 @@ impl RustFmApp {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| target_dir.display().to_string());
             let mut summary = format!("{verb} {ok_count} item(s) to {target_name}");
-            if !replacements.is_empty() {
+            if !replacements.is_empty() || !merged_dirs.is_empty() {
+                let mut detail_parts = Vec::new();
+                if !replacements.is_empty() {
+                    detail_parts.push(format!("{} overwritten", replacements.len()));
+                }
+                if !merged_dirs.is_empty() {
+                    detail_parts.push(format!("{} merged", merged_dirs.len()));
+                }
+                let detail = detail_parts.join(", ");
                 if undoable_count == 0 {
-                    summary.push_str(&format!(" ({} overwritten; not undoable)", replacements.len()));
+                    summary.push_str(&format!(" ({detail}; not undoable)"));
                 } else {
                     summary.push_str(&format!(
-                        " ({} overwritten; only {undoable_count} new item(s) undoable)",
-                        replacements.len()
+                        " ({detail}; only {undoable_count} new item(s) undoable)"
                     ));
                 }
             }
@@ -7143,12 +7449,14 @@ impl RustFmApp {
         } else {
             "archive".to_owned()
         };
+        let default_fmt = ArchiveFormat::first_available(&self.sys_caps.archives)
+            .unwrap_or(ArchiveFormat::Zip);
         self.open_floating_singleton(
             FloatingKind::Compress {
                 base_dir,
                 targets,
                 archive_name,
-                format: ArchiveFormat::Zip,
+                format: default_fmt,
             },
             |k| matches!(k, FloatingKind::Compress { .. }),
         );
@@ -9058,7 +9366,7 @@ impl RustFmApp {
                             let title = tab.title();
                             let title_text = if is_active {
                                 egui::RichText::new(title)
-                                    .font(theme::semibold_font(13.5))
+                                    .font(theme::scaled_semibold(13.5, self.prefs.font_scale))
                                     .color(pal.on_primary_container)
                             } else {
                                 egui::RichText::new(title).color(pal.text_muted)
@@ -9196,13 +9504,29 @@ impl RustFmApp {
                     });
                 });
 
-            // Material 3 FAB-styled "+ New Tab" button (always pinned after tabs!)
+            // Calm Material 3 "+ New Tab" button (neutral surface_high at rest, accent on hover)
             let (fab_rect, fab_resp) =
                 ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
             #[cfg(test)]
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::unique("test_tab_add_rect"), fab_rect));
-            theme::paint_fab(ui.painter(), fab_rect, &pal, fab_resp.hovered());
+            let add_bg = if fab_resp.hovered() {
+                pal.accent
+            } else {
+                pal.surface_high
+            };
+            let add_stroke = if fab_resp.hovered() {
+                pal.accent
+            } else {
+                pal.outline_variant
+            };
+            ui.painter().rect_filled(fab_rect, 8.0, add_bg);
+            ui.painter().rect_stroke(
+                fab_rect,
+                8.0,
+                egui::Stroke::new(0.75, add_stroke),
+                egui::StrokeKind::Inside,
+            );
             icons::paint_ui_icon(
                 ui.painter(),
                 egui::Rect::from_center_size(fab_rect.center(), egui::vec2(14.0, 14.0)),
@@ -9210,7 +9534,7 @@ impl RustFmApp {
                 if fab_resp.hovered() {
                     pal.on_accent
                 } else {
-                    pal.on_primary_container
+                    pal.text_primary
                 },
             );
             let new_tab_sc = self.shortcut_store.label(ShortcutAction::NewTab);
@@ -9686,13 +10010,13 @@ impl RustFmApp {
                                             .map(|p| p.display().to_string())
                                             .unwrap_or_default();
 
-                                        let name_font = theme::semibold_font(12.5);
+                                        let name_font = theme::scaled_semibold(12.5, self.prefs.font_scale);
                                         let name_col = if is_sel {
                                             pal.on_primary_container
                                         } else {
                                             pal.text_primary
                                         };
-                                        let parent_font = egui::FontId::proportional(11.0);
+                                        let parent_font = theme::scaled_font(11.0, self.prefs.font_scale);
                                         let parent_col = if is_sel {
                                             pal.on_primary_container
                                         } else {
@@ -9933,7 +10257,7 @@ impl RustFmApp {
                                         let is_last = i + 1 == comp_count;
                                         let crumb_text = if is_last {
                                             egui::RichText::new(label)
-                                                .font(theme::semibold_font(13.5))
+                                                .font(theme::scaled_semibold(13.5, self.prefs.font_scale))
                                                 .color(pal.text_primary)
                                         } else {
                                             egui::RichText::new(label).color(pal.text_muted)
@@ -10346,7 +10670,7 @@ impl RustFmApp {
                 ui.separator();
 
                 if show_hidden_btn
-                    && icon_label_toggle_button(ui, self.show_hidden, UiIcon::Filter, "Hidden", &pal)
+                    && icon_label_toggle_button(ui, self.show_hidden, UiIcon::Hidden, "Hidden", &pal)
                         .on_hover_text(format!("Show hidden dotfiles ({sc_hidden})"))
                         .clicked()
                 {
@@ -10437,7 +10761,7 @@ impl RustFmApp {
                 }
                 if show_theme_btn {
                     let theme_tip = format!("Switch theme ({sc_theme})");
-                    if icon_label_button(ui, true, UiIcon::StarFilled, self.theme.label(), &pal)
+                    if icon_label_button(ui, true, UiIcon::Palette, self.theme.label(), &pal)
                         .on_hover_text(theme_tip)
                         .clicked()
                     {
@@ -10471,16 +10795,24 @@ impl RustFmApp {
                 d.insert_temp(egui::Id::unique("test_overflow_btn_rect"), more_resp.rect);
             });
             egui::Popup::menu(&more_resp).show(|ui| {
-                ui.set_min_width(304.0);
-                ui.set_max_width(324.0);
+                ui.set_min_width(316.0);
+                ui.set_max_width(336.0);
                 let max_menu_h = (ui.ctx().content_rect().height() - 96.0).max(260.0);
                 egui::ScrollArea::vertical()
                     .id_salt("overflow_toolbar_menu_scroll")
                     .max_height(max_menu_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                ui.set_min_width(304.0);
-                ui.set_max_width(324.0);
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin {
+                                left: 0,
+                                right: 12,
+                                top: 0,
+                                bottom: 4,
+                            })
+                            .show(ui, |ui| {
+                ui.set_min_width(292.0);
+                ui.set_max_width(312.0);
                 if dolphin_menu_row(
                     ui,
                     Some(if self.prefs.compact_toolbar {
@@ -10547,7 +10879,7 @@ impl RustFmApp {
                 }
                 if dolphin_menu_row(
                     ui,
-                    Some(if self.show_hidden { UiIcon::CheckCircle } else { UiIcon::Filter }),
+                    Some(if self.show_hidden { UiIcon::CheckCircle } else { UiIcon::Hidden }),
                     "Show Hidden Files",
                     &sc_hidden,
                     true,
@@ -10754,7 +11086,7 @@ impl RustFmApp {
                 }
                 if dolphin_menu_row(
                     ui,
-                    Some(UiIcon::StarFilled),
+                    Some(UiIcon::Palette),
                     &format!("Switch Theme ({})", self.theme.label()),
                     &sc_theme,
                     true,
@@ -10770,6 +11102,7 @@ impl RustFmApp {
                     self.open_shortcuts_help();
                     ui.close();
                 }
+                            });
                     });
             });
         });
@@ -10877,9 +11210,9 @@ impl RustFmApp {
                                 pal.text_muted
                             };
                             let font = if active {
-                                theme::semibold_font(12.0)
+                                theme::scaled_semibold(12.0, self.prefs.font_scale)
                             } else {
-                                egui::FontId::proportional(12.0)
+                                theme::scaled_font(12.0, self.prefs.font_scale)
                             };
                             let tw = ui
                                 .painter()
@@ -10946,7 +11279,7 @@ impl RustFmApp {
                             egui::pos2(rect.left() + indent + 24.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             &row.name,
-                            egui::FontId::proportional(11.0),
+                            theme::scaled_font(11.0, self.prefs.font_scale),
                             pal.text_muted,
                         );
                         continue;
@@ -11029,9 +11362,9 @@ impl RustFmApp {
                         pal.text_primary
                     };
                     let font = if is_active {
-                        theme::semibold_font(12.5)
+                        theme::scaled_semibold(12.5, self.prefs.font_scale)
                     } else {
-                        egui::FontId::proportional(12.5)
+                        theme::scaled_font(12.5, self.prefs.font_scale)
                     };
                     let max_tw = (rect.right() - text_x - 6.0).max(20.0);
                     let (fitted, _) = fit_single_line_text(&row.name, max_tw, |s| {
@@ -11328,7 +11661,7 @@ impl RustFmApp {
                         };
                         let count_str = count.to_string();
                         let max_tag_w = (rect.width() - 56.0).max(24.0);
-                        let font = egui::FontId::proportional(13.0);
+                        let font = theme::scaled_font(13.0, self.prefs.font_scale);
                         let (fitted_name, _) = fit_single_line_text(&tag.name, max_tag_w, |s| {
                             ui.painter()
                                 .layout_no_wrap(s.to_owned(), font.clone(), label_col)
@@ -11725,7 +12058,7 @@ impl RustFmApp {
                                 } else {
                                     None
                                 };
-                                let fs_font = egui::FontId::monospace(9.5);
+                                let fs_font = theme::scaled_mono(9.5, self.prefs.font_scale);
                                 let fs_badge_w = fs_badge.map_or(0.0, |fs| {
                                     let tw = ui
                                         .painter()
@@ -11741,7 +12074,7 @@ impl RustFmApp {
                                 } else {
                                     avail_for_lbl
                                 };
-                                let title_font = theme::semibold_font(12.5);
+                                let title_font = theme::scaled_semibold(12.5, self.prefs.font_scale);
                                 let title_col = if is_active {
                                     pal.on_primary_container
                                 } else {
@@ -12014,7 +12347,7 @@ impl RustFmApp {
                                 } else {
                                     pal.text_muted
                                 };
-                                let caption_font = egui::FontId::proportional(10.5);
+                                let caption_font = theme::scaled_font(10.5, self.prefs.font_scale);
 
                                 if let Some(ds) = drive_space_info
                                     && ds.total_bytes > 0
@@ -12566,21 +12899,45 @@ impl RustFmApp {
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
+                    let avail_w = ui.available_width().max(120.0);
+                    let has_sel = is_active && !self.pane_tab(pane).selected.is_empty();
+                    let compact_xfer = avail_w < 300.0;
+                    let mut buttons_w = 24.0; // Close
+                    if pane == ActivePane::Right {
+                        buttons_w += 26.0;
+                    }
+                    if is_active {
+                        buttons_w += 26.0;
+                    }
+                    if has_sel {
+                        buttons_w += if compact_xfer { 54.0 } else { 138.0 };
+                    }
+                    let title_w = (avail_w - buttons_w - 22.0).max(40.0);
                     ui.horizontal(|ui| {
                         let dot_color = if is_active { pal.accent } else { pal.text_muted };
                         let (dr, _) =
                             ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                         ui.painter().circle_filled(dr.center(), 3.5, dot_color);
-                        ui.label(
-                            egui::RichText::new(pane_title)
-                                .strong()
-                                .color(if is_active {
-                                    pal.text_primary
-                                } else {
-                                    pal.text_muted
-                                }),
-                        )
-                        .on_hover_text(pane_path);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(title_w, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(title_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(pane_title)
+                                            .strong()
+                                            .color(if is_active {
+                                                pal.text_primary
+                                            } else {
+                                                pal.text_muted
+                                            }),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(pane_path);
+                            },
+                        );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if compact_icon_button(ui, UiIcon::Close, pal.danger, &pal)
@@ -12606,23 +12963,37 @@ impl RustFmApp {
                             {
                                 self.sync_other_pane();
                             }
-                            if is_active && !self.pane_tab(pane).selected.is_empty() {
-                                if icon_label_button(ui, true, UiIcon::SwapPanes, "Move", &pal)
-                                    .on_hover_text(format!(
-                                        "Move selected items to other pane ({})",
-                                        self.shortcut_store.label(ShortcutAction::MoveToOtherPane)
-                                    ))
-                                    .clicked()
-                                {
+                            if has_sel {
+                                let move_tip = format!(
+                                    "Move selected items to other pane ({})",
+                                    self.shortcut_store.label(ShortcutAction::MoveToOtherPane)
+                                );
+                                let copy_tip = format!(
+                                    "Copy selected items to other pane ({})",
+                                    self.shortcut_store.label(ShortcutAction::CopyToOtherPane)
+                                );
+                                let move_clicked = if compact_xfer {
+                                    compact_icon_button(ui, UiIcon::SwapPanes, pal.text_primary, &pal)
+                                        .on_hover_text(move_tip)
+                                        .clicked()
+                                } else {
+                                    icon_label_button(ui, true, UiIcon::SwapPanes, "Move", &pal)
+                                        .on_hover_text(move_tip)
+                                        .clicked()
+                                };
+                                if move_clicked {
                                     self.transfer_selected_to_other_pane(false);
                                 }
-                                if icon_label_button(ui, true, UiIcon::Copy, "Copy", &pal)
-                                    .on_hover_text(format!(
-                                        "Copy selected items to other pane ({})",
-                                        self.shortcut_store.label(ShortcutAction::CopyToOtherPane)
-                                    ))
-                                    .clicked()
-                                {
+                                let copy_clicked = if compact_xfer {
+                                    compact_icon_button(ui, UiIcon::Copy, pal.text_primary, &pal)
+                                        .on_hover_text(copy_tip)
+                                        .clicked()
+                                } else {
+                                    icon_label_button(ui, true, UiIcon::Copy, "Copy", &pal)
+                                        .on_hover_text(copy_tip)
+                                        .clicked()
+                                };
+                                if copy_clicked {
                                     self.transfer_selected_to_other_pane(true);
                                 }
                             }
@@ -12679,55 +13050,170 @@ impl RustFmApp {
             let mut sel_invert_now = false;
             let mut sel_clear_now = false;
             let mut exit_sel_mode = false;
+            let banner_avail_w = ui.available_width().max(120.0);
+            let in_trash_pane = self.pane_tab(pane).in_trash;
+            let banner_fs = self.prefs.font_scale;
             egui::Frame::new()
                 .fill(pal.primary_container)
                 .stroke(egui::Stroke::new(1.0, pal.accent))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::symmetric(10, 5))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let (ir, _) =
-                            ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
-                        icons::paint_ui_icon(
-                            ui.painter(),
-                            ir,
-                            UiIcon::CheckCircle,
-                            pal.on_primary_container,
-                        );
-                        ui.label(
-                            egui::RichText::new(banner_text)
-                                .font(theme::semibold_font(12.5))
-                                .color(pal.on_primary_container),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_label_button(ui, true, UiIcon::Close, "Exit", &pal)
-                                .on_hover_text("Exit Selection Mode (Esc / Space)")
-                                .clicked()
-                            {
-                                exit_sel_mode = true;
-                            }
-                            if sel_count > 0
-                                && icon_label_button(ui, true, UiIcon::Minus, "Clear", &pal)
-                                    .on_hover_text("Clear selection (Ctrl+Shift+A)")
+                    let inner_w = (banner_avail_w - 22.0).max(100.0);
+                    ui.set_max_width(inner_w);
+                    if inner_w >= 480.0 {
+                        let btns_w: f32 = 64.0
+                            + if sel_count > 0 { 72.0 } else { 0.0 }
+                            + if !in_trash_pane { 76.0 } else { 0.0 }
+                            + 94.0
+                            + 24.0;
+                        let lbl_w = (inner_w - btns_w - 26.0).max(90.0);
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(
+                                egui::vec2(15.0, 15.0),
+                                egui::Sense::hover(),
+                            );
+                            icons::paint_ui_icon(
+                                ui.painter(),
+                                ir,
+                                UiIcon::CheckCircle,
+                                pal.on_primary_container,
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(lbl_w, 22.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_max_width(lbl_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&banner_text)
+                                                .font(theme::scaled_semibold(12.5, banner_fs))
+                                                .color(pal.on_primary_container),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&banner_text);
+                                },
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if icon_label_button(ui, true, UiIcon::Close, "Exit", &pal)
+                                        .on_hover_text("Exit Selection Mode (Esc / Space)")
+                                        .clicked()
+                                    {
+                                        exit_sel_mode = true;
+                                    }
+                                    if sel_count > 0
+                                        && icon_label_button(ui, true, UiIcon::Minus, "Clear", &pal)
+                                            .on_hover_text("Clear selection (Ctrl+Shift+A)")
+                                            .clicked()
+                                    {
+                                        sel_clear_now = true;
+                                    }
+                                    if !in_trash_pane
+                                        && icon_label_button(
+                                            ui,
+                                            true,
+                                            UiIcon::InvertSelection,
+                                            "Invert",
+                                            &pal,
+                                        )
+                                        .on_hover_text("Invert selection (Ctrl+I)")
+                                        .clicked()
+                                    {
+                                        sel_invert_now = true;
+                                    }
+                                    if icon_label_button(
+                                        ui,
+                                        true,
+                                        UiIcon::SelectAll,
+                                        "Select All",
+                                        &pal,
+                                    )
+                                    .on_hover_text("Select all items (Ctrl+A)")
                                     .clicked()
-                            {
-                                sel_clear_now = true;
-                            }
-                            if !self.pane_tab(pane).in_trash
-                                && icon_label_button(ui, true, UiIcon::InvertSelection, "Invert", &pal)
-                                    .on_hover_text("Invert selection (Ctrl+I)")
-                                    .clicked()
-                            {
-                                sel_invert_now = true;
-                            }
-                            if icon_label_button(ui, true, UiIcon::SelectAll, "Select All", &pal)
+                                    {
+                                        sel_all_now = true;
+                                    }
+                                },
+                            );
+                        });
+                    } else {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.horizontal(|ui| {
+                                let (ir, _) = ui.allocate_exact_size(
+                                    egui::vec2(15.0, 15.0),
+                                    egui::Sense::hover(),
+                                );
+                                icons::paint_ui_icon(
+                                    ui.painter(),
+                                    ir,
+                                    UiIcon::CheckCircle,
+                                    pal.on_primary_container,
+                                );
+                                let lbl_w = (inner_w - 26.0).max(60.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(lbl_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(lbl_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&banner_text)
+                                                    .font(theme::scaled_semibold(12.5, banner_fs))
+                                                    .color(pal.on_primary_container),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&banner_text);
+                                    },
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                if icon_label_button(
+                                    ui,
+                                    true,
+                                    UiIcon::SelectAll,
+                                    "Select All",
+                                    &pal,
+                                )
                                 .on_hover_text("Select all items (Ctrl+A)")
                                 .clicked()
-                            {
-                                sel_all_now = true;
-                            }
+                                {
+                                    sel_all_now = true;
+                                }
+                                if !in_trash_pane
+                                    && icon_label_button(
+                                        ui,
+                                        true,
+                                        UiIcon::InvertSelection,
+                                        "Invert",
+                                        &pal,
+                                    )
+                                    .on_hover_text("Invert selection (Ctrl+I)")
+                                    .clicked()
+                                {
+                                    sel_invert_now = true;
+                                }
+                                if sel_count > 0
+                                    && icon_label_button(ui, true, UiIcon::Minus, "Clear", &pal)
+                                        .on_hover_text("Clear selection (Ctrl+Shift+A)")
+                                        .clicked()
+                                {
+                                    sel_clear_now = true;
+                                }
+                                if icon_label_button(ui, true, UiIcon::Close, "Exit", &pal)
+                                    .on_hover_text("Exit Selection Mode (Esc / Space)")
+                                    .clicked()
+                                {
+                                    exit_sel_mode = true;
+                                }
+                            });
                         });
-                    });
+                    }
                 });
             ui.add_space(4.0);
             if exit_sel_mode {
@@ -12785,7 +13271,7 @@ impl RustFmApp {
                             .strong(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Clear Filter").clicked() {
+                            if theme::compact_button_ui(ui, "Clear Filter").clicked() {
                                 clear_tag = true;
                             }
                         });
@@ -12850,7 +13336,7 @@ impl RustFmApp {
         // Floating type-ahead jump pill on the active pane
         if is_active && !self.type_ahead_buf.is_empty() {
             let pill_text = format!("Jump: {}", self.type_ahead_buf);
-            let font = egui::FontId::monospace(12.5);
+            let font = theme::scaled_mono(12.5, self.prefs.font_scale);
             let galley = ui
                 .painter()
                 .layout_no_wrap(pill_text, font, pal.text_primary);
@@ -13005,8 +13491,8 @@ impl RustFmApp {
                         );
                         x += 24.0;
 
-                        let font = egui::FontId::proportional(13.5);
-                        let mono = egui::FontId::monospace(12.0);
+                        let font = theme::scaled_font(13.5, self.prefs.font_scale);
+                        let mono = theme::scaled_mono(12.0, self.prefs.font_scale);
                         let (fitted_name, _) =
                             fit_single_line_glyphs(ui, &item.trash_name, name_w - 28.0, &font);
                         ui.painter().text(
@@ -13202,7 +13688,7 @@ impl RustFmApp {
             ui.set_max_width(244.0);
             ui.label(
                 egui::RichText::new("Visible Columns")
-                    .font(theme::semibold_font(12.0))
+                    .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                     .color(pal.text_muted),
             );
             ui.separator();
@@ -13285,7 +13771,7 @@ impl RustFmApp {
             } else {
                 (egui::pos2(crect.left() + 4.0, crect.center().y), egui::Align2::LEFT_CENTER)
             };
-            let hdr_font = theme::semibold_font(12.0);
+            let hdr_font = theme::scaled_semibold(12.0, ui_font_scale(ui));
             let (fitted_hdr, _) =
                 fit_single_line_glyphs(ui, &txt, (crect.width() - 8.0).max(8.0), &hdr_font);
             ui.painter().with_clip_rect(crect.intersect(ui.clip_rect())).text(
@@ -13726,8 +14212,9 @@ impl RustFmApp {
                     };
 
                     let z_scale = self.zoom_scale();
-                    let font = egui::FontId::proportional((14.0 * z_scale).clamp(11.0, 20.0));
-                    let mono = egui::FontId::monospace((12.2 * z_scale).clamp(10.0, 17.0));
+                    let f_scale = theme::sanitize_font_scale(self.prefs.font_scale);
+                    let font = egui::FontId::proportional((14.0 * z_scale * f_scale).clamp(10.0, 26.0));
+                    let mono = egui::FontId::monospace((12.2 * z_scale * f_scale).clamp(9.5, 22.0));
                     let y = rect.center().y;
                     let mut x = cols_layout.name_left + 2.0 + (depth as f32 * 18.0);
 
@@ -14212,6 +14699,10 @@ impl RustFmApp {
                     } else {
                         None
                     };
+                    let sys_caps = &self.sys_caps;
+                    let custom_terminal = self.prefs.custom_terminal.as_str();
+                    let mime_apps_cache = &self.mime_apps_cache;
+                    let mut req_mime_probe: Option<String> = None;
                     resp.context_menu(|ui| {
                         render_entry_context_menu(
                             ui,
@@ -14226,9 +14717,16 @@ impl RustFmApp {
                             &pal,
                             custom_actions,
                             shortcut_store,
+                            sys_caps,
+                            custom_terminal,
+                            mime_apps_cache,
+                            &mut req_mime_probe,
                             &mut ctx_action,
                         );
                     });
+                    if let Some(m) = req_mime_probe {
+                        self.request_mime_apps_probe(m);
+                    }
                 }
                 if is_at_end {
                     ui.add_space(12.0);
@@ -14698,15 +15196,9 @@ impl RustFmApp {
                                             thumb_box.center(),
                                             draw_size,
                                         );
-                                        ui.painter().image(
-                                            tex.id(),
-                                            img_rect,
-                                            egui::Rect::from_min_max(
-                                                egui::pos2(0.0, 0.0),
-                                                egui::pos2(1.0, 1.0),
-                                            ),
-                                            egui::Color32::WHITE,
-                                        );
+                                        egui::Image::new((tex.id(), draw_size))
+                                            .corner_radius(8.0)
+                                            .paint_at(ui, img_rect);
                                         if is_video && self.prefs.show_video_badges {
                                             theme::paint_video_play_badge(ui.painter(), img_rect);
                                             if let Some(dur) = duration {
@@ -14782,7 +15274,7 @@ impl RustFmApp {
                                 }
                                 false
                             } else {
-                                let label_font = egui::FontId::proportional(13.0);
+                                let label_font = theme::scaled_font(13.0, self.prefs.font_scale);
                                 let text_color = if is_selected {
                                     pal.on_primary_container
                                 } else if entry.is_dir {
@@ -14798,12 +15290,7 @@ impl RustFmApp {
                                     &label_font,
                                 );
                                 let label_painter = ui.painter().with_clip_rect(label_rect);
-                                let total_text_h = lines.len() as f32 * line_h;
-                                let start_y = if lines.len() == 1 {
-                                    label_rect.top() + ((label_rect.height() - total_text_h) * 0.25).max(0.0)
-                                } else {
-                                    label_rect.top()
-                                };
+                                let start_y = label_rect.top();
                                 for (line_idx, line) in lines.iter().enumerate() {
                                     label_painter.text(
                                         egui::pos2(
@@ -14892,6 +15379,10 @@ impl RustFmApp {
                             } else {
                                 None
                             };
+                            let sys_caps = &self.sys_caps;
+                            let custom_terminal = self.prefs.custom_terminal.as_str();
+                            let mime_apps_cache = &self.mime_apps_cache;
+                            let mut req_mime_probe: Option<String> = None;
                             resp.context_menu(|ui| {
                                 render_entry_context_menu(
                                     ui,
@@ -14906,9 +15397,16 @@ impl RustFmApp {
                                     &pal,
                                     custom_actions,
                                     shortcut_store,
+                                    sys_caps,
+                                    custom_terminal,
+                                    mime_apps_cache,
+                                    &mut req_mime_probe,
                                     &mut ctx_action,
                                 );
                             });
+                            if let Some(m) = req_mime_probe {
+                                self.request_mime_apps_probe(m);
+                            }
                         }
                     });
                 }
@@ -15276,7 +15774,8 @@ impl RustFmApp {
                                 }
                                 false
                             } else {
-                                let font = egui::FontId::proportional((13.0 * z_scale).clamp(11.0, 18.0));
+                                let f_scale = theme::sanitize_font_scale(self.prefs.font_scale);
+                                let font = egui::FontId::proportional((13.0 * z_scale * f_scale).clamp(10.0, 24.0));
                                 let text_color = if is_selected {
                                     pal.text_primary
                                 } else if entry.is_dir {
@@ -15348,6 +15847,10 @@ impl RustFmApp {
                             } else {
                                 None
                             };
+                            let sys_caps = &self.sys_caps;
+                            let custom_terminal = self.prefs.custom_terminal.as_str();
+                            let mime_apps_cache = &self.mime_apps_cache;
+                            let mut req_mime_probe: Option<String> = None;
                             resp.context_menu(|ui| {
                                 render_entry_context_menu(
                                     ui,
@@ -15362,9 +15865,16 @@ impl RustFmApp {
                                     &pal,
                                     custom_actions,
                                     shortcut_store,
+                                    sys_caps,
+                                    custom_terminal,
+                                    mime_apps_cache,
+                                    &mut req_mime_probe,
                                     &mut ctx_action,
                                 );
                             });
+                            if let Some(m) = req_mime_probe {
+                                self.request_mime_apps_probe(m);
+                            }
                         }
                     });
                 }
@@ -15434,6 +15944,12 @@ impl RustFmApp {
                 ContextAction::OpenInNewTab(p) => self.open_new_tab(p),
                 ContextAction::OpenInNewWindow(p) => self.open_in_new_window(p),
                 ContextAction::OpenInSplitView(p) => self.open_in_split_view(p),
+                ContextAction::OpenInTerminal(p) => {
+                    match fs_ops::open_terminal_in_with_override(&p, &self.prefs.custom_terminal) {
+                        Ok(term) => self.status_msg = format!("Opened {term} in {}", p.display()),
+                        Err(e) => self.status_msg = e,
+                    }
+                }
                 ContextAction::ShowTarget(p) => self.show_symlink_target(p),
                 ContextAction::MoveToNewFolder(path) => {
                     self.ensure_path_selected(&path);
@@ -15447,7 +15963,35 @@ impl RustFmApp {
                     }
                 }
                 ContextAction::OpenWith(e) => self.open_entry_with(&e),
+                ContextAction::LaunchWithDesktopApp(e, app) => {
+                    let targets = {
+                        let sel = self.selected_paths();
+                        if sel.contains(&e.path) && !sel.is_empty() {
+                            sel
+                        } else {
+                            vec![e.path.clone()]
+                        }
+                    };
+                    match open_with::launch_with_desktop_app(&app, &targets) {
+                        Ok(()) => self.status_msg = format!("Opened with {}", app.name),
+                        Err(err) => self.status_msg = format!("Open With failed: {err}"),
+                    }
+                }
                 ContextAction::ChooseDefaultApp(e) => self.open_choose_default_app(&e),
+                ContextAction::LaunchExternalTool(bin, path) => {
+                    let cwd = self.tab().current_dir.clone();
+                    match open_with::launch_external_tool(&bin, &[path], Some(&cwd)) {
+                        Ok(()) => self.status_msg = format!("Opened in {bin}"),
+                        Err(err) => self.status_msg = err,
+                    }
+                }
+                ContextAction::CompareFilesExternal(bin, left, right) => {
+                    let cwd = self.tab().current_dir.clone();
+                    match open_with::launch_external_diff(&bin, &left, &right, Some(&cwd)) {
+                        Ok(()) => self.status_msg = format!("Comparing in {bin}"),
+                        Err(err) => self.status_msg = err,
+                    }
+                }
                 ContextAction::Copy(path) => {
                     self.ensure_path_selected(&path);
                     self.copy_selected(ClipboardMode::Copy);
@@ -15823,7 +16367,7 @@ impl RustFmApp {
             icons::paint_ui_icon(ui.painter(), ir, UiIcon::Info, pal.accent);
             ui.label(
                 egui::RichText::new("Inspector")
-                    .font(theme::semibold_font(13.5))
+                    .font(theme::scaled_semibold(13.5, self.prefs.font_scale))
                     .color(pal.text_primary),
             );
         });
@@ -16133,7 +16677,7 @@ impl RustFmApp {
                             if let Some(title) = &meta.title {
                                 ui.label(
                                     egui::RichText::new(title)
-                                        .font(theme::semibold_font(13.5))
+                                        .font(theme::scaled_semibold(13.5, self.prefs.font_scale))
                                         .color(pal.text_primary),
                                 );
                             }
@@ -16179,8 +16723,8 @@ impl RustFmApp {
                                 );
                             }
                             egui::Frame::new()
-                                .fill(pal.surface)
-                                .stroke(egui::Stroke::new(0.75, pal.outline_variant))
+                                .fill(pal.surface_high)
+                                .stroke(egui::Stroke::NONE)
                                 .corner_radius(8.0)
                                 .inner_margin(egui::Margin::same(8))
                                 .show(ui, |ui| {
@@ -16259,7 +16803,7 @@ impl RustFmApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(&entry.name)
-                                .font(theme::semibold_font(13.5))
+                                .font(theme::scaled_semibold(13.5, self.prefs.font_scale))
                                 .color(pal.text_primary),
                         )
                         .wrap(),
@@ -16272,7 +16816,7 @@ impl RustFmApp {
                     ui.set_width(card_w);
                     ui.label(
                         egui::RichText::new("Information")
-                            .font(theme::semibold_font(12.0))
+                            .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                             .color(pal.text_muted),
                     );
                     ui.add_space(4.0);
@@ -16471,8 +17015,7 @@ impl RustFmApp {
                                 toggle_tag = Some((t.name.clone(), t.color));
                             }
                         }
-                        let add_resp = ui
-                            .small_button("+ Tag")
+                        let add_resp = theme::compact_button_ui(ui, "+ Tag")
                             .on_hover_text("Add or toggle tags");
                         egui::Popup::menu(&add_resp).show(|ui| {
                             ui.set_min_width(170.0);
@@ -16578,7 +17121,7 @@ impl RustFmApp {
                             ui.set_width(ui.available_width().max(120.0));
                             ui.label(
                                 egui::RichText::new("Camera / EXIF")
-                                    .font(theme::semibold_font(12.0))
+                                    .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                     .color(pal.text_muted),
                             );
                             ui.add_space(4.0);
@@ -16603,11 +17146,11 @@ impl RustFmApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(format!("Archive ({total_entries} entries)"))
-                                    .font(theme::semibold_font(12.0))
+                                    .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                     .color(pal.text_muted),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Peek…").clicked() {
+                                if theme::compact_button_ui(ui, "Peek…").clicked() {
                                     open_peek_archive = true;
                                 }
                             });
@@ -16632,15 +17175,15 @@ impl RustFmApp {
                         ui.set_width(ui.available_width().max(120.0));
                         ui.label(
                             egui::RichText::new("Checksums")
-                                .font(theme::semibold_font(12.0))
+                                .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                 .color(pal.text_muted),
                         );
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if ui.small_button("Compute SHA-256").clicked() {
+                            if theme::compact_button_ui(ui, "Compute SHA-256").clicked() {
                                 start_checksum = Some(PreviewChecksumAlgo::Sha256);
                             }
-                            if ui.small_button("Compute MD5").clicked() {
+                            if theme::compact_button_ui(ui, "Compute MD5").clicked() {
                                 start_checksum = Some(PreviewChecksumAlgo::Md5);
                             }
                         });
@@ -16656,7 +17199,7 @@ impl RustFmApp {
                                             .map(PreviewChecksumAlgo::label)
                                             .unwrap_or("Hash");
                                         ui.weak(format!("Computing {alg}…"));
-                                        if ui.small_button("Cancel").clicked() {
+                                        if theme::compact_button_ui(ui, "Cancel").clicked() {
                                             cancel_checksum = true;
                                         }
                                     });
@@ -16673,7 +17216,7 @@ impl RustFmApp {
                                         .unwrap_or("Hash");
                                     ui.horizontal(|ui| {
                                         ui.weak(format!("{alg}:"));
-                                        if ui.small_button("Copy").clicked() {
+                                        if theme::compact_button_ui(ui, "Copy").clicked() {
                                             copy_hash_text = Some(hash.clone());
                                         }
                                     });
@@ -16954,7 +17497,7 @@ impl RustFmApp {
                         egui::pos2(chip_rect.left() + 22.0, chip_rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         label,
-                        egui::FontId::proportional(11.5),
+                        theme::scaled_font(11.5, self.prefs.font_scale),
                         fg,
                     );
                     if chip_resp
@@ -17029,16 +17572,14 @@ impl RustFmApp {
             |ui| {
                 ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
                 ui.spacing_mut().item_spacing.x = 5.0;
-                let cur_zoom = self.prefs.zoom_percent.clamp(50, 200);
+                let cur_zoom = self.zoom_percent.clamp(50, 200);
                 let pill_text = if cur_zoom == 100 {
                     egui::RichText::new(format!("{cur_zoom}%"))
-                        .monospace()
-                        .size(11.5)
+                        .font(theme::scaled_mono(11.5, self.prefs.font_scale))
                         .color(pal.text_muted)
                 } else {
                     egui::RichText::new(format!("{cur_zoom}%"))
-                        .monospace()
-                        .size(11.5)
+                        .font(theme::scaled_mono(11.5, self.prefs.font_scale))
                         .strong()
                         .color(pal.accent)
                 };
@@ -17058,16 +17599,58 @@ impl RustFmApp {
                     ))
                     .corner_radius(8.0)
                     .min_size(egui::vec2(44.0, 20.0));
-                if ui
-                    .add(reset_pill)
-                    .on_hover_text(format!(
-                        "Zoom: {cur_zoom}% ({:.0}px grid tiles) — Click or Ctrl+0 to reset",
-                        self.thumb_size
-                    ))
-                    .clicked()
-                {
+                let zoom_mode_hint = if self.prefs.per_folder_zoom {
+                    "Per-folder zoom"
+                } else {
+                    "Global zoom"
+                };
+                let pill_resp = ui.add(reset_pill).on_hover_text(format!(
+                    "Zoom: {cur_zoom}% ({:.0}px grid tiles · {zoom_mode_hint}) — Click or Ctrl+0 to reset · Right-click for zoom options",
+                    self.thumb_size
+                ));
+                if pill_resp.clicked() {
                     self.set_zoom_percent(100);
                 }
+                pill_resp.context_menu(|ui| {
+                    ui.set_min_width(236.0);
+                    ui.set_max_width(264.0);
+                    if dolphin_menu_row(
+                        ui,
+                        Some(if self.prefs.per_folder_zoom {
+                            UiIcon::CheckCircle
+                        } else {
+                            UiIcon::FolderTree
+                        }),
+                        "Remember zoom level per folder",
+                        "",
+                        true,
+                        false,
+                        &pal,
+                    ) {
+                        self.prefs.per_folder_zoom = !self.prefs.per_folder_zoom;
+                        if self.prefs.per_folder_zoom {
+                            self.apply_folder_view_for_active_dir();
+                        } else {
+                            self.default_view_props.zoom_percent = Some(self.zoom_percent);
+                            self.prefs.zoom_percent = self.zoom_percent;
+                        }
+                        self.save_prefs();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if dolphin_menu_row(
+                        ui,
+                        Some(UiIcon::Refresh),
+                        "Reset Zoom (100%)",
+                        "Ctrl+0",
+                        cur_zoom != 100,
+                        false,
+                        &pal,
+                    ) {
+                        self.set_zoom_percent(100);
+                        ui.close();
+                    }
+                });
 
                 if small_icon_button(ui, cur_zoom < 200, UiIcon::Plus, &pal)
                     .on_hover_text("Zoom in +10% (Ctrl++)")
@@ -17078,7 +17661,9 @@ impl RustFmApp {
 
                 let mut slider_zoom = cur_zoom;
                 let prev_sw = ui.spacing().slider_width;
+                let prev_iy = ui.spacing().interact_size.y;
                 ui.spacing_mut().slider_width = slider_w;
+                ui.spacing_mut().interact_size.y = 18.0;
                 let resp = ui.add(
                     egui::Slider::new(&mut slider_zoom, 50..=200)
                         .step_by(10.0)
@@ -17086,12 +17671,9 @@ impl RustFmApp {
                         .trailing_fill(true),
                 );
                 ui.spacing_mut().slider_width = prev_sw;
+                ui.spacing_mut().interact_size.y = prev_iy;
                 if resp.changed() {
-                    self.prefs.zoom_percent = ((slider_zoom.clamp(50, 200) + 5) / 10) * 10;
-                    self.thumb_size = (112.0 * self.prefs.zoom_percent as f32 / 100.0)
-                        .round()
-                        .clamp(56.0, 224.0);
-                    self.status_msg = format!("Zoom: {}%", self.prefs.zoom_percent);
+                    self.set_zoom_percent(slider_zoom);
                     zoom_changed = true;
                 }
 
@@ -17208,18 +17790,19 @@ impl RustFmApp {
         };
 
         let can_overwrite = prompt.can_overwrite;
+        let can_merge = prompt.can_merge;
         if self.conflict_focus_key == 0 {
             self.conflict_focus_key = 1;
-            self.conflict_focus_idx = 2; // Default focus: Auto-Rename
+            self.conflict_focus_idx = if can_merge { 0 } else { 2 }; // Primary: Merge (folders) or Auto-Rename (files)
             self.conflict_opened_frame = Some(self.ui_frame_seq);
         }
-        if !can_overwrite && self.conflict_focus_idx == 0 {
+        if !can_merge && !can_overwrite && self.conflict_focus_idx == 0 {
             self.conflict_focus_idx = 1;
         }
 
         let just_opened = self.conflict_opened_frame == Some(self.ui_frame_seq);
         let allow_keys = is_top_blocking && !just_opened && !egui::Popup::is_any_open(ctx);
-        let min_idx = if can_overwrite { 0 } else { 1 };
+        let min_idx = if can_merge || can_overwrite { 0 } else { 1 };
         let (enter_key, esc_key) = if allow_keys {
             dialog_button_nav_range(ctx, &mut self.conflict_focus_idx, min_idx, 4)
         } else {
@@ -17247,8 +17830,13 @@ impl RustFmApp {
         } else {
             egui::Order::Middle
         };
-        let (def_sz, min_sz, max_sz) = clamped_window_bounds(ctx, 470.0, 300.0, 280.0, 180.0);
-        let win_resp = egui::Window::new("File Conflict")
+        let win_title = if can_merge {
+            "Folder Conflict"
+        } else {
+            "File Conflict"
+        };
+        let (def_sz, min_sz, max_sz) = clamped_window_bounds(ctx, 510.0, 320.0, 300.0, 190.0);
+        let win_resp = egui::Window::new(win_title)
             .order(order)
             .collapsible(false)
             .resizable(false)
@@ -17290,21 +17878,51 @@ impl RustFmApp {
                     });
 
                 ui.add_space(8.0);
-                if can_overwrite {
-                    ui.colored_label(pal.warning, "Overwrite cannot be undone and clears earlier undo history.");
+                if can_merge {
+                    ui.colored_label(
+                        pal.accent,
+                        "Merges contents into the existing folder without deleting untouched files.",
+                    );
+                    ui.weak("Destructive folder overwrite is disabled for safety (colliding files will still prompt).");
+                } else if can_overwrite {
+                    ui.colored_label(
+                        pal.warning,
+                        "Overwrite cannot be undone and clears earlier undo history.",
+                    );
                 } else {
                     ui.weak("Only distinct regular files can be overwritten. Use Auto-Rename to keep both.");
                 }
                 ui.checkbox(apply_all, "Apply to all remaining conflicts");
                 ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
-                    let overwrite = ui.add_enabled_ui(can_overwrite, |ui| {
-                        focused_dialog_button(ui, "Overwrite", focus_idx == 0, true, &pal).clicked()
-                    }).inner;
-                    if can_overwrite && (overwrite || (enter_key && focus_idx == 0))
-                    {
-                        chosen = Some(ConflictAction::Overwrite);
+                ui.horizontal_wrapped(|ui| {
+                    if can_merge {
+                        if focused_dialog_button(ui, "Merge", focus_idx == 0, false, &pal)
+                            .on_hover_text(
+                                "Merge source folder contents into destination without deleting untouched files",
+                            )
+                            .clicked()
+                            || (enter_key && focus_idx == 0)
+                        {
+                            chosen = Some(ConflictAction::Merge);
+                        }
+                        // SAFE-04: keep destructive Overwrite visibly disabled for directories
+                        ui.add_enabled_ui(false, |ui| {
+                            let _ = focused_dialog_button(ui, "Overwrite", false, true, &pal)
+                                .on_disabled_hover_text(
+                                    "Destructive overwrite of folders is disabled (SAFE-04). Use Merge or Auto-Rename.",
+                                );
+                        });
+                    } else {
+                        let overwrite = ui
+                            .add_enabled_ui(can_overwrite, |ui| {
+                                focused_dialog_button(ui, "Overwrite", focus_idx == 0, true, &pal)
+                                    .clicked()
+                            })
+                            .inner;
+                        if can_overwrite && (overwrite || (enter_key && focus_idx == 0)) {
+                            chosen = Some(ConflictAction::Overwrite);
+                        }
                     }
                     if focused_dialog_button(ui, "Skip", focus_idx == 1, false, &pal).clicked()
                         || (enter_key && focus_idx == 1)
@@ -17361,7 +17979,7 @@ impl RustFmApp {
             }
         }
 
-        // 2. Full-window drop overlay when dragging OS files over rust-fm
+        // 2. Full-window drop overlay when dragging OS files over Nautix
         let (hovered_count, shift, pointer_pos) = ctx.input(|i| {
             (
                 i.raw.hovered_files.len(),
@@ -17524,8 +18142,26 @@ impl RustFmApp {
                             let mut submit_clicked = false;
                             let mut cancel_clicked = false;
                             let mut cancel_focused = false;
-                            ui.horizontal(|ui| {
-                                submit_clicked = ui.button("Create").clicked();
+                            ui.add_space(6.0);
+                            let pal_nf = theme::palette(self.theme);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let create_btn = egui::Button::new(
+                                    egui::RichText::new("Create").strong().color(if can_submit {
+                                        pal_nf.on_primary_container
+                                    } else {
+                                        theme::disabled_fg(&pal_nf)
+                                    }),
+                                )
+                                .fill(if can_submit {
+                                    pal_nf.primary_container
+                                } else {
+                                    pal_nf.surface_low
+                                })
+                                .stroke(egui::Stroke::new(
+                                    0.75,
+                                    if can_submit { pal_nf.accent } else { pal_nf.outline_variant },
+                                ));
+                                submit_clicked = ui.add_enabled(can_submit, create_btn).clicked();
                                 let cancel_resp = ui.button("Cancel");
                                 cancel_focused = cancel_resp.has_focus();
                                 cancel_clicked = cancel_resp.clicked();
@@ -17628,8 +18264,26 @@ impl RustFmApp {
                             let mut submit_clicked = false;
                             let mut cancel_clicked = false;
                             let mut cancel_focused = false;
-                            ui.horizontal(|ui| {
-                                submit_clicked = ui.button("Create").clicked();
+                            ui.add_space(6.0);
+                            let pal_nf = theme::palette(self.theme);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let create_btn = egui::Button::new(
+                                    egui::RichText::new("Create").strong().color(if can_submit {
+                                        pal_nf.on_primary_container
+                                    } else {
+                                        theme::disabled_fg(&pal_nf)
+                                    }),
+                                )
+                                .fill(if can_submit {
+                                    pal_nf.primary_container
+                                } else {
+                                    pal_nf.surface_low
+                                })
+                                .stroke(egui::Stroke::new(
+                                    0.75,
+                                    if can_submit { pal_nf.accent } else { pal_nf.outline_variant },
+                                ));
+                                submit_clicked = ui.add_enabled(can_submit, create_btn).clicked();
                                 let cancel_resp = ui.button("Cancel");
                                 cancel_focused = cancel_resp.has_focus();
                                 cancel_clicked = cancel_resp.clicked();
@@ -18542,8 +19196,13 @@ impl RustFmApp {
                             ui.separator();
                             let esc = allow_keys
                                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-                            ui.horizontal(|ui| {
-                                if ui.button("Apply").clicked() {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let apply_btn = egui::Button::new(
+                                    egui::RichText::new("Apply").strong().color(pal.on_primary_container),
+                                )
+                                .fill(pal.primary_container)
+                                .stroke(egui::Stroke::new(0.75, pal.accent));
+                                if ui.add(apply_btn).clicked() {
                                     let snapped_zoom = ((*zoom_percent).clamp(50, 200) + 5) / 10 * 10;
                                     action = Some(ModalAction::ApplyViewStyle {
                                         props: FolderViewProps {
@@ -18560,11 +19219,11 @@ impl RustFmApp {
                                     });
                                     close_modal = true;
                                 }
-                                if ui.button("Reset to Default").clicked() {
-                                    action = Some(ModalAction::ResetViewStyle);
+                                if ui.button("Cancel").clicked() || esc {
                                     close_modal = true;
                                 }
-                                if ui.button("Cancel").clicked() || esc {
+                                if ui.button("Reset to Default").clicked() {
+                                    action = Some(ModalAction::ResetViewStyle);
                                     close_modal = true;
                                 }
                             });
@@ -18789,6 +19448,9 @@ impl RustFmApp {
                     archive_entries,
                     mime_type,
                     default_app,
+                    default_app_user_set: _,
+                    probe_rx: _,
+                    probing,
                     sha256,
                     verify_hash,
                     cover_tex,
@@ -18802,7 +19464,7 @@ impl RustFmApp {
                             *stats_job = None;
                         }
                     }
-                    if *stats_running {
+                    if *stats_running || *probing {
                         ctx.request_repaint_after(Duration::from_millis(120));
                     }
                     if let Sha256State::Computing(rx) = sha256
@@ -18813,13 +19475,17 @@ impl RustFmApp {
                             Err(e) => Sha256State::Error(e),
                         };
                     }
+                    let is_archive_file = !entry.is_dir
+                        && (archives::is_extractable_archive(&entry.path)
+                            || archives::is_peekable_archive(&entry.path));
                     let has_details = audio_meta.is_some()
                         || video_meta.is_some()
                         || image_meta.is_some()
                         || pdf_pages.is_some()
                         || stats.is_some()
                         || *stats_running
-                        || archive_entries.is_some();
+                        || archive_entries.is_some()
+                        || is_archive_file;
                     let can_checksum = !entry.is_dir && !entry.is_symlink;
                     if *tab == PropertiesTab::Details && !has_details {
                         *tab = PropertiesTab::General;
@@ -18840,7 +19506,7 @@ impl RustFmApp {
                         "Image"
                     } else if pdf_pages.is_some() || is_thumbnailable_pdf(&entry.path) {
                         "PDF"
-                    } else if archive_entries.is_some() {
+                    } else if archive_entries.is_some() || is_archive_file {
                         "Archive"
                     } else {
                         "File"
@@ -18881,15 +19547,16 @@ impl RustFmApp {
                     )
                     .frame(
                         egui::Frame::new()
-                            .fill(pal.surface)
+                            .fill(ctx.global_style().visuals.window_fill)
                             .stroke(egui::Stroke::new(1.0, pal.outline_variant))
+                            .shadow(ctx.global_style().visuals.window_shadow)
                             .corner_radius(14.0)
                             .inner_margin(egui::Margin::symmetric(14, 12)),
                     )
                     .show(ctx, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
                         let content_w = ui.available_width().max(260.0);
-                        let card_inner_w = (content_w - 28.0).max(200.0);
+                        let card_inner_w = (content_w - 40.0).max(188.0);
                         let val_col_w = (card_inner_w - 92.0).max(110.0);
 
                         // 1. Sleek Frameless Hero Header
@@ -18945,7 +19612,7 @@ impl RustFmApp {
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(&entry.name)
-                                                    .font(theme::semibold_font(15.0))
+                                                    .font(theme::scaled_semibold(15.0, self.prefs.font_scale))
                                                     .color(pal.text_primary),
                                             )
                                             .truncate(),
@@ -18984,7 +19651,7 @@ impl RustFmApp {
                                             .on_hover_text(&subtitle);
                                         });
 
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
                                             if icon_label_toggle_button(
                                                 ui,
@@ -19009,6 +19676,76 @@ impl RustFmApp {
                                             .clicked()
                                             {
                                                 ctx.copy_text(entry.path.display().to_string());
+                                            }
+                                            if entry.is_dir && !fs_ops::is_gvfs_path(&entry.path) {
+                                                let term_lbl = self
+                                                    .sys_caps
+                                                    .terminals
+                                                    .preferred_terminal_label(
+                                                        effective_terminal_override(
+                                                            &self.prefs.custom_terminal,
+                                                        ),
+                                                    );
+                                                let btn_lbl = match term_lbl.as_deref() {
+                                                    Some(t) => format!("Open in {t}"),
+                                                    None => "Open in Terminal".to_owned(),
+                                                };
+                                                if icon_label_button(
+                                                    ui,
+                                                    term_lbl.is_some(),
+                                                    UiIcon::Terminal,
+                                                    &btn_lbl,
+                                                    &pal,
+                                                )
+                                                .clicked()
+                                                {
+                                                    actions.push(ModalAction::OpenTerminalInDir(
+                                                        entry.path.clone(),
+                                                    ));
+                                                }
+                                            } else if is_archive_file {
+                                                let can_ext = archives::can_extract_with(
+                                                    &entry.path,
+                                                    &self.sys_caps.archives,
+                                                );
+                                                let ext_resp = icon_label_button(
+                                                    ui,
+                                                    can_ext,
+                                                    UiIcon::Extract,
+                                                    "Extract…",
+                                                    &pal,
+                                                );
+                                                if let Some(hint) = (!can_ext).then(|| {
+                                                    archives::missing_tool_hint(
+                                                        &entry.path,
+                                                        &self.sys_caps.archives,
+                                                    )
+                                                }).flatten() {
+                                                    ext_resp.on_hover_text(hint);
+                                                } else if ext_resp.clicked() {
+                                                    actions.push(
+                                                        ModalAction::ExtractArchiveWithMode {
+                                                            archive: entry.path.clone(),
+                                                            mode: ExtractMode::AutodetectSubfolder,
+                                                        },
+                                                    );
+                                                }
+                                                if let Some(gui_mgr) =
+                                                    self.sys_caps.archives.gui_managers.first()
+                                                    && icon_label_button(
+                                                        ui,
+                                                        true,
+                                                        UiIcon::Archive,
+                                                        &format!("Open in {}", gui_mgr.label),
+                                                        &pal,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(ModalAction::LaunchExternalTool {
+                                                        bin: gui_mgr.bin.clone(),
+                                                        paths: vec![entry.path.clone()],
+                                                    });
+                                                }
                                             }
                                         });
                                     },
@@ -19118,7 +19855,15 @@ impl RustFmApp {
                             .min_scrolled_height(80.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.set_max_width(content_w);
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin {
+                                        left: 0,
+                                        right: 12,
+                                        top: 0,
+                                        bottom: 4,
+                                    })
+                                    .show(ui, |ui| {
+                                ui.set_max_width((content_w - 12.0).max(220.0));
                                 ui.spacing_mut().item_spacing.y = 7.0;
                                 match *tab {
                                     PropertiesTab::General => {
@@ -19454,7 +20199,7 @@ impl RustFmApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(
                                                         egui::RichText::new("Storage")
-                                                            .font(theme::semibold_font(12.0))
+                                                            .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                                             .color(pal.text_muted),
                                                     );
                                                     if let Some(m) = &ei.mount {
@@ -19576,7 +20321,7 @@ impl RustFmApp {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label(
                                                     egui::RichText::new("Tags")
-                                                        .font(theme::semibold_font(12.0))
+                                                        .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                                         .color(pal.text_muted),
                                                 );
                                                 for t in item_tags {
@@ -19629,7 +20374,7 @@ impl RustFmApp {
                                                 ui.set_max_width(card_inner_w);
                                                 ui.label(
                                                     egui::RichText::new("Audio Metadata")
-                                                        .font(theme::semibold_font(12.0))
+                                                        .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                                         .color(pal.text_muted),
                                                 );
                                                 ui.add_space(4.0);
@@ -19653,7 +20398,7 @@ impl RustFmApp {
                                                                 ui.add(
                                                                     egui::Label::new(
                                                                         egui::RichText::new(v)
-                                                                            .font(theme::semibold_font(12.0)),
+                                                                            .font(theme::scaled_semibold(12.0, self.prefs.font_scale)),
                                                                     )
                                                                     .truncate(),
                                                                 )
@@ -19712,7 +20457,7 @@ impl RustFmApp {
                                                 ui.set_max_width(card_inner_w);
                                                 ui.label(
                                                     egui::RichText::new("Video Stream")
-                                                        .font(theme::semibold_font(12.0))
+                                                        .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                                         .color(pal.text_muted),
                                                 );
                                                 ui.add_space(4.0);
@@ -19759,7 +20504,7 @@ impl RustFmApp {
                                                 ui.set_max_width(card_inner_w);
                                                 ui.label(
                                                     egui::RichText::new("Image Details")
-                                                        .font(theme::semibold_font(12.0))
+                                                        .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                                         .color(pal.text_muted),
                                                 );
                                                 ui.add_space(4.0);
@@ -19803,7 +20548,7 @@ impl RustFmApp {
                                                 ui.set_max_width(card_inner_w);
                                                 ui.label(
                                                     egui::RichText::new("PDF Document")
-                                                        .font(theme::semibold_font(12.0))
+                                                        .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                                         .color(pal.text_muted),
                                                 );
                                                 ui.add_space(3.0);
@@ -19821,7 +20566,7 @@ impl RustFmApp {
                                                     } else {
                                                         "Folder Contents"
                                                     })
-                                                    .font(theme::semibold_font(12.0))
+                                                    .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                                     .color(pal.text_muted),
                                                 );
                                                 ui.add_space(4.0);
@@ -19860,33 +20605,85 @@ impl RustFmApp {
                                             });
                                         }
 
-                                        if let Some(cnt) = *archive_entries {
+                                        if archive_entries.is_some() || is_archive_file {
                                             props_section_frame(&pal).show(ui, |ui| {
                                                 ui.set_width(card_inner_w);
                                                 ui.set_max_width(card_inner_w);
                                                 ui.label(
                                                     egui::RichText::new("Archive Summary")
-                                                        .font(theme::semibold_font(12.0))
+                                                        .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                                         .color(pal.text_muted),
                                                 );
                                                 ui.add_space(4.0);
-                                                ui.horizontal(|ui| {
+                                                if let Some(cnt) = *archive_entries {
                                                     ui.label(format!(
                                                         "{} archived item(s)",
                                                         format_count_with_commas(cnt as u64)
                                                     ));
-                                                    if icon_label_button(
+                                                } else if *probing {
+                                                    ui.weak("Inspecting archive contents…");
+                                                }
+                                                ui.add_space(4.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let can_peek = archives::can_peek_with(
+                                                        &entry.path,
+                                                        &self.sys_caps.archives,
+                                                    );
+                                                    let peek_resp = icon_label_button(
                                                         ui,
-                                                        true,
+                                                        can_peek,
                                                         UiIcon::OpenFile,
                                                         "Peek Contents…",
                                                         &pal,
-                                                    )
-                                                    .clicked()
-                                                    {
+                                                    );
+                                                    if can_peek && peek_resp.clicked() {
                                                         actions.push(ModalAction::OpenArchivePeek(
                                                             entry.path.clone(),
                                                         ));
+                                                    } else if !can_peek
+                                                        && let Some(h) = archives::missing_tool_hint(
+                                                            &entry.path,
+                                                            &self.sys_caps.archives,
+                                                        )
+                                                    {
+                                                        peek_resp.on_hover_text(h);
+                                                    }
+                                                    let can_ext = archives::can_extract_with(
+                                                        &entry.path,
+                                                        &self.sys_caps.archives,
+                                                    );
+                                                    let ext_resp = icon_label_button(
+                                                        ui,
+                                                        can_ext,
+                                                        UiIcon::Extract,
+                                                        "Extract…",
+                                                        &pal,
+                                                    );
+                                                    if can_ext && ext_resp.clicked() {
+                                                        actions.push(
+                                                            ModalAction::ExtractArchiveWithMode {
+                                                                archive: entry.path.clone(),
+                                                                mode: ExtractMode::AutodetectSubfolder,
+                                                            },
+                                                        );
+                                                    }
+                                                    if let Some(gui_mgr) =
+                                                        self.sys_caps.archives.gui_managers.first()
+                                                        && icon_label_button(
+                                                            ui,
+                                                            true,
+                                                            UiIcon::Archive,
+                                                            &format!("Open in {}", gui_mgr.label),
+                                                            &pal,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions.push(
+                                                            ModalAction::LaunchExternalTool {
+                                                                bin: gui_mgr.bin.clone(),
+                                                                paths: vec![entry.path.clone()],
+                                                            },
+                                                        );
                                                     }
                                                 });
                                             });
@@ -19905,7 +20702,7 @@ impl RustFmApp {
                                                             "{}:{}",
                                                             ei.owner, ei.group
                                                         ))
-                                                        .font(theme::semibold_font(12.0)),
+                                                        .font(theme::scaled_semibold(12.0, self.prefs.font_scale)),
                                                     );
                                                     ui.weak(format!("({}:{})", ei.uid, ei.gid));
                                                 }
@@ -19939,7 +20736,7 @@ impl RustFmApp {
                                             ui.set_max_width(card_inner_w);
                                             ui.label(
                                                 egui::RichText::new("Access Permissions")
-                                                    .font(theme::semibold_font(12.0))
+                                                    .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                                     .color(pal.text_muted),
                                             );
                                             ui.add_space(5.0);
@@ -19967,7 +20764,7 @@ impl RustFmApp {
                                                         ] {
                                                             ui.label(
                                                                 egui::RichText::new(scope_lbl)
-                                                                    .font(theme::semibold_font(12.0)),
+                                                                    .font(theme::scaled_semibold(12.0, self.prefs.font_scale)),
                                                             );
                                                             for bit in [r_bit, w_bit, x_bit] {
                                                                 let mut enabled =
@@ -20075,7 +20872,7 @@ impl RustFmApp {
                                                 );
                                                 ui.label(
                                                     egui::RichText::new("Integrity Checksums")
-                                                        .font(theme::semibold_font(12.0)),
+                                                        .font(theme::scaled_semibold(12.0, self.prefs.font_scale)),
                                                 );
                                             });
                                             ui.add_space(6.0);
@@ -20249,19 +21046,22 @@ impl RustFmApp {
                                         });
                                     }
                                 }
+                                    });
                             });
 
-                        // 4. Pinned Clean Footer (fixed 34px height <= FOOTER_RESERVE)
+                        // 4. Pinned Clean Footer (fixed 34px height <= FOOTER_RESERVE, clear of resize grip)
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.separator();
                         ui.allocate_ui_with_layout(
                             egui::vec2(content_w, 26.0),
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
+                                ui.add_space(10.0);
                                 if ui
                                     .add(
                                         egui::Button::new(egui::RichText::new("Close").size(12.5))
                                             .fill(pal.surface_high)
+                                            .stroke(egui::Stroke::new(0.75, pal.outline_variant))
                                             .corner_radius(9.0),
                                     )
                                     .clicked()
@@ -20294,15 +21094,16 @@ impl RustFmApp {
                     )
                     .frame(
                         egui::Frame::new()
-                            .fill(pal.surface)
+                            .fill(ctx.global_style().visuals.window_fill)
                             .stroke(egui::Stroke::new(1.0, pal.outline_variant))
+                            .shadow(ctx.global_style().visuals.window_shadow)
                             .corner_radius(14.0)
                             .inner_margin(egui::Margin::symmetric(14, 12)),
                     )
                     .show(ctx, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
                         let content_w = ui.available_width().max(260.0);
-                        let card_inner_w = (content_w - 28.0).max(200.0);
+                        let card_inner_w = (content_w - 40.0).max(188.0);
                         let val_col_w = (card_inner_w - 92.0).max(110.0);
 
                         // 1. Sleek Frameless Hero Header
@@ -20339,7 +21140,7 @@ impl RustFmApp {
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(&drive.label)
-                                                    .font(theme::semibold_font(15.0))
+                                                    .font(theme::scaled_semibold(15.0, self.prefs.font_scale))
                                                     .color(pal.text_primary),
                                             )
                                             .truncate(),
@@ -20401,7 +21202,15 @@ impl RustFmApp {
                             .min_scrolled_height(80.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.set_max_width(content_w);
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin {
+                                        left: 0,
+                                        right: 12,
+                                        top: 0,
+                                        bottom: 4,
+                                    })
+                                    .show(ui, |ui| {
+                                ui.set_max_width((content_w - 12.0).max(220.0));
                                 ui.spacing_mut().item_spacing.y = 7.0;
 
                                 // 2. Storage Breakdown & Inodes Card
@@ -20418,7 +21227,7 @@ impl RustFmApp {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 egui::RichText::new("Storage Capacity")
-                                                    .font(theme::semibold_font(12.0))
+                                                    .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                                     .color(pal.text_muted),
                                             );
                                             ui.with_layout(
@@ -20516,7 +21325,7 @@ impl RustFmApp {
                                     } else {
                                         ui.label(
                                             egui::RichText::new("Storage Capacity")
-                                                .font(theme::semibold_font(12.0))
+                                                .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                                 .color(pal.text_muted),
                                         );
                                         ui.add_space(3.0);
@@ -20575,7 +21384,7 @@ impl RustFmApp {
                                     ui.set_max_width(card_inner_w);
                                     ui.label(
                                         egui::RichText::new("Device & Mount")
-                                            .font(theme::semibold_font(12.0))
+                                            .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
                                             .color(pal.text_muted),
                                     );
                                     ui.add_space(4.0);
@@ -20758,6 +21567,7 @@ impl RustFmApp {
                                             }
                                         });
                                 });
+                                    });
                             });
 
                         // 3. Pinned Clean Footer
@@ -20843,8 +21653,7 @@ impl RustFmApp {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.weak("Insert token:");
                                     for (tok, desc) in bulk_rename::available_pattern_tokens() {
-                                        if ui
-                                            .small_button(*tok)
+                                        if theme::compact_button_ui(ui, *tok)
                                             .on_hover_text(*desc)
                                             .clicked()
                                         {
@@ -20870,6 +21679,7 @@ impl RustFmApp {
                                     }
                                 });
                             } else {
+                            let col_input_w = ((ui.available_width() - 165.0) * 0.5).clamp(130.0, 260.0);
                             egui::Grid::new(("bulk_rename_controls", win.id))
                                 .num_columns(4)
                                 .spacing([10.0, 6.0])
@@ -20878,7 +21688,7 @@ impl RustFmApp {
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut config.find)
-                                                .desired_width(170.0)
+                                                .desired_width(col_input_w)
                                                 .hint_text("text or regex"),
                                         )
                                         .changed()
@@ -20889,7 +21699,7 @@ impl RustFmApp {
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut config.replace)
-                                                .desired_width(170.0)
+                                                .desired_width(col_input_w)
                                                 .hint_text("replacement"),
                                         )
                                         .changed()
@@ -20902,7 +21712,7 @@ impl RustFmApp {
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut config.prefix)
-                                                .desired_width(170.0),
+                                                .desired_width(col_input_w),
                                         )
                                         .changed()
                                     {
@@ -20912,7 +21722,7 @@ impl RustFmApp {
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut config.suffix)
-                                                .desired_width(170.0),
+                                                .desired_width(col_input_w),
                                         )
                                         .changed()
                                     {
@@ -20986,28 +21796,72 @@ impl RustFmApp {
                             }
 
                             ui.separator();
+                            let prev_avail_w = ui.available_width().max(300.0);
+                            let name_col_w = ((prev_avail_w - 56.0) * 0.5).max(110.0);
                             egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin {
+                                        left: 0,
+                                        right: 12,
+                                        top: 0,
+                                        bottom: 4,
+                                    })
+                                    .show(ui, |ui| {
                                 egui::Grid::new(("bulk_preview_grid", win.id))
                                     .num_columns(3)
                                     .striped(true)
-                                    .spacing([14.0, 4.0])
+                                    .spacing([12.0, 4.0])
+                                    .min_col_width(24.0)
                                     .show(ui, |ui| {
-                                        ui.strong("Original");
+                                        ui.add_sized(
+                                            [name_col_w, 18.0],
+                                            egui::Label::new(egui::RichText::new("Original").strong()).truncate(),
+                                        );
                                         ui.strong("→");
-                                        ui.strong("New Name");
+                                        ui.add_sized(
+                                            [name_col_w, 18.0],
+                                            egui::Label::new(egui::RichText::new("New Name").strong()).truncate(),
+                                        );
                                         ui.end_row();
                                         for item in &plan.rows {
-                                            ui.label(&item.old_name);
+                                            ui.add_sized(
+                                                [name_col_w, 18.0],
+                                                egui::Label::new(&item.old_name).truncate(),
+                                            )
+                                            .on_hover_text(&item.old_name);
                                             ui.weak("→");
                                             if let Some(err) = &item.conflict {
-                                                ui.colored_label(pal.danger, format!("{} ({err})", item.new_name));
+                                                let txt = format!("{} ({err})", item.new_name);
+                                                ui.add_sized(
+                                                    [name_col_w, 18.0],
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&txt).color(pal.danger),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&txt);
                                             } else if item.changed {
-                                                ui.colored_label(pal.accent, &item.new_name);
+                                                ui.add_sized(
+                                                    [name_col_w, 18.0],
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&item.new_name).color(pal.accent),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&item.new_name);
                                             } else {
-                                                ui.weak(&item.new_name);
+                                                ui.add_sized(
+                                                    [name_col_w, 18.0],
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&item.new_name).color(pal.text_muted),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&item.new_name);
                                             }
                                             ui.end_row();
                                         }
+                                    });
                                     });
                             });
 
@@ -21216,7 +22070,7 @@ impl RustFmApp {
                                                 .map(|kb| kb.saturating_mul(1024));
                                         }
                                     });
-                                    if !facets.is_default() && ui.small_button("Clear").clicked() {
+                                    if !facets.is_default() && theme::compact_button_ui(ui, "Clear").clicked() {
                                         let sc = facets.scope;
                                         *facets = SearchFacets {
                                             scope: sc,
@@ -21396,8 +22250,9 @@ impl RustFmApp {
                     clamped_mdi_window(ctx, title, win_id, &mut is_open, default_pos, 760.0, 560.0, 340.0, 260.0)
                         .frame(
                             egui::Frame::new()
-                                .fill(pal.surface)
+                                .fill(ctx.global_style().visuals.window_fill)
                                 .stroke(egui::Stroke::new(1.0, pal.outline_variant))
+                                .shadow(ctx.global_style().visuals.window_shadow)
                                 .corner_radius(14.0)
                                 .inner_margin(12.0),
                         )
@@ -21668,8 +22523,9 @@ impl RustFmApp {
                     clamped_mdi_window(ctx, "Command Palette", win_id, &mut is_open, default_pos, 560.0, 400.0, 300.0, 240.0)
                         .frame(
                             egui::Frame::new()
-                                .fill(pal.surface)
+                                .fill(ctx.global_style().visuals.window_fill)
                                 .stroke(egui::Stroke::new(1.0, pal.outline_variant))
+                                .shadow(ctx.global_style().visuals.window_shadow)
                                 .corner_radius(14.0)
                                 .inner_margin(12.0),
                         )
@@ -21698,13 +22554,23 @@ impl RustFmApp {
                                 *selected_idx = 0;
                             }
                             ui.add_space(6.0);
+                            let fs = self.prefs.font_scale;
+                            let pal_row_h = (28.0 * theme::sanitize_font_scale(fs).max(1.0)).round();
                             egui::ScrollArea::vertical()
-                                .max_height(330.0)
+                                .max_height(308.0)
                                 .show(ui, |ui| {
+                                    egui::Frame::new()
+                                        .inner_margin(egui::Margin {
+                                            left: 0,
+                                            right: 12,
+                                            top: 0,
+                                            bottom: 4,
+                                        })
+                                        .show(ui, |ui| {
                                     for (idx, item) in items.iter().enumerate() {
                                         let is_sel = idx == *selected_idx;
                                         let (rect, row_resp) = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), 28.0),
+                                            egui::vec2(ui.available_width(), pal_row_h),
                                             egui::Sense::click(),
                                         );
                                         if is_sel {
@@ -21721,7 +22587,7 @@ impl RustFmApp {
                                             egui::pos2(rect.left() + 10.0, rect.center().y),
                                             egui::Align2::LEFT_CENTER,
                                             format!("[{}] {}", item.category, item.title),
-                                            egui::FontId::proportional(13.0),
+                                            theme::scaled_font(13.0, fs),
                                             fg,
                                         );
                                         if !item.shortcut.is_empty() {
@@ -21729,7 +22595,7 @@ impl RustFmApp {
                                                 egui::pos2(rect.right() - 10.0, rect.center().y),
                                                 egui::Align2::RIGHT_CENTER,
                                                 &item.shortcut,
-                                                egui::FontId::monospace(11.5),
+                                                theme::scaled_mono(11.5, fs),
                                                 pal.text_muted,
                                             );
                                         }
@@ -21741,7 +22607,12 @@ impl RustFmApp {
                                     if items.is_empty() {
                                         ui.weak("No matching commands.");
                                     }
+                                        });
                                 });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.weak(format!("{} command(s) · ↑↓ navigate · Enter run · Esc close", items.len()));
+                            });
                         });
                 }
                 FloatingKind::OpenWith {
@@ -21781,6 +22652,14 @@ impl RustFmApp {
                             egui::ScrollArea::vertical()
                                 .max_height(240.0)
                                 .show(ui, |ui| {
+                                    egui::Frame::new()
+                                        .inner_margin(egui::Margin {
+                                            left: 0,
+                                            right: 12,
+                                            top: 0,
+                                            bottom: 4,
+                                        })
+                                        .show(ui, |ui| {
                                     let mut shown_rec_header = false;
                                     let mut shown_all_header = false;
                                     for app in apps.iter() {
@@ -21808,40 +22687,67 @@ impl RustFmApp {
                                             format!("{}{badge} — {}", app.name, app.generic_name)
                                         };
                                         if *default_mode {
-                                            ui.horizontal(|ui| {
-                                                ui.label(&label);
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        if ui.small_button("Set as Default & Open").clicked() {
-                                                            actions.push(ModalAction::LaunchWithApp {
-                                                                app: app.clone(),
-                                                                targets: targets.clone(),
-                                                                mime: mime.clone(),
-                                                                set_default: true,
-                                                            });
-                                                            close_this = true;
-                                                        }
-                                                        if ui.small_button("Set as Default").clicked() {
-                                                            actions.push(ModalAction::SetDefaultApp {
-                                                                mime: mime.clone(),
-                                                                desktop_id: app.desktop_id.clone(),
-                                                            });
-                                                            close_this = true;
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        } else if ui.selectable_label(app.is_default, label).clicked() {
-                                            actions.push(ModalAction::LaunchWithApp {
-                                                app: app.clone(),
-                                                targets: targets.clone(),
-                                                mime: mime.clone(),
-                                                set_default: *set_as_default,
-                                            });
-                                            close_this = true;
+                                            let row_w = ui.available_width().max(240.0);
+                                            let buttons_w = 248.0;
+                                            let label_w = (row_w - buttons_w - 10.0).max(80.0);
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(row_w, 24.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(label_w, 24.0),
+                                                        egui::Layout::left_to_right(egui::Align::Center),
+                                                        |ui| {
+                                                            ui.set_max_width(label_w);
+                                                            ui.add(egui::Label::new(&label).truncate())
+                                                                .on_hover_text(&label);
+                                                        },
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                        |ui| {
+                                                            if theme::compact_button_ui(ui, "Set as Default & Open").clicked() {
+                                                                actions.push(ModalAction::LaunchWithApp {
+                                                                    app: app.clone(),
+                                                                    targets: targets.clone(),
+                                                                    mime: mime.clone(),
+                                                                    set_default: true,
+                                                                });
+                                                                close_this = true;
+                                                            }
+                                                            if theme::compact_button_ui(ui, "Set as Default").clicked() {
+                                                                actions.push(ModalAction::SetDefaultApp {
+                                                                    mime: mime.clone(),
+                                                                    desktop_id: app.desktop_id.clone(),
+                                                                });
+                                                                close_this = true;
+                                                            }
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        } else {
+                                            let row_w = ui.available_width().max(180.0);
+                                            let resp = ui.add_sized(
+                                                [row_w, 22.0],
+                                                egui::Button::selectable(
+                                                    app.is_default,
+                                                    egui::RichText::new(&label),
+                                                )
+                                                .truncate(),
+                                            );
+                                            if resp.on_hover_text(&label).clicked() {
+                                                actions.push(ModalAction::LaunchWithApp {
+                                                    app: app.clone(),
+                                                    targets: targets.clone(),
+                                                    mime: mime.clone(),
+                                                    set_default: *set_as_default,
+                                                });
+                                                close_this = true;
+                                            }
                                         }
                                     }
+                                        });
                                 });
 
                             ui.separator();
@@ -21905,17 +22811,18 @@ impl RustFmApp {
                         Vec::new()
                     };
 
-                    clamped_mdi_window(ctx, "Preferences — rust-fm", win_id, &mut is_open, default_pos, 730.0, 520.0, 360.0, 280.0)
+                    clamped_mdi_window(ctx, "Preferences — Nautix", win_id, &mut is_open, default_pos, 740.0, 530.0, 360.0, 280.0)
                         .frame(
                             egui::Frame::new()
-                                .fill(pal.surface)
+                                .fill(ctx.global_style().visuals.window_fill)
                                 .stroke(egui::Stroke::new(1.0, pal.outline_variant))
+                                .shadow(ctx.global_style().visuals.window_shadow)
                                 .corner_radius(14.0)
                                 .inner_margin(12.0),
                         )
                         .show(ctx, |ui| {
-                            let body_h = (ui.available_height() - 42.0).clamp(140.0, 440.0);
-                            let rail_w = (ui.available_width() * 0.28).clamp(132.0, 180.0);
+                            let body_h = (ui.available_height() - 42.0).clamp(140.0, 450.0);
+                            let rail_w = (ui.available_width() * 0.28).clamp(132.0, 184.0);
                             let mut swap_conflict: Option<PendingShortcutConflict> = None;
                             let mut clear_conflict = false;
                             ui.horizontal(|ui| {
@@ -21927,6 +22834,7 @@ impl RustFmApp {
                                             .id_salt(("settings_tabs_scroll", win.id))
                                             .max_height(body_h)
                                             .show(ui, |ui| {
+                                                let pill_w = (rail_w - 8.0).max(116.0);
                                                 for (st, lbl) in [
                                                     (SettingsTab::Appearance, "Appearance"),
                                                     (SettingsTab::Behavior, "Behavior"),
@@ -21936,8 +22844,13 @@ impl RustFmApp {
                                                     (SettingsTab::Toolbar, "Toolbar"),
                                                     (SettingsTab::Shortcuts, "Shortcuts"),
                                                     (SettingsTab::Advanced, "Advanced"),
+                                                    (SettingsTab::System, "System"),
                                                 ] {
-                                                    if ui.selectable_label(*tab == st, lbl).clicked() {
+                                                    let active = *tab == st;
+                                                    let btn = egui::Button::selectable(active, lbl)
+                                                        .min_size(egui::vec2(pill_w, 26.0))
+                                                        .corner_radius(8.0);
+                                                    if ui.add_sized([pill_w, 26.0], btn).clicked() {
                                                         if *tab == SettingsTab::Shortcuts && st != SettingsTab::Shortcuts {
                                                             self.rebinding_action = None;
                                                             self.rebind_conflict = None;
@@ -21972,7 +22885,7 @@ impl RustFmApp {
                                                 SettingsTab::Appearance => {
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Theme").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Theme").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.label(egui::RichText::new("Choose a Material 3 color palette").size(11.5).color(pal.text_muted));
                                                         ui.add_space(4.0);
                                                         ui.horizontal_wrapped(|ui| {
@@ -21985,7 +22898,7 @@ impl RustFmApp {
                                                             ] {
                                                                 let p = theme::palette(tid);
                                                                 let selected = self.theme == tid;
-                                                                let font = egui::FontId::proportional(13.0);
+                                                                let font = theme::scaled_font(13.0, self.prefs.font_scale);
                                                                 let text_col = if selected {
                                                                     pal.on_primary_container
                                                                 } else {
@@ -22047,23 +22960,21 @@ impl RustFmApp {
 
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Typography").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Typography").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
+                                                        let auto_ui_lbl = theme::auto_ui_font_label(&self.sys_caps.fonts);
+                                                        let auto_mono_lbl = theme::auto_mono_font_label(&self.sys_caps.fonts);
                                                         ui.horizontal_wrapped(|ui| {
                                                             ui.label("UI Font:");
-                                                            let cur_sans = if self.prefs.ui_font == "auto" {
-                                                                "Auto (Best Installed)".to_owned()
-                                                            } else {
-                                                                sans_opts
-                                                                    .iter()
-                                                                    .find(|f| f.id == self.prefs.ui_font || f.label == self.prefs.ui_font)
-                                                                    .map(|f| f.label.clone())
-                                                                    .unwrap_or_else(|| self.prefs.ui_font.clone())
-                                                            };
+                                                            let cur_sans = theme::resolve_font_display_label(
+                                                                &self.prefs.ui_font,
+                                                                &sans_opts,
+                                                                &auto_ui_lbl,
+                                                            );
                                                             egui::ComboBox::from_id_salt("settings_ui_font")
                                                                 .selected_text(cur_sans)
                                                                 .show_ui(ui, |ui| {
-                                                                    if ui.selectable_label(self.prefs.ui_font == "auto", "Auto (Best Installed)").clicked() {
+                                                                    if ui.selectable_label(self.prefs.ui_font == "auto", &auto_ui_lbl).clicked() {
                                                                         self.prefs.ui_font = "auto".to_owned();
                                                                         fonts_changed = true;
                                                                         prefs_dirty = true;
@@ -22079,19 +22990,15 @@ impl RustFmApp {
                                                         });
                                                         ui.horizontal_wrapped(|ui| {
                                                             ui.label("Monospace Font:");
-                                                            let cur_mono = if self.prefs.mono_font == "auto" {
-                                                                "Auto (Best Installed)".to_owned()
-                                                            } else {
-                                                                mono_opts
-                                                                    .iter()
-                                                                    .find(|f| f.id == self.prefs.mono_font || f.label == self.prefs.mono_font)
-                                                                    .map(|f| f.label.clone())
-                                                                    .unwrap_or_else(|| self.prefs.mono_font.clone())
-                                                            };
+                                                            let cur_mono = theme::resolve_font_display_label(
+                                                                &self.prefs.mono_font,
+                                                                &mono_opts,
+                                                                &auto_mono_lbl,
+                                                            );
                                                             egui::ComboBox::from_id_salt("settings_mono_font")
                                                                 .selected_text(cur_mono)
                                                                 .show_ui(ui, |ui| {
-                                                                    if ui.selectable_label(self.prefs.mono_font == "auto", "Auto (Best Installed)").clicked() {
+                                                                    if ui.selectable_label(self.prefs.mono_font == "auto", &auto_mono_lbl).clicked() {
                                                                         self.prefs.mono_font = "auto".to_owned();
                                                                         fonts_changed = true;
                                                                         prefs_dirty = true;
@@ -22111,6 +23018,7 @@ impl RustFmApp {
                                                                 .add(
                                                                     egui::Slider::new(&mut self.prefs.font_scale, 0.85..=1.35)
                                                                         .step_by(0.05)
+                                                                        .fixed_decimals(2)
                                                                         .suffix("x"),
                                                                 )
                                                                 .changed()
@@ -22123,7 +23031,7 @@ impl RustFmApp {
 
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Layout & Visual Indicators").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Layout & Visual Indicators").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         if m3_setting_switch_row(
                                                             ui,
@@ -22180,7 +23088,7 @@ impl RustFmApp {
                                                         .format_label();
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Opening Items").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Opening Items").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.horizontal_wrapped(|ui| {
                                                             if ui.radio_value(&mut self.prefs.single_click_open, false, "Double-click to open").changed() {
                                                                 prefs_dirty = true;
@@ -22192,7 +23100,7 @@ impl RustFmApp {
                                                     });
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Safety & Editing").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Safety & Editing").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         if m3_setting_switch_row(ui, &mut self.prefs.confirm_trash, "Confirm before moving items to Trash", None, &pal) {
                                                             prefs_dirty = true;
@@ -22245,7 +23153,7 @@ impl RustFmApp {
                                                     });
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Startup & Session").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Startup & Session").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         if m3_setting_switch_row(ui, &mut self.prefs.restore_session_tabs, "Restore previous tabs on startup", None, &pal) {
                                                             prefs_dirty = true;
@@ -22286,7 +23194,7 @@ impl RustFmApp {
                                                 SettingsTab::ViewsSorting => {
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Default View & Zoom").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Default View & Zoom").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         ui.horizontal_wrapped(|ui| {
                                                             for (vm, lbl) in [
@@ -22309,14 +23217,35 @@ impl RustFmApp {
                                                                 )
                                                                 .changed()
                                                             {
-                                                                self.prefs.zoom_percent =
-                                                                    ((self.prefs.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
-                                                                self.thumb_size = (112.0 * self.prefs.zoom_percent as f32 / 100.0)
+                                                                let snapped = ((self.prefs.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
+                                                                self.prefs.zoom_percent = snapped;
+                                                                self.zoom_percent = snapped;
+                                                                self.default_view_props.zoom_percent = Some(snapped);
+                                                                self.thumb_size = (112.0 * snapped as f32 / 100.0)
                                                                     .round()
                                                                     .clamp(56.0, 224.0);
                                                                 prefs_dirty = true;
                                                             }
                                                         });
+                                                        ui.add_space(4.0);
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut self.prefs.per_folder_zoom,
+                                                                "Remember zoom level per folder",
+                                                            )
+                                                            .on_hover_text(
+                                                                "When off, zoom changes apply globally across all folders, tabs, and split panes",
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            if self.prefs.per_folder_zoom {
+                                                                self.apply_folder_view_for_active_dir();
+                                                            } else {
+                                                                self.default_view_props.zoom_percent = Some(self.zoom_percent);
+                                                                self.prefs.zoom_percent = self.zoom_percent;
+                                                            }
+                                                            prefs_dirty = true;
+                                                        }
                                                         ui.add_space(4.0);
                                                         ui.horizontal_wrapped(|ui| {
                                                             ui.label("Group By:");
@@ -22331,7 +23260,7 @@ impl RustFmApp {
                                                     });
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Sorting").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Sorting").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         if m3_setting_switch_row(ui, &mut self.prefs.dirs_first, "Sort folders before files", None, &pal) {
                                                             reload_needed = true;
@@ -22358,7 +23287,7 @@ impl RustFmApp {
                                                     });
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Formatting & List Columns").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Formatting & List Columns").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         ui.horizontal_wrapped(|ui| {
                                                             ui.label("Size format:");
@@ -22429,7 +23358,7 @@ impl RustFmApp {
                                                 SettingsTab::ThumbnailsPreview => {
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Thumbnails").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Thumbnails").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         if m3_setting_switch_row(ui, &mut self.prefs.thumbs_enabled, "Enable thumbnails in Grid View", None, &pal) {
                                                             prefs_dirty = true;
@@ -22447,20 +23376,75 @@ impl RustFmApp {
                                                         }
                                                         ui.add_enabled_ui(self.prefs.thumbs_enabled, |ui| {
                                                             ui.add_space(4.0);
+                                                            let media_caps = &self.sys_caps.media;
+                                                            let has_video_tool = media_caps.ffmpeg.is_some()
+                                                                || media_caps.ffmpegthumbnailer.is_some();
+                                                            let has_audio_tool = media_caps.ffmpeg.is_some()
+                                                                || media_caps.ffprobe.is_some();
+                                                            let has_pdf_tool = media_caps.pdftoppm.is_some();
+                                                            let has_svg_tool = media_caps.rsvg_convert.is_some();
                                                             ui.horizontal_wrapped(|ui| {
                                                                 if ui.checkbox(&mut self.prefs.thumbs_images, "Images").changed() {
                                                                     prefs_dirty = true;
                                                                 }
-                                                                if ui.checkbox(&mut self.prefs.thumbs_videos, "Videos").changed() {
+                                                                let vid_lbl = if has_video_tool {
+                                                                    "Videos"
+                                                                } else {
+                                                                    "Videos (requires ffmpeg)"
+                                                                };
+                                                                if ui.checkbox(&mut self.prefs.thumbs_videos, vid_lbl)
+                                                                    .on_hover_text(if has_video_tool {
+                                                                        "Generate video frame thumbnails"
+                                                                    } else {
+                                                                        "Install ffmpeg or ffmpegthumbnailer for video thumbnails"
+                                                                    })
+                                                                    .changed()
+                                                                {
                                                                     prefs_dirty = true;
                                                                 }
-                                                                if ui.checkbox(&mut self.prefs.thumbs_audio, "Audio album covers").changed() {
+                                                                let aud_lbl = if has_audio_tool {
+                                                                    "Audio album covers"
+                                                                } else {
+                                                                    "Audio album covers (requires ffmpeg)"
+                                                                };
+                                                                if ui.checkbox(&mut self.prefs.thumbs_audio, aud_lbl)
+                                                                    .on_hover_text(if has_audio_tool {
+                                                                        "Extract embedded album art"
+                                                                    } else {
+                                                                        "Install ffmpeg for audio cover extraction"
+                                                                    })
+                                                                    .changed()
+                                                                {
                                                                     prefs_dirty = true;
                                                                 }
-                                                                if ui.checkbox(&mut self.prefs.thumbs_pdfs, "PDFs").changed() {
+                                                                let pdf_lbl = if has_pdf_tool {
+                                                                    "PDFs"
+                                                                } else {
+                                                                    "PDFs (requires pdftoppm)"
+                                                                };
+                                                                if ui.checkbox(&mut self.prefs.thumbs_pdfs, pdf_lbl)
+                                                                    .on_hover_text(if has_pdf_tool {
+                                                                        "Render first page of PDF files"
+                                                                    } else {
+                                                                        "Install poppler (pdftoppm) for PDF thumbnails"
+                                                                    })
+                                                                    .changed()
+                                                                {
                                                                     prefs_dirty = true;
                                                                 }
-                                                                if ui.checkbox(&mut self.prefs.thumbs_svgs, "SVGs").changed() {
+                                                                let svg_lbl = if has_svg_tool {
+                                                                    "SVGs"
+                                                                } else {
+                                                                    "SVGs (requires rsvg-convert)"
+                                                                };
+                                                                if ui.checkbox(&mut self.prefs.thumbs_svgs, svg_lbl)
+                                                                    .on_hover_text(if has_svg_tool {
+                                                                        "Render SVG vector thumbnails"
+                                                                    } else {
+                                                                        "Install librsvg (rsvg-convert) for SVG thumbnails"
+                                                                    })
+                                                                    .changed()
+                                                                {
                                                                     prefs_dirty = true;
                                                                 }
                                                             });
@@ -22480,7 +23464,7 @@ impl RustFmApp {
                                                     });
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Preview & Disk Usage").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Preview & Disk Usage").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         if m3_setting_switch_row(ui, &mut self.show_preview, "Show Preview Inspector Pane", None, &pal) {
                                                             if self.show_preview {
@@ -22509,7 +23493,7 @@ impl RustFmApp {
                                                 SettingsTab::Sidebar => {
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Sidebar Mode & Sections").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Sidebar Mode & Sections").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         if m3_setting_switch_row(
                                                             ui,
@@ -22567,7 +23551,7 @@ impl RustFmApp {
                                                 SettingsTab::Toolbar => {
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Customizable Toolbar Buttons").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Customizable Toolbar Buttons").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.label(egui::RichText::new("Toggle buttons shown on the Row 2 action toolbar").size(11.5).color(pal.text_muted));
                                                         ui.add_space(6.0);
                                                         let toolbar_items: &[(&str, &str)] = &[
@@ -22608,9 +23592,9 @@ impl RustFmApp {
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
                                                         ui.horizontal(|ui| {
-                                                            ui.label(egui::RichText::new("Keyboard Shortcuts").font(theme::semibold_font(13.5)));
+                                                            ui.label(egui::RichText::new("Keyboard Shortcuts").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                if ui.small_button("Reset All").clicked() {
+                                                                if theme::compact_button_ui(ui, "Reset All").clicked() {
                                                                     self.shortcut_store.reset_all();
                                                                     self.save_shortcuts();
                                                                     self.rebinding_action = None;
@@ -22693,11 +23677,11 @@ impl RustFmApp {
                                                                     ui.colored_label(pal.warning, msg);
                                                                     ui.horizontal(|ui| {
                                                                         if is_action_conflict
-                                                                            && ui.small_button("Swap Bindings").clicked()
+                                                                            && theme::compact_button_ui(ui, "Swap Bindings").clicked()
                                                                         {
                                                                             swap_conflict = Some(conflict.clone());
                                                                         }
-                                                                        if ui.small_button("Cancel").clicked() {
+                                                                        if theme::compact_button_ui(ui, "Cancel").clicked() {
                                                                             clear_conflict = true;
                                                                         }
                                                                     });
@@ -22732,8 +23716,7 @@ impl RustFmApp {
                                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                                     |ui| {
                                                                         if is_custom
-                                                                            && ui
-                                                                                .small_button("Reset")
+                                                                            && theme::compact_button_ui(ui, "Reset")
                                                                                 .on_hover_text("Reset this shortcut to default")
                                                                                 .clicked()
                                                                         {
@@ -22756,7 +23739,7 @@ impl RustFmApp {
                                                                         } else {
                                                                             chord.format_label()
                                                                         };
-                                                                        if ui.small_button(btn_lbl).clicked() {
+                                                                        if theme::compact_button_ui(ui, btn_lbl).clicked() {
                                                                             self.rebinding_action = if is_rebinding {
                                                                                 None
                                                                             } else {
@@ -22773,25 +23756,89 @@ impl RustFmApp {
                                                 SettingsTab::Advanced => {
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Terminal").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Terminal").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
+                                                        let auto_term_lbl = match self.sys_caps.terminals.preferred_terminal_label("") {
+                                                            Some(lbl) => format!("Auto ({lbl})"),
+                                                            None => "Auto (None detected)".to_owned(),
+                                                        };
+                                                        let trimmed_term = effective_terminal_override(&self.prefs.custom_terminal).to_owned();
+                                                        let matched_installed = self
+                                                            .sys_caps
+                                                            .terminals
+                                                            .installed
+                                                            .iter()
+                                                            .find(|t| t.bin == trimmed_term)
+                                                            .cloned();
+                                                        let selected_term_lbl = if self.custom_terminal_custom_mode
+                                                            || (!trimmed_term.is_empty() && matched_installed.is_none())
+                                                        {
+                                                            "Custom…".to_owned()
+                                                        } else if let Some(ref t) = matched_installed {
+                                                            format!("{} ({})", t.label, t.bin)
+                                                        } else {
+                                                            auto_term_lbl.clone()
+                                                        };
                                                         ui.horizontal_wrapped(|ui| {
-                                                            ui.label("Custom Terminal command:");
-                                                            if ui
-                                                                .add(
-                                                                    egui::TextEdit::singleline(&mut self.prefs.custom_terminal)
-                                                                        .desired_width(220.0)
-                                                                        .hint_text("auto / kitty / alacritty / foot"),
-                                                                )
-                                                                .changed()
-                                                            {
-                                                                prefs_dirty = true;
-                                                            }
+                                                            ui.label("External Terminal:");
+                                                            egui::ComboBox::from_id_salt("settings_terminal_combo")
+                                                                .selected_text(selected_term_lbl)
+                                                                .show_ui(ui, |ui| {
+                                                                    let is_auto = !self.custom_terminal_custom_mode && trimmed_term.is_empty();
+                                                                    if ui.selectable_label(is_auto, &auto_term_lbl).clicked() {
+                                                                        self.prefs.custom_terminal = "auto".to_owned();
+                                                                        self.custom_terminal_custom_mode = false;
+                                                                        prefs_dirty = true;
+                                                                    }
+                                                                    for t in &self.sys_caps.terminals.installed {
+                                                                        let active = !self.custom_terminal_custom_mode && trimmed_term == t.bin;
+                                                                        if ui
+                                                                            .selectable_label(active, format!("{} ({})", t.label, t.bin))
+                                                                            .clicked()
+                                                                        {
+                                                                            self.prefs.custom_terminal = t.bin.clone();
+                                                                            self.custom_terminal_custom_mode = false;
+                                                                            prefs_dirty = true;
+                                                                        }
+                                                                    }
+                                                                    let is_custom = self.custom_terminal_custom_mode
+                                                                        || (!trimmed_term.is_empty() && matched_installed.is_none());
+                                                                    if ui.selectable_label(is_custom, "Custom…").clicked() {
+                                                                        self.custom_terminal_custom_mode = true;
+                                                                        if effective_terminal_override(&self.prefs.custom_terminal).is_empty() {
+                                                                            self.prefs.custom_terminal.clear();
+                                                                        }
+                                                                    }
+                                                                });
                                                         });
+                                                        let eff_after = effective_terminal_override(&self.prefs.custom_terminal);
+                                                        if self.custom_terminal_custom_mode
+                                                            || (!eff_after.is_empty()
+                                                                && !self
+                                                                    .sys_caps
+                                                                    .terminals
+                                                                    .installed
+                                                                    .iter()
+                                                                    .any(|t| t.bin == eff_after))
+                                                        {
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label("Custom command:");
+                                                                if ui
+                                                                    .add(
+                                                                        egui::TextEdit::singleline(&mut self.prefs.custom_terminal)
+                                                                            .desired_width(220.0)
+                                                                            .hint_text("e.g. kitty, alacritty, foot, /usr/local/bin/st"),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    prefs_dirty = true;
+                                                                }
+                                                            });
+                                                        }
                                                     });
                                                     theme::m3_card_frame(&pal).show(ui, |ui| {
                                                         ui.set_width(ui.available_width().max(180.0));
-                                                        ui.label(egui::RichText::new("Actions & Maintenance").font(theme::semibold_font(13.5)));
+                                                        ui.label(egui::RichText::new("Actions & Maintenance").font(theme::scaled_semibold(13.5, self.prefs.font_scale)));
                                                         ui.add_space(4.0);
                                                         ui.horizontal_wrapped(|ui| {
                                                             if ui.button("Manage Custom Actions…").clicked() {
@@ -22808,6 +23855,175 @@ impl RustFmApp {
                                                         ui.weak(format!(
                                                             "Tip: Right-click any file → Choose Default App… (or Properties → Change…) to configure default apps across {}+ MIME categories.",
                                                             open_with::default_app_categories().len()
+                                                        ));
+                                                    });
+                                                }
+                                                SettingsTab::System => {
+                                                    let caps = Arc::clone(&self.sys_caps);
+                                                    let status_chip = |ui: &mut egui::Ui, label: &str, ok: bool, pal: &theme::Palette| {
+                                                        let (bg, fg) = if ok {
+                                                            (
+                                                                egui::Color32::from_rgba_unmultiplied(pal.success.r(), pal.success.g(), pal.success.b(), 28),
+                                                                pal.success,
+                                                            )
+                                                        } else {
+                                                            (pal.surface_high, theme::disabled_fg(pal))
+                                                        };
+                                                        let text = if ok {
+                                                            format!("✓ {label}")
+                                                        } else {
+                                                            format!("× {label}")
+                                                        };
+                                                        theme::m3_chip(ui, &text, bg, fg);
+                                                    };
+
+                                                    theme::m3_card_frame(&pal).show(ui, |ui| {
+                                                        ui.set_width(ui.available_width().max(180.0));
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new("Detected System Capabilities")
+                                                                    .font(theme::scaled_semibold(13.5, self.prefs.font_scale)),
+                                                            );
+                                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                if self.caps_scanning {
+                                                                    ui.spinner();
+                                                                    ui.weak("Scanning…");
+                                                                } else if ui.button("Re-scan System Tools").clicked() {
+                                                                    actions.push(ModalAction::RescanSysCaps);
+                                                                }
+                                                            });
+                                                        });
+                                                        let session = if caps.is_wayland {
+                                                            "Wayland"
+                                                        } else if caps.has_x11 {
+                                                            "X11"
+                                                        } else {
+                                                            "Headless"
+                                                        };
+                                                        let de = if caps.desktop_env.is_empty() {
+                                                            "Unknown DE"
+                                                        } else {
+                                                            caps.desktop_env.as_str()
+                                                        };
+                                                        ui.weak(format!("Session: {session} · Desktop: {de}"));
+                                                    });
+
+                                                    theme::m3_card_frame(&pal).show(ui, |ui| {
+                                                        ui.set_width(ui.available_width().max(180.0));
+                                                        ui.label(egui::RichText::new("Archives (CLI & GUI)").font(theme::scaled_semibold(12.5, self.prefs.font_scale)));
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            status_chip(ui, "tar", caps.archives.tar.is_some(), &pal);
+                                                            status_chip(ui, "bsdtar", caps.archives.bsdtar.is_some(), &pal);
+                                                            status_chip(ui, "gzip", caps.archives.has_gzip(), &pal);
+                                                            status_chip(ui, "bzip2", caps.archives.has_bzip2(), &pal);
+                                                            status_chip(ui, "xz", caps.archives.xz.is_some(), &pal);
+                                                            status_chip(ui, "zstd", caps.archives.zstd.is_some(), &pal);
+                                                            status_chip(ui, "zip", caps.archives.zip.is_some(), &pal);
+                                                            status_chip(ui, "unzip", caps.archives.unzip.is_some(), &pal);
+                                                            status_chip(ui, caps.archives.seven_z().unwrap_or("7z"), caps.archives.seven_z().is_some(), &pal);
+                                                            status_chip(ui, "unrar", caps.archives.unrar.is_some(), &pal);
+                                                            status_chip(ui, "unar", caps.archives.unar.is_some(), &pal);
+                                                            for mgr in &caps.archives.gui_managers {
+                                                                status_chip(ui, &format!("GUI: {}", mgr.label), true, &pal);
+                                                            }
+                                                        });
+                                                    });
+
+                                                    theme::m3_card_frame(&pal).show(ui, |ui| {
+                                                        ui.set_width(ui.available_width().max(180.0));
+                                                        ui.label(egui::RichText::new("Terminals").font(theme::scaled_semibold(12.5, self.prefs.font_scale)));
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            if caps.terminals.installed.is_empty() {
+                                                                status_chip(ui, "No terminal detected", false, &pal);
+                                                            } else {
+                                                                for t in &caps.terminals.installed {
+                                                                    status_chip(ui, &format!("{} ({})", t.label, t.bin), true, &pal);
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+
+                                                    theme::m3_card_frame(&pal).show(ui, |ui| {
+                                                        ui.set_width(ui.available_width().max(180.0));
+                                                        ui.label(egui::RichText::new("GVFS & Remote Protocols").font(theme::scaled_semibold(12.5, self.prefs.font_scale)));
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            status_chip(ui, "gio", caps.gvfs.gio.is_some(), &pal);
+                                                            status_chip(ui, "udisksctl", caps.gvfs.udisksctl.is_some(), &pal);
+                                                            status_chip(ui, "fusermount", caps.gvfs.fusermount.is_some(), &pal);
+                                                            for spec in remote::known_protocol_specs() {
+                                                                status_chip(
+                                                                    ui,
+                                                                    spec.scheme,
+                                                                    remote::is_scheme_supported(spec.scheme, &caps.gvfs),
+                                                                    &pal,
+                                                                );
+                                                            }
+                                                        });
+                                                    });
+
+                                                    theme::m3_card_frame(&pal).show(ui, |ui| {
+                                                        ui.set_width(ui.available_width().max(180.0));
+                                                        ui.label(egui::RichText::new("Media, PDF & SVG").font(theme::scaled_semibold(12.5, self.prefs.font_scale)));
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            status_chip(ui, "ffmpeg", caps.media.ffmpeg.is_some(), &pal);
+                                                            status_chip(ui, "ffprobe", caps.media.ffprobe.is_some(), &pal);
+                                                            status_chip(ui, "ffmpegthumbnailer", caps.media.ffmpegthumbnailer.is_some(), &pal);
+                                                            status_chip(ui, "pdftoppm", caps.media.pdftoppm.is_some(), &pal);
+                                                            status_chip(ui, "pdfinfo", caps.media.pdfinfo.is_some(), &pal);
+                                                            status_chip(ui, "rsvg-convert", caps.media.rsvg_convert.is_some(), &pal);
+                                                            status_chip(ui, "magick", caps.media.magick.is_some(), &pal);
+                                                        });
+                                                    });
+
+                                                    theme::m3_card_frame(&pal).show(ui, |ui| {
+                                                        ui.set_width(ui.available_width().max(180.0));
+                                                        ui.label(egui::RichText::new("Search, Git, Diff & Clipboard").font(theme::scaled_semibold(12.5, self.prefs.font_scale)));
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            status_chip(ui, "rg", caps.tools.rg.is_some(), &pal);
+                                                            status_chip(ui, "fd", caps.tools.fd.is_some(), &pal);
+                                                            status_chip(ui, "git", caps.tools.git.is_some(), &pal);
+                                                            status_chip(ui, "sha256sum", caps.tools.sha256sum.is_some(), &pal);
+                                                            status_chip(ui, "diff", caps.tools.diff.is_some(), &pal);
+                                                            for dt in &caps.tools.diff_tools {
+                                                                status_chip(ui, &dt.label, true, &pal);
+                                                            }
+                                                            status_chip(ui, "wl-copy", caps.tools.wl_copy.is_some(), &pal);
+                                                            status_chip(ui, "xclip", caps.tools.xclip.is_some(), &pal);
+                                                            status_chip(ui, "xsel", caps.tools.xsel.is_some(), &pal);
+                                                            status_chip(ui, "xdg-open", caps.tools.xdg_open.is_some(), &pal);
+                                                            status_chip(ui, "xdg-mime", caps.tools.xdg_mime.is_some(), &pal);
+                                                        });
+                                                    });
+
+                                                    theme::m3_card_frame(&pal).show(ui, |ui| {
+                                                        ui.set_width(ui.available_width().max(180.0));
+                                                        ui.label(egui::RichText::new("Fonts (Fontconfig)").font(theme::scaled_semibold(12.5, self.prefs.font_scale)));
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            status_chip(ui, "fc-list", caps.tools.fc_list.is_some(), &pal);
+                                                            status_chip(ui, "fc-match", caps.tools.fc_match.is_some(), &pal);
+                                                            status_chip(
+                                                                ui,
+                                                                &caps.fonts.auto_ui_label(),
+                                                                caps.fonts.auto_ui_family.is_some(),
+                                                                &pal,
+                                                            );
+                                                            status_chip(
+                                                                ui,
+                                                                &caps.fonts.auto_mono_label(),
+                                                                caps.fonts.auto_mono_family.is_some(),
+                                                                &pal,
+                                                            );
+                                                        });
+                                                        ui.weak(format!(
+                                                            "Discovered {} UI font(s), {} monospace font(s) (.ttf/.otf)",
+                                                            caps.fonts.ui_fallback_list().len(),
+                                                            caps.fonts.mono_fallback_list().len()
                                                         ));
                                                     });
                                                 }
@@ -22863,7 +24079,12 @@ impl RustFmApp {
                         self.set_theme(ctx, tid);
                     }
                     if fonts_changed {
-                        theme::install_fonts_with_choice(ctx, &self.prefs.ui_font, &self.prefs.mono_font);
+                        theme::install_fonts_with_caps(
+                            ctx,
+                            &self.prefs.ui_font,
+                            &self.prefs.mono_font,
+                            &self.sys_caps.fonts,
+                        );
                     }
                     if font_scale_changed {
                         theme::apply_theme_scaled(ctx, self.theme, self.prefs.font_scale);
@@ -22899,6 +24120,7 @@ impl RustFmApp {
                             ui.separator();
                             egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
                                 for (idx, act) in existing.iter().enumerate() {
+                                    let avail = custom_actions::check_action_availability(act, &self.sys_caps);
                                     ui.horizontal(|ui| {
                                         if ui
                                             .selectable_label(*editing_idx == Some(idx), &act.name)
@@ -22912,10 +24134,31 @@ impl RustFmApp {
                                             *on_files = act.on_files;
                                         }
                                         ui.weak(format!("({})", act.pattern));
+                                        match &avail {
+                                            Ok(()) => {
+                                                let bg = egui::Color32::from_rgba_unmultiplied(
+                                                    pal.success.r(),
+                                                    pal.success.g(),
+                                                    pal.success.b(),
+                                                    28,
+                                                );
+                                                theme::m3_chip(ui, "Ready", bg, pal.success);
+                                            }
+                                            Err(missing) => {
+                                                let bg = egui::Color32::from_rgba_unmultiplied(
+                                                    pal.warning.r(),
+                                                    pal.warning.g(),
+                                                    pal.warning.b(),
+                                                    32,
+                                                );
+                                                let miss_lbl = format!("missing: {}", missing.join(", "));
+                                                theme::m3_chip(ui, &miss_lbl, bg, pal.warning);
+                                            }
+                                        }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui.small_button("Delete").clicked() {
+                                                if theme::compact_button_ui(ui, "Delete").clicked() {
                                                     actions.push(ModalAction::DeleteCustomAction(idx));
                                                     if *editing_idx == Some(idx) {
                                                         *editing_idx = None;
@@ -22998,7 +24241,14 @@ impl RustFmApp {
                     archive_name,
                     format,
                 } => {
-                    clamped_mdi_window(ctx, format!("Compress {} item(s)", targets.len()), win_id, &mut is_open, default_pos, 440.0, 210.0, 300.0, 180.0)
+                    let arch_caps = &self.sys_caps.archives;
+                    if !format.is_available_with(arch_caps)
+                        && let Some(first_ok) = ArchiveFormat::first_available(arch_caps)
+                    {
+                        *format = first_ok;
+                    }
+                    let selected_avail = format.is_available_with(arch_caps);
+                    clamped_mdi_window(ctx, format!("Compress {} item(s)", targets.len()), win_id, &mut is_open, default_pos, 480.0, 248.0, 320.0, 200.0)
                         .show(ctx, |ui| {
                             ui.horizontal(|ui| {
                                 let (ir, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
@@ -23006,15 +24256,31 @@ impl RustFmApp {
                                 ui.label("Archive name:");
                             });
                             let resp = ui.add(
-                                egui::TextEdit::singleline(archive_name).desired_width(360.0),
+                                egui::TextEdit::singleline(archive_name)
+                                    .desired_width(ui.available_width().max(260.0)),
                             );
                             ui.add_space(6.0);
                             ui.label("Format:");
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 for fmt in ArchiveFormat::ALL {
-                                    let avail = fmt.is_available();
+                                    let avail = fmt.is_available_with(arch_caps);
+                                    let tip = if avail {
+                                        format!("Create {} archive", fmt.label())
+                                    } else {
+                                        let dummy = PathBuf::from(format!("archive.{}", fmt.extension()));
+                                        archives::missing_tool_hint(&dummy, arch_caps)
+                                            .unwrap_or("Required archiver tool not installed")
+                                            .to_owned()
+                                    };
                                     ui.add_enabled_ui(avail, |ui| {
-                                        ui.selectable_value(format, fmt, fmt.label());
+                                        let lbl = if avail {
+                                            fmt.label().to_owned()
+                                        } else {
+                                            format!("{} (unavailable)", fmt.label())
+                                        };
+                                        ui.selectable_value(format, fmt, lbl)
+                                            .on_hover_text(&tip)
+                                            .on_disabled_hover_text(&tip);
                                     });
                                 }
                             });
@@ -23026,12 +24292,33 @@ impl RustFmApp {
                             } else {
                                 format!("{trimmed_name}{dot_ext}")
                             };
-                            ui.weak(format!("Output: {preview_name}"));
+                            if !selected_avail {
+                                ui.colored_label(pal.warning, "No supported CLI archive tool installed for this format.");
+                            } else {
+                                ui.weak(format!("Output: {preview_name}"));
+                            }
                             ui.add_space(6.0);
                             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            ui.horizontal(|ui| {
-                                if (ui.button("Compress").clicked() || enter)
-                                    && !archive_name.trim().is_empty()
+                            let can_compress = selected_avail && !archive_name.trim().is_empty();
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let compress_btn = egui::Button::new(
+                                    egui::RichText::new("Compress").strong().color(if can_compress {
+                                        pal.on_primary_container
+                                    } else {
+                                        theme::disabled_fg(&pal)
+                                    }),
+                                )
+                                .fill(if can_compress {
+                                    pal.primary_container
+                                } else {
+                                    pal.surface_low
+                                })
+                                .stroke(egui::Stroke::new(
+                                    0.75,
+                                    if can_compress { pal.accent } else { pal.outline_variant },
+                                ));
+                                if ui.add_enabled(can_compress, compress_btn).clicked()
+                                    || (enter && can_compress)
                                 {
                                     actions.push(ModalAction::CreateArchive {
                                         base_dir: base_dir.clone(),
@@ -23098,15 +24385,37 @@ impl RustFmApp {
                             }
                             ui.separator();
                             ui.horizontal(|ui| {
-                                if archives::is_extractable_archive(archive_path)
-                                    && ui.button("Extract Here").clicked()
+                                if archives::is_extractable_archive(archive_path) {
+                                    let can_ext = archives::can_extract_with(
+                                        archive_path,
+                                        &self.sys_caps.archives,
+                                    );
+                                    let btn = ui.add_enabled(can_ext, egui::Button::new("Extract Here"));
+                                    if can_ext && btn.clicked() {
+                                        actions.push(ModalAction::ExtractArchive(archive_path.clone()));
+                                        close_this = true;
+                                    } else if !can_ext
+                                        && let Some(h) = archives::missing_tool_hint(
+                                            archive_path,
+                                            &self.sys_caps.archives,
+                                        )
+                                    {
+                                        btn.on_disabled_hover_text(h);
+                                    }
+                                }
+                                if let Some(gui_mgr) = self.sys_caps.archives.gui_managers.first()
+                                    && ui.button(format!("Open in {}", gui_mgr.label)).clicked()
                                 {
-                                    actions.push(ModalAction::ExtractArchive(archive_path.clone()));
-                                    close_this = true;
+                                    actions.push(ModalAction::LaunchExternalTool {
+                                        bin: gui_mgr.bin.clone(),
+                                        paths: vec![archive_path.clone()],
+                                    });
                                 }
-                                if ui.button("Close").clicked() {
-                                    close_this = true;
-                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("Close").clicked() {
+                                        close_this = true;
+                                    }
+                                });
                             });
                         });
                 }
@@ -23122,20 +24431,87 @@ impl RustFmApp {
                     focus_next,
                 } => {
                     let is_busy = *connecting || self.remote_worker.is_busy();
-                    clamped_mdi_window(ctx, "Connect to Server", win_id, &mut is_open, default_pos, 490.0, 310.0, 320.0, 220.0)
+                    let gvfs_caps = &self.sys_caps.gvfs;
+                    clamped_mdi_window(ctx, "Connect to Server", win_id, &mut is_open, default_pos, 520.0, 390.0, 340.0, 260.0)
                         .frame(
                             egui::Frame::new()
-                                .fill(pal.surface)
+                                .fill(ctx.global_style().visuals.window_fill)
                                 .stroke(egui::Stroke::new(1.0, pal.outline_variant))
+                                .shadow(ctx.global_style().visuals.window_shadow)
                                 .corner_radius(14.0)
-                                .inner_margin(12.0),
+                                .inner_margin(14.0),
                         )
                         .show(ctx, |ui| {
-                            ui.label("Server URI (sftp://, ssh://, smb://, ftp://, ftps://, ftpis://, dav://, davs://, nfs://, mtp://):");
+                            if gvfs_caps.gio.is_none() {
+                                ui.colored_label(
+                                    pal.warning,
+                                    "GVFS 'gio' binary not detected — install gvfs to mount remote servers.",
+                                );
+                                ui.add_space(4.0);
+                            }
+                            ui.label(
+                                egui::RichText::new("Supported Protocols")
+                                    .font(theme::scaled_semibold(12.0, self.prefs.font_scale))
+                                    .color(pal.text_muted),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                                for spec in remote::known_protocol_specs() {
+                                    let supported = remote::is_scheme_supported(spec.scheme, gvfs_caps);
+                                    let chip_lbl = if supported {
+                                        format!("{}://", spec.scheme)
+                                    } else {
+                                        format!("{}:// (missing)", spec.scheme)
+                                    };
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(chip_lbl)
+                                            .size(11.0 * theme::sanitize_font_scale(self.prefs.font_scale))
+                                            .color(if supported {
+                                                pal.on_primary_container
+                                            } else {
+                                                theme::disabled_fg(&pal)
+                                            }),
+                                    )
+                                    .fill(if supported {
+                                        pal.primary_container
+                                    } else {
+                                        pal.surface_low
+                                    })
+                                    .stroke(egui::Stroke::new(
+                                        0.75,
+                                        if supported { pal.accent } else { pal.outline_variant },
+                                    ))
+                                    .corner_radius(8.0)
+                                    .min_size(egui::vec2(0.0, 21.0));
+                                    let resp = ui.add_enabled(!is_busy && supported, btn);
+                                    if supported {
+                                        if resp
+                                            .on_hover_text(format!("{} — Example: {}", spec.label, spec.example))
+                                            .clicked()
+                                        {
+                                            let prefix = format!("{}://", spec.scheme);
+                                            if let Some((_, rest)) = uri.split_once("://") {
+                                                *uri = format!("{prefix}{rest}");
+                                            } else {
+                                                *uri = prefix;
+                                            }
+                                            *error = None;
+                                        }
+                                    } else {
+                                        resp.on_disabled_hover_text(format!(
+                                            "{} unavailable — {}",
+                                            spec.label, spec.install_hint
+                                        ));
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label("Server URI:");
+                            let full_w = ui.available_width().max(260.0);
                             let resp = ui.add_enabled(
                                 !is_busy,
                                 egui::TextEdit::singleline(uri)
-                                    .desired_width(ui.available_width().max(260.0))
+                                    .desired_width(full_w)
                                     .hint_text("sftp://user@host/path or smb://server/share"),
                             );
                             if resp.changed() {
@@ -23147,6 +24523,7 @@ impl RustFmApp {
                             }
                             let mut field_lost_focus = resp.lost_focus();
                             ui.add_space(6.0);
+                            let cred_field_w = (full_w - 92.0).max(180.0);
                             ui.add_enabled_ui(!is_busy, |ui| {
                                 ui.checkbox(anonymous, "Anonymous / Guest login");
                                 if !*anonymous {
@@ -23154,11 +24531,12 @@ impl RustFmApp {
                                     egui::Grid::new(("connect_server_creds", win_id))
                                         .num_columns(2)
                                         .spacing([10.0, 6.0])
+                                        .min_col_width(78.0)
                                         .show(ui, |ui| {
                                             ui.label("Username:");
                                             let r_user = ui.add(
                                                 egui::TextEdit::singleline(username)
-                                                    .desired_width(280.0)
+                                                    .desired_width(cred_field_w)
                                                     .hint_text("optional"),
                                             );
                                             if r_user.lost_focus() {
@@ -23169,7 +24547,7 @@ impl RustFmApp {
                                             ui.label("Domain:");
                                             let r_dom = ui.add(
                                                 egui::TextEdit::singleline(domain)
-                                                    .desired_width(280.0)
+                                                    .desired_width(cred_field_w)
                                                     .hint_text("WORKGROUP (SMB, optional)"),
                                             );
                                             if r_dom.lost_focus() {
@@ -23181,7 +24559,7 @@ impl RustFmApp {
                                             let r_pass = ui.add(
                                                 egui::TextEdit::singleline(password)
                                                     .password(true)
-                                                    .desired_width(280.0)
+                                                    .desired_width(cred_field_w)
                                                     .hint_text("optional — prompted if required"),
                                             );
                                             if r_pass.lost_focus() {
@@ -23217,12 +24595,28 @@ impl RustFmApp {
                                 );
                             }
                             ui.add_space(8.0);
+                            ui.separator();
                             let mut connect_clicked = false;
                             let mut cancel_clicked = false;
                             let mut cancel_focused = false;
-                            ui.horizontal(|ui| {
-                                connect_clicked =
-                                    ui.add_enabled(!is_busy, egui::Button::new("Connect")).clicked();
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let connect_btn = egui::Button::new(
+                                    egui::RichText::new("Connect").strong().color(if !is_busy {
+                                        pal.on_primary_container
+                                    } else {
+                                        theme::disabled_fg(&pal)
+                                    }),
+                                )
+                                .fill(if !is_busy {
+                                    pal.primary_container
+                                } else {
+                                    pal.surface_low
+                                })
+                                .stroke(egui::Stroke::new(
+                                    0.75,
+                                    if !is_busy { pal.accent } else { pal.outline_variant },
+                                ));
+                                connect_clicked = ui.add_enabled(!is_busy, connect_btn).clicked();
                                 let cancel_resp = ui.button("Cancel");
                                 cancel_focused = cancel_resp.has_focus();
                                 cancel_clicked = cancel_resp.clicked();
@@ -23490,6 +24884,25 @@ impl RustFmApp {
                                                 };
                                                 ui.colored_label(pal.warning, trunc_tag);
                                             }
+                                        }
+                                        if let Some(diff_tool) = self.sys_caps.tools.diff_tools.first() {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if theme::compact_button_ui(
+                                                        ui,
+                                                        format!("Open in {}", diff_tool.label),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        actions.push(ModalAction::LaunchExternalDiff {
+                                                            bin: diff_tool.bin.clone(),
+                                                            left: left_path.clone(),
+                                                            right: right_path.clone(),
+                                                        });
+                                                    }
+                                                },
+                                            );
                                         }
                                     });
                                     if let Some(reason) = &summary.truncation_reason {
@@ -23822,7 +25235,15 @@ impl RustFmApp {
                     let rows = self.shortcuts_help_rows();
                     clamped_mdi_window(ctx, "Keyboard & Mouse Shortcuts", win_id, &mut is_open, default_pos, 560.0, 440.0, 320.0, 240.0)
                         .show(ctx, |ui| {
-                            egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
+                            egui::ScrollArea::vertical().max_height(352.0).show(ui, |ui| {
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin {
+                                        left: 0,
+                                        right: 12,
+                                        top: 0,
+                                        bottom: 4,
+                                    })
+                                    .show(ui, |ui| {
                                 egui::Grid::new(("shortcuts_grid", win.id))
                                     .num_columns(2)
                                     .striped(true)
@@ -23834,11 +25255,15 @@ impl RustFmApp {
                                             ui.end_row();
                                         }
                                     });
+                                    });
                             });
-                            ui.add_space(6.0);
-                            if ui.button("Close").clicked() {
-                                close_this = true;
-                            }
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Close").clicked() {
+                                    close_this = true;
+                                }
+                            });
                         });
                 }
             }
@@ -24047,10 +25472,15 @@ impl RustFmApp {
                     mime,
                     set_default,
                 } => {
-                    if set_default
-                        && let Err(e) = open_with::set_default_app(&mime, &app.desktop_id)
-                    {
-                        self.status_msg = format!("Set default failed: {e}");
+                    if set_default {
+                        match open_with::set_default_app(&mime, &app.desktop_id) {
+                            Ok(()) => {
+                                self.refresh_open_properties_default_app(&mime, &app.desktop_id);
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("Set default failed: {e}");
+                            }
+                        }
                     }
                     match open_with::launch_with_desktop_app(&app, &targets) {
                         Ok(()) => {
@@ -24145,6 +25575,7 @@ impl RustFmApp {
                 ModalAction::SetDefaultApp { mime, desktop_id } => {
                     match open_with::set_default_app(&mime, &desktop_id) {
                         Ok(()) => {
+                            self.refresh_open_properties_default_app(&mime, &desktop_id);
                             self.status_msg = format!("Set default for {mime} to {desktop_id}");
                         }
                         Err(e) => {
@@ -24221,6 +25652,33 @@ impl RustFmApp {
                     if let Some(entry) = fs_ops::entry_from_path(&path) {
                         self.open_properties_for(entry);
                     }
+                }
+                ModalAction::OpenTerminalInDir(dir) => {
+                    match fs_ops::open_terminal_in_with_override(&dir, &self.prefs.custom_terminal)
+                    {
+                        Ok(term) => {
+                            self.status_msg = format!("Opened {term} in {}", dir.display());
+                        }
+                        Err(e) => self.status_msg = e,
+                    }
+                }
+                ModalAction::LaunchExternalTool { bin, paths } => {
+                    let cwd = self.tab().current_dir.clone();
+                    match open_with::launch_external_tool(&bin, &paths, Some(&cwd)) {
+                        Ok(()) => self.status_msg = format!("Opened in {bin}"),
+                        Err(e) => self.status_msg = e,
+                    }
+                }
+                ModalAction::LaunchExternalDiff { bin, left, right } => {
+                    let cwd = self.tab().current_dir.clone();
+                    match open_with::launch_external_diff(&bin, &left, &right, Some(&cwd)) {
+                        Ok(()) => self.status_msg = format!("Comparing in {bin}"),
+                        Err(e) => self.status_msg = e,
+                    }
+                }
+                ModalAction::RescanSysCaps => {
+                    self.start_sys_caps_rescan(ctx);
+                    self.status_msg = "Re-scanning installed system tools…".to_owned();
                 }
                 ModalAction::ConnectRemote(opts) => {
                     let safe_uri = remote::redact_uri_credentials(&opts.uri);
@@ -24721,10 +26179,14 @@ enum ContextAction {
     OpenInNewTab(PathBuf),
     OpenInNewWindow(PathBuf),
     OpenInSplitView(PathBuf),
+    OpenInTerminal(PathBuf),
     ShowTarget(PathBuf),
     MoveToNewFolder(PathBuf),
     OpenWith(FileEntry),
+    LaunchWithDesktopApp(FileEntry, DesktopApp),
     ChooseDefaultApp(FileEntry),
+    LaunchExternalTool(String, PathBuf),
+    CompareFilesExternal(String, PathBuf, PathBuf),
     Copy(PathBuf),
     Cut(PathBuf),
     Paste,
@@ -24846,6 +26308,17 @@ enum ModalAction {
         target_dir: PathBuf,
     },
     OpenPropertiesForPath(PathBuf),
+    OpenTerminalInDir(PathBuf),
+    LaunchExternalTool {
+        bin: String,
+        paths: Vec<PathBuf>,
+    },
+    LaunchExternalDiff {
+        bin: String,
+        left: PathBuf,
+        right: PathBuf,
+    },
+    RescanSysCaps,
     ConnectRemote(RemoteConnectOptions),
     CancelRemoteConnect,
     RescanDuplicates(PathBuf),
@@ -24990,7 +26463,7 @@ fn m3_setting_switch_row(
 }
 
 /// Compact Material 3 full-width menu row with left icon, label, and right-aligned shortcut.
-fn dolphin_menu_row(
+fn dolphin_menu_row_response(
     ui: &mut egui::Ui,
     icon: Option<UiIcon>,
     label: &str,
@@ -24998,9 +26471,10 @@ fn dolphin_menu_row(
     enabled: bool,
     danger: bool,
     pal: &theme::Palette,
-) -> bool {
+) -> egui::Response {
     let min_w = ui.available_width().clamp(216.0, 324.0);
-    let row_h = 26.0;
+    let fs = ui_font_scale(ui);
+    let row_h = (26.0 * fs.max(1.0)).round();
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -25022,12 +26496,7 @@ fn dolphin_menu_row(
     }
     let cy = rect.center().y;
     let icon_fg = if !enabled {
-        egui::Color32::from_rgba_unmultiplied(
-            pal.text_muted.r(),
-            pal.text_muted.g(),
-            pal.text_muted.b(),
-            105,
-        )
+        theme::disabled_fg(pal)
     } else if danger {
         pal.danger
     } else if resp.hovered() {
@@ -25043,19 +26512,14 @@ fn dolphin_menu_row(
         icons::paint_ui_icon(ui.painter(), ir, ic, icon_fg);
     }
     let label_fg = if !enabled {
-        egui::Color32::from_rgba_unmultiplied(
-            pal.text_muted.r(),
-            pal.text_muted.g(),
-            pal.text_muted.b(),
-            115,
-        )
+        theme::disabled_fg(pal)
     } else if danger {
         pal.danger
     } else {
         pal.text_primary
     };
-    let label_font = egui::FontId::proportional(13.0);
-    let sc_font = egui::FontId::monospace(11.0);
+    let label_font = theme::scaled_font(13.0, fs);
+    let sc_font = theme::scaled_mono(11.0, fs);
     let shortcut_w = if shortcut.is_empty() {
         0.0
     } else {
@@ -25077,12 +26541,7 @@ fn dolphin_menu_row(
     );
     if !shortcut.is_empty() {
         let sc_fg = if !enabled {
-            egui::Color32::from_rgba_unmultiplied(
-                pal.text_muted.r(),
-                pal.text_muted.g(),
-                pal.text_muted.b(),
-                90,
-            )
+            theme::disabled_fg(pal)
         } else {
             pal.text_muted
         };
@@ -25094,6 +26553,19 @@ fn dolphin_menu_row(
             sc_fg,
         );
     }
+    resp
+}
+
+fn dolphin_menu_row(
+    ui: &mut egui::Ui,
+    icon: Option<UiIcon>,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    danger: bool,
+    pal: &theme::Palette,
+) -> bool {
+    let resp = dolphin_menu_row_response(ui, icon, label, shortcut, enabled, danger, pal);
     enabled && resp.clicked()
 }
 
@@ -25173,8 +26645,20 @@ fn render_entry_context_menu(
     pal: &theme::Palette,
     custom_actions: &[CustomAction],
     shortcuts: &ShortcutStore,
+    sys_caps: &SystemCapabilities,
+    custom_terminal: &str,
+    mime_apps_cache: &HashMap<String, Vec<DesktopApp>>,
+    request_mime_probe: &mut Option<String>,
     ctx_action: &mut Option<ContextAction>,
 ) {
+    ui.set_min_width(246.0);
+    ui.set_max_width(264.0);
+    let max_menu_h = (ui.ctx().content_rect().height() - 48.0).max(240.0);
+    egui::ScrollArea::vertical()
+        .id_salt("entry_ctx_menu_scroll")
+        .max_height(max_menu_h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
     ui.set_min_width(246.0);
     ui.set_max_width(264.0);
     let sc_rename = shortcuts.label(ShortcutAction::Rename);
@@ -25204,8 +26688,58 @@ fn render_entry_context_menu(
             *ctx_action = Some(ContextAction::OpenInNewWindow(p.clone()));
             ui.close();
         }
+        if !fs_ops::is_gvfs_path(p) {
+            let term_lbl = sys_caps
+                .terminals
+                .preferred_terminal_label(effective_terminal_override(custom_terminal));
+            let row_lbl = match term_lbl.as_deref() {
+                Some(t) => format!("Open in {t}"),
+                None => "Open in Terminal (none found)".to_owned(),
+            };
+            let resp = dolphin_menu_row_response(
+                ui,
+                Some(UiIcon::Terminal),
+                &row_lbl,
+                "",
+                term_lbl.is_some(),
+                false,
+                pal,
+            );
+            if term_lbl.is_some() && resp.clicked() {
+                *ctx_action = Some(ContextAction::OpenInTerminal(p.clone()));
+                ui.close();
+            } else if term_lbl.is_none() {
+                resp.on_hover_text("No supported terminal emulator detected in $PATH");
+            }
+        }
     } else {
+        let ext_mime = open_with::detect_mime_type_from_extension(p);
         dolphin_submenu_row(ui, Some(UiIcon::OpenWith), "Open With", pal, |ui| {
+            if let Some(apps) = mime_apps_cache.get(&ext_mime) {
+                let rec: Vec<&DesktopApp> = apps
+                    .iter()
+                    .filter(|a| a.is_recommended || a.is_default)
+                    .take(4)
+                    .collect();
+                if !rec.is_empty() {
+                    for app in rec {
+                        let lbl = if app.is_default {
+                            format!("{} (Default)", app.name)
+                        } else {
+                            app.name.clone()
+                        };
+                        if dolphin_menu_row(ui, Some(UiIcon::OpenFile), &lbl, "", true, false, pal)
+                        {
+                            *ctx_action =
+                                Some(ContextAction::LaunchWithDesktopApp(entry.clone(), app.clone()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                }
+            } else {
+                *request_mime_probe = Some(ext_mime.clone());
+            }
             if dolphin_menu_row(ui, Some(UiIcon::OpenWith), "Open With…", "Ctrl+Shift+O", true, false, pal) {
                 *ctx_action = Some(ContextAction::OpenWith(entry.clone()));
                 ui.close();
@@ -25288,65 +26822,168 @@ fn render_entry_context_menu(
             ui.close();
         }
     }
-    if let Some((left, right)) = compare_pair
-        && dolphin_menu_row(ui, Some(UiIcon::Diff), "Compare Selected Files", "Ctrl+G", true, false, pal)
-    {
-        *ctx_action = Some(ContextAction::CompareFiles(left.clone(), right.clone()));
-        ui.close();
+    if let Some((left, right)) = compare_pair {
+        if dolphin_menu_row(ui, Some(UiIcon::Diff), "Compare Selected Files", "Ctrl+G", true, false, pal) {
+            *ctx_action = Some(ContextAction::CompareFiles(left.clone(), right.clone()));
+            ui.close();
+        }
+        if let Some(diff_tool) = sys_caps.tools.diff_tools.first()
+            && dolphin_menu_row(
+                ui,
+                Some(UiIcon::Diff),
+                &format!("Compare in {}", diff_tool.label),
+                "",
+                true,
+                false,
+                pal,
+            )
+        {
+            *ctx_action = Some(ContextAction::CompareFilesExternal(
+                diff_tool.bin.clone(),
+                left.clone(),
+                right.clone(),
+            ));
+            ui.close();
+        }
     }
 
     ui.separator();
 
     // Group 4: Submenus (Archives, Folder Color, Tags, Checksums, Actions)
     dolphin_submenu_row(ui, Some(UiIcon::Archive), "Compress", pal, |ui| {
-        for (lbl, fmt) in [
-            ("Here as .tar.gz", ArchiveFormat::TarGz),
-            ("Here as .zip", ArchiveFormat::Zip),
-            ("Here as .7z", ArchiveFormat::SevenZ),
-            ("Here as .tar.zst", ArchiveFormat::TarZst),
-        ] {
-            if dolphin_menu_row(ui, Some(UiIcon::Archive), lbl, "", fmt.is_available(), false, pal) {
-                *ctx_action = Some(ContextAction::CompressQuick(p.clone(), fmt));
-                ui.close();
+        let mut any_avail = false;
+        for fmt in ArchiveFormat::ALL {
+            if fmt.is_available_with(&sys_caps.archives) {
+                any_avail = true;
+                let lbl = format!("Here as .{}", fmt.extension());
+                if dolphin_menu_row(ui, Some(UiIcon::Archive), &lbl, "", true, false, pal) {
+                    *ctx_action = Some(ContextAction::CompressQuick(p.clone(), fmt));
+                    ui.close();
+                }
             }
         }
+        if !any_avail {
+            let _ = dolphin_menu_row(
+                ui,
+                Some(UiIcon::Archive),
+                "No CLI archive tools found",
+                "",
+                false,
+                false,
+                pal,
+            );
+        }
         ui.separator();
-        if dolphin_menu_row(ui, Some(UiIcon::Archive), "Compress…", "Ctrl+E", true, false, pal) {
+        if dolphin_menu_row(ui, Some(UiIcon::Archive), "Compress…", "Ctrl+E", any_avail, false, pal) {
             *ctx_action = Some(ContextAction::Compress(p.clone()));
             ui.close();
         }
     });
-    if !entry.is_dir && archives::is_peekable_archive(p)
-        && dolphin_menu_row(ui, Some(UiIcon::Archive), "Peek Archive Contents", "", true, false, pal)
-    {
-        *ctx_action = Some(ContextAction::PeekArchive(p.clone()));
-        ui.close();
-    }
-    if !entry.is_dir && archives::is_extractable_archive(p) {
+    let is_extractable = !entry.is_dir && archives::is_extractable_archive(p);
+    let is_peekable = !entry.is_dir && archives::is_peekable_archive(p);
+    if is_extractable || is_peekable {
+        let can_extract = archives::can_extract_with(p, &sys_caps.archives);
+        let can_peek = archives::can_peek_with(p, &sys_caps.archives);
+        let miss_hint = archives::missing_tool_hint(p, &sys_caps.archives);
         dolphin_submenu_row(ui, Some(UiIcon::Extract), "Extract", pal, |ui| {
             ui.set_min_width(308.0);
-            if dolphin_menu_row(
-                ui,
-                Some(UiIcon::Extract),
-                "Extract Here (Auto-Subfolder)",
-                "Ctrl+Shift+E",
-                true,
-                false,
-                pal,
-            ) {
-                *ctx_action = Some(ContextAction::ExtractWithMode(
-                    p.clone(),
-                    ExtractMode::AutodetectSubfolder,
-                ));
-                ui.close();
+            if is_extractable {
+                let auto_resp = dolphin_menu_row_response(
+                    ui,
+                    Some(UiIcon::Extract),
+                    "Extract Here (Auto-Subfolder)",
+                    "Ctrl+Shift+E",
+                    can_extract,
+                    false,
+                    pal,
+                );
+                if can_extract && auto_resp.clicked() {
+                    *ctx_action = Some(ContextAction::ExtractWithMode(
+                        p.clone(),
+                        ExtractMode::AutodetectSubfolder,
+                    ));
+                    ui.close();
+                } else if !can_extract
+                    && let Some(h) = miss_hint
+                {
+                    auto_resp.on_hover_text(h);
+                }
+                let here_resp = dolphin_menu_row_response(
+                    ui,
+                    Some(UiIcon::Extract),
+                    "Extract Here",
+                    "",
+                    can_extract,
+                    false,
+                    pal,
+                );
+                if can_extract && here_resp.clicked() {
+                    *ctx_action = Some(ContextAction::ExtractWithMode(p.clone(), ExtractMode::Here));
+                    ui.close();
+                } else if !can_extract
+                    && let Some(h) = miss_hint
+                {
+                    here_resp.on_hover_text(h);
+                }
+                let to_resp = dolphin_menu_row_response(
+                    ui,
+                    Some(UiIcon::FolderNew),
+                    "Extract To…",
+                    "",
+                    can_extract,
+                    false,
+                    pal,
+                );
+                if can_extract && to_resp.clicked() {
+                    *ctx_action = Some(ContextAction::ExtractTo(p.clone()));
+                    ui.close();
+                } else if !can_extract
+                    && let Some(h) = miss_hint
+                {
+                    to_resp.on_hover_text(h);
+                }
             }
-            if dolphin_menu_row(ui, Some(UiIcon::Extract), "Extract Here", "", true, false, pal) {
-                *ctx_action = Some(ContextAction::ExtractWithMode(p.clone(), ExtractMode::Here));
-                ui.close();
+            if is_peekable {
+                if is_extractable {
+                    ui.separator();
+                }
+                let peek_resp = dolphin_menu_row_response(
+                    ui,
+                    Some(UiIcon::Archive),
+                    "Peek Archive Contents",
+                    "",
+                    can_peek,
+                    false,
+                    pal,
+                );
+                if can_peek && peek_resp.clicked() {
+                    *ctx_action = Some(ContextAction::PeekArchive(p.clone()));
+                    ui.close();
+                } else if !can_peek
+                    && let Some(h) = miss_hint
+                {
+                    peek_resp.on_hover_text(h);
+                }
             }
-            if dolphin_menu_row(ui, Some(UiIcon::FolderNew), "Extract To…", "", true, false, pal) {
-                *ctx_action = Some(ContextAction::ExtractTo(p.clone()));
-                ui.close();
+            if !sys_caps.archives.gui_managers.is_empty() {
+                ui.separator();
+                for gui_mgr in &sys_caps.archives.gui_managers {
+                    if dolphin_menu_row(
+                        ui,
+                        Some(UiIcon::Archive),
+                        &format!("Open in {}", gui_mgr.label),
+                        "",
+                        true,
+                        false,
+                        pal,
+                    ) {
+                        *ctx_action = Some(ContextAction::LaunchExternalTool(
+                            gui_mgr.bin.clone(),
+                            p.clone(),
+                        ));
+                        ui.close();
+                    }
+                }
             }
         });
     }
@@ -25354,6 +26991,8 @@ fn render_entry_context_menu(
     if entry.is_dir {
         let active_fc = folder_color.unwrap_or(FolderColor::Default);
         dolphin_submenu_row(ui, Some(UiIcon::Palette), "Folder Color", pal, |ui| {
+            ui.set_min_width(160.0);
+            ui.set_max_width(184.0);
             for fc in FolderColor::ALL {
                 let swatch = fc
                     .palette_pair(pal.is_light)
@@ -25445,9 +27084,27 @@ fn render_entry_context_menu(
         if !matching.is_empty() {
             ui.separator();
             for (act_idx, act) in matching {
-                if dolphin_menu_row(ui, Some(UiIcon::CustomAction), &act.name, "", true, false, pal) {
-                    *ctx_action = Some(ContextAction::RunCustomAction(p.clone(), act_idx));
-                    ui.close();
+                match custom_actions::check_action_availability(act, sys_caps) {
+                    Ok(()) => {
+                        if dolphin_menu_row(ui, Some(UiIcon::CustomAction), &act.name, "", true, false, pal) {
+                            *ctx_action = Some(ContextAction::RunCustomAction(p.clone(), act_idx));
+                            ui.close();
+                        }
+                    }
+                    Err(missing) => {
+                        let miss_str = missing.join(", ");
+                        let lbl = format!("{} [missing: {miss_str}]", act.name);
+                        let resp = dolphin_menu_row_response(
+                            ui,
+                            Some(UiIcon::CustomAction),
+                            &lbl,
+                            "",
+                            false,
+                            false,
+                            pal,
+                        );
+                        resp.on_hover_text(format!("Install required tool(s): {miss_str}"));
+                    }
                 }
             }
         }
@@ -25477,6 +27134,7 @@ fn render_entry_context_menu(
         *ctx_action = Some(ContextAction::Properties(entry.clone()));
         ui.close();
     }
+        });
 }
 
 /// Renders syntax-highlighted code for recognized code extensions, or plain monospace text.
@@ -25498,7 +27156,7 @@ fn render_code_or_text(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
-    let font = egui::FontId::monospace(font_size);
+    let font = theme::scaled_mono(font_size, ui_font_scale(ui));
     let mut job = egui::text::LayoutJob::default();
     let (kw_col, str_col, cmt_col, num_col, ty_col, fn_col, mac_col) = if pal.is_light {
         (
@@ -25550,8 +27208,9 @@ fn dolphin_color_menu_row(
     selected: bool,
     pal: &theme::Palette,
 ) -> bool {
-    let min_w = ui.available_width().clamp(180.0, 264.0);
-    let row_h = 26.0;
+    let min_w = ui.available_width().clamp(160.0, 184.0);
+    let fs = ui_font_scale(ui);
+    let row_h = (26.0 * fs.max(1.0)).round();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(min_w, row_h), egui::Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, 7.0, pal.surface_highest);
@@ -25569,9 +27228,9 @@ fn dolphin_color_menu_row(
         egui::Align2::LEFT_CENTER,
         label,
         if selected {
-            theme::semibold_font(13.0)
+            theme::scaled_semibold(13.0, fs)
         } else {
-            egui::FontId::proportional(13.0)
+            theme::scaled_font(13.0, fs)
         },
         pal.text_primary,
     );
@@ -25870,6 +27529,99 @@ fn paint_tag_dots(
     }
 }
 
+fn effective_terminal_override(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        ""
+    } else {
+        t
+    }
+}
+
+fn ui_font_scale(ui: &egui::Ui) -> f32 {
+    let body_sz = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .map(|f| f.size)
+        .unwrap_or(14.0);
+    theme::sanitize_font_scale(body_sz / 14.0)
+}
+
+/// Symmetric Material 3 segmented pill switcher for the bottom Terminal / Command Drawer header.
+fn paint_bottom_drawer_tabs(
+    ui: &mut egui::Ui,
+    terminal_active: bool,
+    sc_term: &str,
+    sc_drawer: &str,
+    pal: &theme::Palette,
+) -> (bool, bool) {
+    let fs = ui_font_scale(ui);
+    let mut clicked_term = false;
+    let mut clicked_drawer = false;
+    egui::Frame::new()
+        .fill(pal.surface_high)
+        .stroke(egui::Stroke::new(0.75, pal.outline_variant))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (idx, (lbl, active, tip)) in [
+                    (
+                        "Terminal",
+                        terminal_active,
+                        format!("Switch to Embedded PTY Terminal ({sc_term})"),
+                    ),
+                    (
+                        "Command Drawer",
+                        !terminal_active,
+                        format!("Switch to Quick Command Drawer ({sc_drawer})"),
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let font = if active {
+                        theme::scaled_semibold(11.5, fs)
+                    } else {
+                        theme::scaled_font(11.5, fs)
+                    };
+                    let w = (measure_text_glyphs(ui, lbl, &font) + 18.0).max(66.0);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(w, 20.0), egui::Sense::click());
+                    if active {
+                        ui.painter().rect_filled(rect, 6.0, pal.primary_container);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, 6.0, pal.surface_highest);
+                    }
+                    let fg = if active {
+                        pal.on_primary_container
+                    } else if resp.hovered() {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    };
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        lbl,
+                        font,
+                        fg,
+                    );
+                    if resp.on_hover_text(tip).clicked() {
+                        if idx == 0 {
+                            clicked_term = true;
+                        } else {
+                            clicked_drawer = true;
+                        }
+                    }
+                }
+            });
+        });
+    (clicked_term, clicked_drawer)
+}
+
 fn icon_button(
     ui: &mut egui::Ui,
     enabled: bool,
@@ -25907,12 +27659,7 @@ fn icon_button(
     let icon_color = if enabled {
         pal.text_primary
     } else {
-        egui::Color32::from_rgba_unmultiplied(
-            pal.text_muted.r(),
-            pal.text_muted.g(),
-            pal.text_muted.b(),
-            100,
-        )
+        theme::disabled_fg(pal)
     };
     icons::paint_ui_icon(
         ui.painter(),
@@ -25971,15 +27718,17 @@ fn icon_label_button(
     label: &str,
     pal: &theme::Palette,
 ) -> egui::Response {
-    let font = egui::FontId::proportional(13.0);
+    let fs = ui_font_scale(ui);
+    let font = theme::scaled_font(13.0, fs);
     let label_w = measure_text_glyphs(ui, label, &font);
     let w = (8.0 + 15.0 + 5.0 + label_w + 9.0).max(32.0);
+    let h = (26.0 * fs.max(1.0)).round();
     let sense = if enabled {
         egui::Sense::click()
     } else {
         egui::Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), sense);
     let bg = if !enabled {
         pal.surface_low
     } else if resp.is_pointer_button_down_on() {
@@ -26004,12 +27753,7 @@ fn icon_label_button(
     let fg = if enabled {
         pal.text_primary
     } else {
-        egui::Color32::from_rgba_unmultiplied(
-            pal.text_muted.r(),
-            pal.text_muted.g(),
-            pal.text_muted.b(),
-            100,
-        )
+        theme::disabled_fg(pal)
     };
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 8.0 + 7.5, rect.center().y),
@@ -26033,14 +27777,16 @@ fn icon_label_toggle_button(
     label: &str,
     pal: &theme::Palette,
 ) -> egui::Response {
+    let fs = ui_font_scale(ui);
     let font = if active {
-        theme::semibold_font(13.0)
+        theme::scaled_semibold(13.0, fs)
     } else {
-        egui::FontId::proportional(13.0)
+        theme::scaled_font(13.0, fs)
     };
     let label_w = measure_text_glyphs(ui, label, &font);
     let w = (8.0 + 15.0 + 5.0 + label_w + 9.0).max(32.0);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
+    let h = (26.0 * fs.max(1.0)).round();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
     let bg = if active {
         pal.primary_container
     } else if resp.hovered() {
@@ -26111,12 +27857,7 @@ fn small_icon_button(
     let fg = if enabled {
         pal.text_primary
     } else {
-        egui::Color32::from_rgba_unmultiplied(
-            pal.text_muted.r(),
-            pal.text_muted.g(),
-            pal.text_muted.b(),
-            100,
-        )
+        theme::disabled_fg(pal)
     };
     icons::paint_ui_icon(
         ui.painter(),
@@ -26485,7 +28226,7 @@ fn sidebar_nav_row(
     }
     x += 22.0;
     let max_text_w = (rect.right() - x - 8.0).max(24.0);
-    let font = egui::FontId::proportional(13.5);
+    let font = theme::scaled_font(13.5, ui_font_scale(ui));
     let text_col = if is_active {
         pal.on_primary_container
     } else {
@@ -26570,7 +28311,7 @@ fn fit_single_line_text(
     (out, true)
 }
 
-impl eframe::App for RustFmApp {
+impl eframe::App for NautixApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_app_ui(ui);
     }
@@ -26580,7 +28321,7 @@ impl eframe::App for RustFmApp {
     }
 }
 
-impl RustFmApp {
+impl NautixApp {
     fn render_terminal_panel(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(self.theme);
         let sc_ext = self
@@ -26616,24 +28357,18 @@ impl RustFmApp {
             ui.spacing_mut().item_spacing.x = 5.0;
             let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
             icons::paint_ui_icon(ui.painter(), ir, UiIcon::Terminal, pal.accent);
-            theme::m3_chip(ui, "Terminal", pal.primary_container, pal.on_primary_container);
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new("Command Drawer")
-                            .size(11.0)
-                            .color(pal.text_muted),
-                    )
-                    .fill(pal.surface_high)
-                    .corner_radius(8.0),
-                )
-                .on_hover_text(format!("Switch to Quick Command Drawer ({sc_drawer})"))
-                .clicked()
-            {
+            let (_, clicked_drawer) = paint_bottom_drawer_tabs(
+                ui,
+                true,
+                &term_toggle_chord.format_label(),
+                &sc_drawer,
+                &pal,
+            );
+            if clicked_drawer {
                 switch_to_drawer = true;
             }
             ui.separator();
-            let chip_max_w = (ui.available_width() - 360.0).clamp(60.0, 260.0);
+            let chip_max_w = (ui.available_width() - 375.0).clamp(60.0, 260.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(chip_max_w, 20.0),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -26662,28 +28397,25 @@ impl RustFmApp {
                 {
                     close_now = true;
                 }
-                if ui
-                    .small_button(format!("Pop Out ({sc_ext})"))
+                if theme::compact_button_ui(ui, format!("Pop Out ({sc_ext})"))
                     .on_hover_text("Open external terminal in current folder")
                     .clicked()
                 {
                     pop_out_now = true;
                 }
-                if !is_alive && ui.small_button("Restart").clicked() {
+                if !is_alive && theme::compact_button_ui(ui, "Restart").clicked() {
                     restart_now = true;
                 }
-                if ui.small_button("Clear").clicked() {
+                if theme::compact_button_ui(ui, "Clear").clicked() {
                     clear_now = true;
                 }
-                if ui
-                    .small_button("Paste")
+                if theme::compact_button_ui(ui, "Paste")
                     .on_hover_text("Paste clipboard into terminal (Ctrl+Shift+V)")
                     .clicked()
                 {
                     paste_now = true;
                 }
-                if ui
-                    .small_button("Copy")
+                if theme::compact_button_ui(ui, "Copy")
                     .on_hover_text("Copy terminal text (Ctrl+Shift+C)")
                     .clicked()
                 {
@@ -26703,6 +28435,7 @@ impl RustFmApp {
                 } else {
                     pal.surface_high
                 })
+                .min_size(egui::vec2(0.0, 22.0))
                 .corner_radius(6.0);
                 if ui
                     .add(sync_btn)
@@ -27131,30 +28864,18 @@ impl RustFmApp {
                 .shortcut_store
                 .label(ShortcutAction::ToggleTerminalPanel)
                 .to_owned();
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new("Terminal")
-                            .size(11.0)
-                            .color(pal.text_muted),
-                    )
-                    .fill(pal.surface_high)
-                    .corner_radius(8.0),
-                )
-                .on_hover_text(format!("Switch to Embedded PTY Terminal ({sc_term})"))
-                .clicked()
-            {
+            let sc_drawer_lbl = self
+                .shortcut_store
+                .label(ShortcutAction::CommandDrawer)
+                .to_owned();
+            let (clicked_term, _) =
+                paint_bottom_drawer_tabs(ui, false, &sc_term, &sc_drawer_lbl, &pal);
+            if clicked_term {
                 self.show_cmd_drawer = false;
                 if !self.show_terminal_panel {
                     self.toggle_terminal_panel();
                 }
             }
-            theme::m3_chip(
-                ui,
-                "Command Drawer",
-                pal.primary_container,
-                pal.on_primary_container,
-            );
             ui.separator();
             ui.label(
                 egui::RichText::new(format!("{dir_label}$"))
@@ -27659,7 +29380,8 @@ impl RustFmApp {
                         pal.outline_variant
                     },
                 ))
-                .corner_radius(6.0);
+                .corner_radius(6.0)
+                .min_size(egui::vec2(0.0, 24.0));
                 let tag_resp = ui.add(tag_btn).on_hover_text("Filter by Tag");
                 let mut next_tag: Option<Option<String>> = None;
                 egui::Popup::menu(&tag_resp).show(|ui| {
@@ -27982,7 +29704,7 @@ impl RustFmApp {
         self.ui_frame_seq = self.ui_frame_seq.wrapping_add(1);
 
         // Update the Wayland window title only when it actually changes.
-        let title = format!("{} — rust-fm", self.tab().title());
+        let title = format!("{} — Nautix", self.tab().title());
         if self.prev_title.as_ref() != Some(&title) {
             self.prev_title = Some(title.clone());
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -28330,8 +30052,8 @@ impl RustFmApp {
         let mut empty_ctx_open = false;
         central_bg_resp.context_menu(|ui| {
             empty_ctx_open = true;
-            ui.set_min_width(246.0);
-            ui.set_max_width(264.0);
+            ui.set_min_width(276.0);
+            ui.set_max_width(280.0);
             if !in_trash {
                 // Dolphin / Thunar Empty-Space Context Menu
                 dolphin_submenu_row(ui, Some(UiIcon::FolderNew), "Create New", &pal, |ui| {
@@ -28599,9 +30321,30 @@ impl RustFmApp {
                 }
 
                 ui.separator();
-                if dolphin_menu_row(ui, Some(UiIcon::Terminal), "Open Terminal Here", &sc_terminal, true, false, &pal) {
+                let term_opt = self
+                    .sys_caps
+                    .terminals
+                    .preferred_terminal_label(effective_terminal_override(
+                        &self.prefs.custom_terminal,
+                    ));
+                let term_lbl = match term_opt.as_deref() {
+                    Some(name) => format!("Open Terminal Here ({name})"),
+                    None => "Open Terminal Here (none found)".to_owned(),
+                };
+                let term_resp = dolphin_menu_row_response(
+                    ui,
+                    Some(UiIcon::Terminal),
+                    &term_lbl,
+                    &sc_terminal,
+                    term_opt.is_some(),
+                    false,
+                    &pal,
+                );
+                if term_opt.is_some() && term_resp.clicked() {
                     self.open_terminal_here();
                     ui.close();
+                } else if term_opt.is_none() {
+                    term_resp.on_hover_text("No supported terminal emulator detected in $PATH");
                 }
                 if dolphin_menu_row(ui, Some(UiIcon::Search), "Search Here…", &sc_search, true, false, &pal) {
                     self.open_search_window();
@@ -28937,7 +30680,7 @@ fn paint_selection_checkbox(
     );
 }
 
-impl RustFmApp {
+impl NautixApp {
     fn get_or_build_list_row_refs(
         &mut self,
         pane: ActivePane,
@@ -29094,22 +30837,23 @@ mod tests {
             .as_nanos();
         let seq = APP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir()
-            .join(format!("rust-fm-app-test-{label}-{nanos}-{seq}"));
+            .join(format!("nautix-app-test-{label}-{nanos}-{seq}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn new_headless_app(ctx: &egui::Context, start_dir: PathBuf) -> RustFmApp {
+    fn new_headless_app(ctx: &egui::Context, start_dir: PathBuf) -> NautixApp {
         let theme_id = ThemeId::Obsidian;
         theme::apply_theme(ctx, theme_id);
 
+        let sys_caps = sys_caps::current();
         let preview_worker = PreviewWorker::spawn(ctx.clone());
         let thumb_worker = ThumbnailWorker::spawn(ctx.clone());
         let drive_worker = DriveWorker::spawn(ctx.clone());
         let portal_worker = PortalWorker::spawn(ctx.clone());
         let dir_loader = DirLoaderWorker::spawn(ctx.clone());
         let search_worker = SearchWorker::spawn(ctx.clone());
-        let (sans_fonts, mono_fonts) = theme::discover_system_fonts();
+        let (sans_fonts, mono_fonts) = theme::discover_system_fonts_from_caps(&sys_caps.fonts);
         let folder_size_worker = FolderSizeWorker::spawn(ctx.clone());
         let git_worker = GitWorker::new(ctx.clone());
         let remote_worker = RemoteWorker::new(ctx.clone());
@@ -29117,28 +30861,17 @@ mod tests {
         let duplicate_worker = DuplicateWorker::spawn(ctx.clone());
         let image_tools_worker = ImageToolsWorker::spawn(ctx.clone());
         let cmd_runner = CmdRunner::spawn(ctx.clone());
-        let tags_path = TagStore::default_tags_path();
-        let tag_store = tags_path
-            .as_deref()
-            .map(TagStore::load_from)
-            .unwrap_or_default();
-        let metadata_path = MetadataStore::default_path();
-        let metadata_store = metadata_path
-            .as_deref()
-            .map(MetadataStore::load_from)
-            .unwrap_or_default();
-        let folder_colors_path = FolderColorStore::default_path();
-        let folder_colors = folder_colors_path
-            .as_deref()
-            .map(FolderColorStore::load_from)
-            .unwrap_or_default();
+        let tags_path = None;
+        let tag_store = TagStore::default();
+        let metadata_path = None;
+        let metadata_store = MetadataStore::default();
+        let folder_colors_path = None;
+        let folder_colors = FolderColorStore::default();
         let (archive_op_tx, archive_op_rx) = mpsc::channel();
-        let smart_searches_path = SmartSearchStore::default_path();
-        let smart_searches = smart_searches_path
-            .as_deref()
-            .map(SmartSearchStore::load_from)
-            .unwrap_or_default();
-        let custom_actions = custom_actions::default_starter_actions();
+        let (mime_apps_tx, mime_apps_rx) = mpsc::channel();
+        let smart_searches_path = None;
+        let smart_searches = SmartSearchStore::default();
+        let custom_actions = custom_actions::default_starter_actions_for(&sys_caps);
         let custom_actions_path = None;
         let watcher = FolderWatcher::new(ctx.clone());
 
@@ -29155,7 +30888,7 @@ mod tests {
             sort_hidden_last: Some(false),
         };
 
-        let mut app = RustFmApp {
+        let mut app = NautixApp {
             egui_ctx: ctx.clone(),
             tabs: vec![TabState::new(1, start_dir)],
             active_tab: 0,
@@ -29174,6 +30907,7 @@ mod tests {
             size_col_w: 82.0,
             mod_col_w: 126.0,
             perms_col_w: 86.0,
+            zoom_percent: 100,
             thumb_size: 112.0,
             show_hidden: false,
             show_preview: true,
@@ -29290,6 +31024,14 @@ mod tests {
             next_search_gen: 1,
             sans_fonts,
             mono_fonts,
+            sys_caps,
+            caps_rx: None,
+            caps_scanning: false,
+            mime_apps_cache: HashMap::new(),
+            mime_apps_pending: HashSet::new(),
+            mime_apps_tx,
+            mime_apps_rx,
+            custom_terminal_custom_mode: false,
             preview_worker,
             preview_gen: 0,
             preview_path: None,
@@ -29319,7 +31061,7 @@ mod tests {
         app
     }
 
-    fn run_frame(ctx: &egui::Context, app: &mut RustFmApp, width: f32, height: f32) {
+    fn run_frame(ctx: &egui::Context, app: &mut NautixApp, width: f32, height: f32) {
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -29839,7 +31581,7 @@ mod tests {
         app.select_row(0, egui::Modifiers::NONE);
         let cols = app.tab().last_grid_cols;
         let send_key =
-            |ctx: &egui::Context, app: &mut RustFmApp, key: egui::Key, mods: egui::Modifiers| {
+            |ctx: &egui::Context, app: &mut NautixApp, key: egui::Key, mods: egui::Modifiers| {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -29919,7 +31661,7 @@ mod tests {
 
     fn run_frame_shapes(
         ctx: &egui::Context,
-        app: &mut RustFmApp,
+        app: &mut NautixApp,
         w: f32,
         h: f32,
     ) -> Vec<egui::epaint::ClippedShape> {
@@ -29958,7 +31700,7 @@ mod tests {
             .find_map(|cs| walk(&cs.shape, target_text))
     }
 
-    fn click_pos(ctx: &egui::Context, app: &mut RustFmApp, pos: egui::Pos2, w: f32, h: f32) {
+    fn click_pos(ctx: &egui::Context, app: &mut NautixApp, pos: egui::Pos2, w: f32, h: f32) {
         for pressed in [true, false] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -29984,7 +31726,7 @@ mod tests {
 
     fn click_button_by_label(
         ctx: &egui::Context,
-        app: &mut RustFmApp,
+        app: &mut NautixApp,
         label: &str,
         w: f32,
         h: f32,
@@ -30169,7 +31911,7 @@ mod tests {
 
     fn send_key_frame(
         ctx: &egui::Context,
-        app: &mut RustFmApp,
+        app: &mut NautixApp,
         key: egui::Key,
         modifiers: egui::Modifiers,
         w: f32,
@@ -31179,7 +32921,7 @@ mod tests {
 
         let (w, h) = (1280.0, 800.0);
         // Helper to simulate dragging a resize edge from start_x to end_x at y = 350
-        let drag_edge = |ctx: &egui::Context, app: &mut RustFmApp, start_x: f32, end_x: f32| {
+        let drag_edge = |ctx: &egui::Context, app: &mut NautixApp, start_x: f32, end_x: f32| {
             let y = 350.0;
             let steps = [
                 (start_x, vec![egui::Event::PointerMoved(egui::pos2(start_x, y))]),
@@ -31609,7 +33351,7 @@ mod tests {
         // 4. Quick Command Drawer (Ctrl+~): toggle open, run real command, capture output
         app.toggle_cmd_drawer();
         assert!(app.show_cmd_drawer);
-        app.cmd_drawer_input = "echo rust_fm_drawer_ok".to_owned();
+        app.cmd_drawer_input = "echo nautix_drawer_ok".to_owned();
         app.run_drawer_command();
         let cmd_dl = Instant::now() + std::time::Duration::from_secs(5);
         let mut saw_output = false;
@@ -31618,7 +33360,7 @@ mod tests {
             if app
                 .cmd_drawer_output
                 .iter()
-                .any(|l| l.text.contains("rust_fm_drawer_ok"))
+                .any(|l| l.text.contains("nautix_drawer_ok"))
                 && app.cmd_drawer_last_exit == Some(Some(0))
             {
                 saw_output = true;
@@ -31655,17 +33397,18 @@ mod tests {
         let (w, h) = (1280.0, 800.0);
 
         // 1. Numbered Zoom (50%-200% in 10% steps + clickable 100% reset pill across List/Grid/Compact)
-        assert_eq!(app.prefs.zoom_percent, 100);
+        assert_eq!(app.zoom_percent, 100);
         for vm in [ViewMode::List, ViewMode::Grid, ViewMode::Compact] {
             app.set_view_mode(vm);
             app.step_zoom(10);
-            assert_eq!(app.prefs.zoom_percent, 110);
+            assert_eq!(app.zoom_percent, 110);
             app.step_zoom(20);
-            assert_eq!(app.prefs.zoom_percent, 130);
+            assert_eq!(app.zoom_percent, 130);
             run_frame(&ctx, &mut app, w, h);
             click_button_by_label(&ctx, &mut app, "130%", w, h);
-            assert_eq!(app.prefs.zoom_percent, 100, "Clicking zoom pill must reset to 100%");
+            assert_eq!(app.zoom_percent, 100, "Clicking zoom pill must reset to 100%");
         }
+        app.prefs.per_folder_zoom = false;
         app.set_zoom_percent(150);
         let reloaded_prefs = FmPrefs::load_from(&prefs_file);
         assert_eq!(reloaded_prefs.zoom_percent, 150);
@@ -32136,7 +33879,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = new_headless_app(&ctx, src_dir.clone());
         let (w, h) = (1280.0, 800.0);
-        let wait_load = |ctx: &egui::Context, app: &mut RustFmApp, min_n: usize| {
+        let wait_load = |ctx: &egui::Context, app: &mut NautixApp, min_n: usize| {
             let dl = Instant::now() + std::time::Duration::from_secs(5);
             while app.tab().entries.len() < min_n && Instant::now() < dl {
                 run_frame(ctx, app, w, h);
@@ -33285,7 +35028,7 @@ mod tests {
 
     fn hover_and_click_badge(
         ctx: &egui::Context,
-        app: &mut RustFmApp,
+        app: &mut NautixApp,
         item_pos: egui::Pos2,
         badge_pos: egui::Pos2,
         w: f32,
@@ -33826,6 +35569,9 @@ mod tests {
                     .fixed_pos(egui::pos2(40.0, 40.0))
                     .show(ui.ctx(), |ui| {
                         let mut act = None;
+                        let test_caps = sys_caps::current();
+                        let empty_cache = HashMap::new();
+                        let mut req_probe = None;
                         render_entry_context_menu(
                             ui,
                             &entry,
@@ -33839,6 +35585,10 @@ mod tests {
                             &pal,
                             &[],
                             &shortcuts,
+                            &test_caps,
+                            "",
+                            &empty_cache,
+                            &mut req_probe,
                             &mut act,
                         );
                     });
@@ -34598,13 +36348,13 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = new_headless_app(&ctx, dir.clone());
         run_frame(&ctx, &mut app, 1000.0, 680.0);
-        assert_eq!(app.prefs.zoom_percent, 100);
+        assert_eq!(app.zoom_percent, 100);
 
         let ctrl_mod = egui::Modifiers {
             ctrl: true,
             ..Default::default()
         };
-        let send_wheel = |ctx: &egui::Context, app: &mut RustFmApp, delta_y: f32| {
+        let send_wheel = |ctx: &egui::Context, app: &mut NautixApp, delta_y: f32| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -34627,9 +36377,9 @@ mod tests {
         };
 
         send_wheel(&ctx, &mut app, 1.0);
-        assert_eq!(app.prefs.zoom_percent, 110, "1 Ctrl+Wheel notch up must step +10%");
+        assert_eq!(app.zoom_percent, 110, "1 Ctrl+Wheel notch up must step +10%");
         send_wheel(&ctx, &mut app, -1.0);
-        assert_eq!(app.prefs.zoom_percent, 100, "1 Ctrl+Wheel notch down must step -10%");
+        assert_eq!(app.zoom_percent, 100, "1 Ctrl+Wheel notch down must step -10%");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -34971,25 +36721,25 @@ mod tests {
         // 5. Important #4: apply_tab_filter supports wildcards `*` and `?`, case_sensitive, and inverted
         let base_entries = app.tab().entries.clone();
         let mut glob_rs = base_entries.clone();
-        RustFmApp::apply_tab_filter(&mut glob_rs, "*.rs", false, false);
+        NautixApp::apply_tab_filter(&mut glob_rs, "*.rs", false, false);
         assert_eq!(
             glob_rs.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             vec!["data_4kb.rs"]
         );
 
         let mut glob_q = base_entries.clone();
-        RustFmApp::apply_tab_filter(&mut glob_q, "test_?.txt", false, false);
+        NautixApp::apply_tab_filter(&mut glob_q, "test_?.txt", false, false);
         assert_eq!(
             glob_q.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             vec!["test_1.txt"]
         );
 
         let mut glob_cs = base_entries.clone();
-        RustFmApp::apply_tab_filter(&mut glob_cs, "*.RS", false, true);
+        NautixApp::apply_tab_filter(&mut glob_cs, "*.RS", false, true);
         assert!(glob_cs.is_empty(), "Case-sensitive '*.RS' must not match 'data_4kb.rs'");
 
         let mut glob_inv = base_entries.clone();
-        RustFmApp::apply_tab_filter(&mut glob_inv, "*.rs", true, false);
+        NautixApp::apply_tab_filter(&mut glob_inv, "*.rs", true, false);
         assert!(!glob_inv.iter().any(|e| e.name == "data_4kb.rs"));
         assert!(glob_inv.iter().any(|e| e.name == "README.md"));
 
@@ -35103,7 +36853,7 @@ mod tests {
         let mut app = new_headless_app(&ctx, dir.clone());
         let (w, h) = (1280.0, 800.0);
 
-        let right_click_pos = |ctx: &egui::Context, app: &mut RustFmApp, pos: egui::Pos2| {
+        let right_click_pos = |ctx: &egui::Context, app: &mut NautixApp, pos: egui::Pos2| {
             for pressed in [true, false] {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -35297,7 +37047,7 @@ mod tests {
         // Simulate dragging the bottom-right resize corner inward to shrink smoothly.
         let corner = settled_rect.right_bottom();
         let target_small = egui::pos2(settled_rect.left() + 365.0, settled_rect.top() + 360.0);
-        let drag_to = |ctx: &egui::Context, app: &mut RustFmApp, from: egui::Pos2, to: egui::Pos2| {
+        let drag_to = |ctx: &egui::Context, app: &mut NautixApp, from: egui::Pos2, to: egui::Pos2| {
             let mut send_ev = |events: Vec<egui::Event>| {
                 let mut out = ctx.run_ui(
                     egui::RawInput {
@@ -35366,7 +37116,7 @@ mod tests {
 
     fn double_click_pos(
         ctx: &egui::Context,
-        app: &mut RustFmApp,
+        app: &mut NautixApp,
         pos: egui::Pos2,
         w: f32,
         h: f32,
@@ -35540,7 +37290,7 @@ mod tests {
         let from = egui::pos2(overlap.center().x - 40.0, overlap.center().y - 20.0);
         let to = egui::pos2(overlap.center().x + 60.0, overlap.center().y + 40.0);
 
-        let send = |ctx: &egui::Context, app: &mut RustFmApp, events: Vec<egui::Event>| {
+        let send = |ctx: &egui::Context, app: &mut NautixApp, events: Vec<egui::Event>| {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
@@ -35681,7 +37431,7 @@ mod tests {
             |ui| app.render_app_ui(ui),
         );
         out.textures_delta.clear();
-        assert_eq!(app.prefs.zoom_percent, 100, "Ctrl+Wheel over Properties must NOT zoom pane");
+        assert_eq!(app.zoom_percent, 100, "Ctrl+Wheel over Properties must NOT zoom pane");
 
         // 2. Mouse Back (Extra1) over Properties must NOT navigate file pane back
         let mut out = ctx.run_ui(
@@ -35748,7 +37498,7 @@ mod tests {
             |ui| app.render_app_ui(ui),
         );
         out.textures_delta.clear();
-        assert_eq!(app.prefs.zoom_percent, 110, "Ctrl+Wheel over exposed file pane must zoom");
+        assert_eq!(app.zoom_percent, 110, "Ctrl+Wheel over exposed file pane must zoom");
 
         let _ = fs::remove_dir_all(&parent);
     }
@@ -35905,7 +37655,7 @@ mod tests {
         app.open_settings_modal(SettingsTab::Appearance);
         run_frame(&ctx, &mut app, w, h);
         run_frame(&ctx, &mut app, w, h);
-        let props_layer = RustFmApp::floating_window_layer_id(props_id);
+        let props_layer = NautixApp::floating_window_layer_id(props_id);
         ctx.move_to_top(props_layer);
         run_frame(&ctx, &mut app, w, h);
         assert_eq!(app.topmost_floating_window_id(&ctx), Some(props_id));
@@ -36047,7 +37797,7 @@ mod tests {
             .expect("Preview text label must render");
         let preview_pos_a = egui::pos2(text_center.x - 40.0, text_center.y);
         let preview_pos_b = egui::pos2(text_center.x + 40.0, text_center.y);
-        let send_ev = |ctx: &egui::Context, app: &mut RustFmApp, events: Vec<egui::Event>| {
+        let send_ev = |ctx: &egui::Context, app: &mut NautixApp, events: Vec<egui::Event>| {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
@@ -36211,7 +37961,7 @@ mod tests {
         // Right-click empty background pane to open an egui::Popup context menu
         let pane_rect = app.pane_rects[0].expect("pane_rect");
         let empty = egui::pos2(pane_rect.right() - 30.0, pane_rect.bottom() - 30.0);
-        let send = |ctx: &egui::Context, app: &mut RustFmApp, events: Vec<egui::Event>| {
+        let send = |ctx: &egui::Context, app: &mut NautixApp, events: Vec<egui::Event>| {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
@@ -37050,7 +38800,7 @@ mod tests {
         assert_eq!(app.sort_order, SortOrder::Desc);
         assert!(app.show_hidden);
         assert_eq!(app.prefs.group_by, "type");
-        assert_eq!(app.prefs.zoom_percent, 130);
+        assert_eq!(app.zoom_percent, 130);
         assert!(!app.prefs.dirs_first);
         assert!(app.prefs.sort_hidden_last);
 
@@ -37064,7 +38814,7 @@ mod tests {
         assert_eq!(app.view_mode, ViewMode::Grid);
         assert_eq!(app.sort_col, SortColumn::Name);
         assert!(!app.show_hidden);
-        assert_eq!(app.prefs.zoom_percent, 100);
+        assert_eq!(app.zoom_percent, 100);
 
         // Navigating back to dir_a restores all 8 rich properties
         app.navigate_to(dir_a.clone(), true);
@@ -37072,7 +38822,7 @@ mod tests {
         assert_eq!(app.sort_col, SortColumn::Size);
         assert_eq!(app.sort_order, SortOrder::Desc);
         assert!(app.show_hidden);
-        assert_eq!(app.prefs.zoom_percent, 130);
+        assert_eq!(app.zoom_percent, 130);
 
         // Reset to Default clears dir_a override and restores defaults
         app.handle_modal_action(&ctx, ModalAction::ResetViewStyle);
@@ -37915,6 +39665,376 @@ mod tests {
         assert!(
             !reloaded2.show_recent_files_sidebar,
             "show_recent_files_sidebar=false must round-trip through prefs.ini"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2c_per_folder_zoom_enabled_vs_global_across_navigation() {
+        let root = make_app_test_dir("wave2c-zoom");
+        let dir_a = root.join("folder_a");
+        let dir_b = root.join("folder_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let prefs_file = root.join("prefs.ini");
+        let fv_file = root.join("folder_views.ini");
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut app = new_headless_app(&ctx, dir_a.clone());
+        app.prefs_path = Some(prefs_file.clone());
+        app.folder_views_path = Some(fv_file.clone());
+
+        // 1. Default per_folder_zoom == true: dir_a saves 140%, global prefs.zoom_percent stays 100% across restart!
+        assert!(app.prefs.per_folder_zoom);
+        assert_eq!(app.zoom_percent, 100);
+        assert_eq!(app.prefs.zoom_percent, 100);
+        app.set_zoom_percent(140);
+        assert_eq!(app.zoom_percent, 140);
+        assert_eq!(
+            app.prefs.zoom_percent, 100,
+            "per_folder_zoom=true must NOT clobber global default prefs.zoom_percent"
+        );
+        app.save_prefs();
+        let persisted_after_per_folder = FmPrefs::load_from(&prefs_file);
+        assert_eq!(
+            persisted_after_per_folder.zoom_percent, 100,
+            "Persisted global default zoom_percent in prefs.ini must stay 100% across restart"
+        );
+        assert_eq!(
+            app.folder_views.get(&dir_a).and_then(|p| p.zoom_percent),
+            Some(140)
+        );
+        app.navigate_to(dir_b.clone(), true);
+        assert_eq!(
+            app.zoom_percent, 100,
+            "Uncustomized folder must restore default zoom when per_folder_zoom=true"
+        );
+        app.navigate_to(dir_a.clone(), true);
+        assert_eq!(
+            app.zoom_percent, 140,
+            "Returning to dir_a must restore saved 140% zoom when per_folder_zoom=true"
+        );
+
+        // 2. Global zoom (per_folder_zoom == false): zoom applies everywhere and ignores per-folder overrides
+        app.prefs.per_folder_zoom = false;
+        app.set_zoom_percent(130);
+        assert_eq!(app.zoom_percent, 130);
+        assert_eq!(app.prefs.zoom_percent, 130);
+        app.navigate_to(dir_b.clone(), true);
+        assert_eq!(
+            app.zoom_percent, 130,
+            "Global zoom must stay 130% across navigation to dir_b"
+        );
+        app.navigate_to(dir_a.clone(), true);
+        assert_eq!(
+            app.zoom_percent, 130,
+            "Global zoom must ignore dir_a's saved 140% override"
+        );
+
+        // Round-trip prefs persistence
+        let reloaded = FmPrefs::load_from(&prefs_file);
+        assert!(!reloaded.per_folder_zoom);
+        assert_eq!(reloaded.zoom_percent, 130);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2c_folder_merge_conflict_dialog_and_safe04_overwrite_refused() {
+        let root = make_app_test_dir("wave2c-merge-ui");
+        let src_parent = root.join("src_parent");
+        let dst_parent = root.join("dst_parent");
+        let src_folder = src_parent.join("shared");
+        let dst_folder = dst_parent.join("shared");
+        fs::create_dir_all(&src_folder).unwrap();
+        fs::create_dir_all(&dst_folder).unwrap();
+        fs::write(src_folder.join("from_src.txt"), b"src-payload").unwrap();
+        fs::write(dst_folder.join("untouched.txt"), b"dst-untouched").unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut app = new_headless_app(&ctx, dst_parent.clone());
+        // Tag existing destination folder before Merge to verify Merge preserves existing tags!
+        app.tag_store
+            .toggle_tag(&dst_folder, "Important", TagColor::Blue);
+        assert!(app.tag_store.has_tag(&dst_folder, "Important"));
+        app.active_transfer = Some(ActiveTransfer::spawn(
+            TransferOp::Copy,
+            vec![src_folder.clone()],
+            dst_parent.clone(),
+            ctx.clone(),
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            run_frame(&ctx, &mut app, 1100.0, 720.0);
+            if app
+                .active_transfer
+                .as_ref()
+                .and_then(|t| t.pending_conflict.as_ref())
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let prompt = app
+            .active_transfer
+            .as_ref()
+            .and_then(|t| t.pending_conflict.clone())
+            .expect("folder conflict prompt must appear");
+        assert!(prompt.can_merge, "dir-vs-dir conflict must allow non-destructive Merge");
+        assert!(
+            !prompt.can_overwrite,
+            "SAFE-04: destructive folder Overwrite must remain refused"
+        );
+
+        let shapes = run_frame_shapes(&ctx, &mut app, 1100.0, 720.0);
+        assert!(shapes_contain_substring(&shapes, "Folder Conflict"));
+        assert!(shapes_contain_substring(&shapes, "Merge"));
+        assert!(shapes_contain_substring(
+            &shapes,
+            "Merges contents into the existing folder"
+        ));
+
+        // Click the primary Merge button
+        click_button_by_label(&ctx, &mut app, "Merge", 1100.0, 720.0);
+
+        let finish_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < finish_deadline {
+            run_frame(&ctx, &mut app, 1100.0, 720.0);
+            if app.active_transfer.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(app.active_transfer.is_none(), "merge transfer must finish");
+        assert_eq!(
+            fs::read(dst_folder.join("untouched.txt")).unwrap(),
+            b"dst-untouched",
+            "Merge must preserve untouched existing files"
+        );
+        assert_eq!(
+            fs::read(dst_folder.join("from_src.txt")).unwrap(),
+            b"src-payload",
+            "Merge must copy new files into existing destination folder"
+        );
+        assert!(
+            app.tag_store.has_tag(&dst_folder, "Important"),
+            "Non-destructive folder Merge must preserve existing tags on destination folder"
+        );
+        assert!(
+            app.status_msg.contains("merged") && !app.status_msg.contains("overwritten"),
+            "Status summary must report 'merged' instead of misleading 'overwritten', got: {}",
+            app.status_msg
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2c_dynamic_caps_compress_properties_settings_system_connect_and_terminal_label() {
+        let root = make_app_test_dir("wave2c-syscaps-ui");
+        let sample = root.join("readme.txt");
+        fs::write(&sample, "hello nautix").unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut app = new_headless_app(&ctx, root.clone());
+
+        // Inject deterministic capabilities: only tar+gzip (no zip/7z/bsdtar), terminal Foot, GVFS sftp only (no dav)
+        let mut caps = SystemCapabilities::default();
+        caps.archives.tar = Some(PathBuf::from("/usr/bin/tar"));
+        caps.archives.gzip = Some(PathBuf::from("/usr/bin/gzip"));
+        caps.terminals.installed = vec![sys_caps::DetectedApp::new("foot", "Foot")];
+        caps.gvfs.gio = Some(PathBuf::from("/usr/bin/gio"));
+        caps.gvfs.schemes.insert("sftp".to_owned());
+        app.sys_caps = Arc::new(caps);
+
+        // 1. Compress defaults to first available format (TarGz when zip/bsdtar/7z absent)
+        app.open_compress_modal(vec![sample.clone()]);
+        assert!(app.floating_windows.iter().any(|w| matches!(
+            w.kind,
+            FloatingKind::Compress { format: ArchiveFormat::TarGz, .. }
+        )));
+        app.floating_windows.clear();
+
+        // 2. Properties live-refreshes default_app immediately on SetDefaultApp (no stale UI)
+        let entry = fs_ops::entry_from_path(&sample).unwrap();
+        app.open_properties_for(entry);
+        run_frame(&ctx, &mut app, 1100.0, 720.0);
+        app.refresh_open_properties_default_app("text/plain", "org.kde.kate.desktop");
+        let refreshed_val = app.floating_windows.iter().find_map(|w| match &w.kind {
+            FloatingKind::Properties { default_app, .. } => default_app.clone(),
+            _ => None,
+        });
+        assert!(
+            refreshed_val.is_some(),
+            "Properties default_app must refresh immediately when default app changes"
+        );
+        app.floating_windows.clear();
+
+        // 3. Settings 9th tab "System" + "Re-scan System Tools", while "Show Bookmarks" stays retired on Sidebar
+        app.open_settings_modal(SettingsTab::Sidebar);
+        run_frame(&ctx, &mut app, 1100.0, 720.0);
+        let sidebar_shapes = run_frame_shapes(&ctx, &mut app, 1100.0, 720.0);
+        assert!(
+            !shapes_contain_substring(&sidebar_shapes, "Show Bookmarks"),
+            "Show Bookmarks must stay retired on Settings -> Sidebar"
+        );
+        assert!(
+            shapes_contain_substring(&sidebar_shapes, "System"),
+            "Settings rail must expose 9th System tab"
+        );
+        app.open_settings_modal(SettingsTab::System);
+        run_frame(&ctx, &mut app, 1100.0, 720.0);
+        let sys_shapes = run_frame_shapes(&ctx, &mut app, 1100.0, 720.0);
+        assert!(shapes_contain_substring(&sys_shapes, "Detected System Capabilities"));
+        assert!(shapes_contain_substring(&sys_shapes, "Re-scan System Tools"));
+        app.floating_windows.clear();
+
+        // 4. Connect to Server renders live GVFS chips matching GvfsCaps
+        app.open_connect_server_modal();
+        run_frame(&ctx, &mut app, 1100.0, 720.0);
+        let conn_shapes = run_frame_shapes(&ctx, &mut app, 1100.0, 720.0);
+        assert!(shapes_contain_substring(&conn_shapes, "sftp://"));
+        assert!(shapes_contain_substring(&conn_shapes, "dav:// (missing)"));
+        app.floating_windows.clear();
+
+        // 5. Empty-space context menu labels "Open Terminal Here (Foot)" (preserving "Open Terminal Here")
+        run_frame(&ctx, &mut app, 1200.0, 760.0);
+        let pane_rect = app.pane_rects[0].expect("left pane rect must exist");
+        let right_click_empty = egui::pos2(pane_rect.center().x, pane_rect.bottom() - 40.0);
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 760.0),
+                    )),
+                    events: vec![
+                        egui::Event::PointerMoved(right_click_empty),
+                        egui::Event::PointerButton {
+                            pos: right_click_empty,
+                            button: egui::PointerButton::Secondary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| app.render_app_ui(ui),
+            );
+            out.textures_delta.clear();
+        }
+        let ctx_shapes = run_frame_shapes(&ctx, &mut app, 1200.0, 760.0);
+        assert!(
+            shapes_contain_substring(&ctx_shapes, "Open Terminal Here (Foot)"),
+            "Empty-space context menu must display dynamic terminal label"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave2c_narrow_split_selection_mode_and_open_with_no_overlap() {
+        let root = make_app_test_dir("wave2c-layout");
+        let sub = root.join("Documents_Long_Folder_Name");
+        fs::create_dir_all(&sub).unwrap();
+        let sample = root.join("sample_document.png");
+        fs::write(&sample, b"fake").unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut app = new_headless_app(&ctx, root.clone());
+        app.set_view_mode(ViewMode::List);
+        app.open_in_split_view(sub.clone());
+        app.set_active_pane(ActivePane::Left);
+        app.tab_mut().selection_mode = true;
+        app.tab_mut().selected.insert(sample.clone());
+
+        fn find_substr_rect(
+            shapes: &[egui::epaint::ClippedShape],
+            needle: &str,
+        ) -> Option<egui::Rect> {
+            fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Rect> {
+                match shape {
+                    egui::epaint::Shape::Text(ts) => {
+                        if ts.galley.text().contains(needle) {
+                            Some(ts.visual_bounding_rect())
+                        } else {
+                            None
+                        }
+                    }
+                    egui::epaint::Shape::Vec(children) => {
+                        children.iter().find_map(|c| walk(c, needle))
+                    }
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        // 1. Narrow 1024x700 Split View + Selection Mode: banner & buttons must not overlap
+        run_frame(&ctx, &mut app, 1024.0, 700.0);
+        let shapes = run_frame_shapes(&ctx, &mut app, 1024.0, 700.0);
+        let banner_rect = find_substr_rect(&shapes, "Selection Mode")
+            .expect("Selection Mode banner text must be rendered");
+        let select_all_rect = find_substr_rect(&shapes, "Select All")
+            .expect("Select All button must be rendered");
+        assert!(
+            !banner_rect.intersects(select_all_rect),
+            "Selection Mode buttons must not overlap banner label (banner={banner_rect:?}, btn={select_all_rect:?})"
+        );
+        if let Some(left_pane) = app.pane_rects[0] {
+            let file_rect = find_substr_rect(&shapes, "sample_document.png")
+                .expect("Left pane filename must be visible in narrow Split View");
+            assert!(
+                file_rect.left() >= left_pane.left(),
+                "Left pane filename must never be shoved off the left edge (file_left={}, pane_left={})",
+                file_rect.left(),
+                left_pane.left()
+            );
+        }
+
+        // 2. Open With / Choose Default App: long app label must not collide with right action buttons
+        app.floating_windows.clear();
+        app.open_floating(FloatingKind::OpenWith {
+            targets: vec![sample.clone()],
+            mime: "image/png".to_owned(),
+            apps: vec![DesktopApp {
+                desktop_id: "gimp.desktop".to_owned(),
+                name: "GNU Image Manipulation Program".to_owned(),
+                generic_name: "Image Editor for Professional Graphics".to_owned(),
+                exec: "gimp %U".to_owned(),
+                desktop_path: PathBuf::from("/usr/share/applications/gimp.desktop"),
+                mime_types: vec!["image/png".to_owned()],
+                terminal: false,
+                is_default: false,
+                is_recommended: true,
+            }],
+            filter: String::new(),
+            custom_cmd: String::new(),
+            set_as_default: true,
+            default_mode: true,
+        });
+        run_frame(&ctx, &mut app, 1024.0, 700.0);
+        let ow_shapes = run_frame_shapes(&ctx, &mut app, 1024.0, 700.0);
+        let label_rect = find_substr_rect(&ow_shapes, "GNU Image")
+            .expect("App label must render in Choose Default App");
+        let btn_default = find_text_center_in_shapes(&ow_shapes, "Set as Default")
+            .expect("Set as Default button must render");
+        let btn_open = find_text_center_in_shapes(&ow_shapes, "Set as Default & Open")
+            .expect("Set as Default & Open button must render");
+        assert!(
+            label_rect.right() < btn_default.x - 10.0,
+            "App label must stay cleanly left of Set as Default button (label={label_rect:?}, default={btn_default:?})"
+        );
+        assert!(
+            btn_open.x > btn_default.x + 40.0,
+            "Action buttons in Choose Default App must not overlap each other (default={btn_default:?}, open={btn_open:?})"
         );
 
         let _ = fs::remove_dir_all(&root);

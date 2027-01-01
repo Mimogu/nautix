@@ -1343,7 +1343,7 @@ impl TerminalPanel {
         let reader_exited = Arc::clone(&exited);
 
         let reader_handle = thread::Builder::new()
-            .name("rust-fm-pty-reader".to_owned())
+            .name("nautix-pty-reader".to_owned())
             .spawn(move || {
                 pty_reader_loop(
                     master_read_fd,
@@ -1748,7 +1748,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-term-test-{tag}-{}-{nanos}",
+            "nautix-term-test-{tag}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -1851,18 +1851,18 @@ mod tests {
         }
 
         // Echo test
-        panel.send_text("echo RUST_FM_PTY_OK\n").expect("send echo");
+        panel.send_text("echo NAUTIX_PTY_OK\n").expect("send echo");
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut saw_echo = false;
         while Instant::now() < deadline {
             let text = panel.screen().lock().unwrap().all_text();
-            if text.contains("RUST_FM_PTY_OK") {
+            if text.contains("NAUTIX_PTY_OK") {
                 saw_echo = true;
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(saw_echo, "expected PTY output to contain RUST_FM_PTY_OK");
+        assert!(saw_echo, "expected PTY output to contain NAUTIX_PTY_OK");
 
         // Resize test
         panel.resize(100, 30);

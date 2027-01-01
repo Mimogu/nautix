@@ -48,7 +48,7 @@ impl PortalWorker {
         let active_opens = Arc::new(AtomicUsize::new(0));
 
         let _ = thread::Builder::new()
-            .name("rust-fm-portals".to_owned())
+            .name("nautix-portals".to_owned())
             .spawn(move || {
                 while let Ok(cmd) = cmd_rx.recv() {
                     // Enforce a hard concurrency cap so stalled D-Bus portals can never leak
@@ -68,7 +68,7 @@ impl PortalWorker {
                     let open_tx = res_tx.clone();
                     let open_ctx = repaint_ctx.clone();
                     if thread::Builder::new()
-                        .name("rust-fm-open".to_owned())
+                        .name("nautix-open".to_owned())
                         .spawn(move || {
                             let _slot = guard;
                             let message = match cmd {
@@ -217,7 +217,7 @@ fn run_portal_open_request(file: File, ask: bool) -> PortalOpenOutcome {
     // Non-interactive fallback open: bound wait time so a stalled D-Bus portal never hangs forever.
     let (tx, rx) = mpsc::channel();
     if thread::Builder::new()
-        .name("rust-fm-portal-open-req".to_owned())
+        .name("nautix-portal-open-req".to_owned())
         .spawn(move || {
             let _ = tx.send(call());
         })
@@ -331,7 +331,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-portal-{tag}-{}-{nanos}",
+            "nautix-portal-{tag}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -380,11 +380,11 @@ mod tests {
 
     #[test]
     fn open_file_checks_path_existence_and_surfaces_real_io_errors() {
-        let missing = PathBuf::from("/var/tmp/pip-scratch/opencode/rust-fm-definitely-missing-file");
+        let missing = PathBuf::from("/var/tmp/pip-scratch/opencode/nautix-definitely-missing-file");
         let msg = open_file_via_portal(&missing, false);
         assert_eq!(
             msg,
-            "Cannot open rust-fm-definitely-missing-file: file does not exist"
+            "Cannot open nautix-definitely-missing-file: file does not exist"
         );
 
         // A symlink loop triggers ELOOP, which must NOT be misreported as "file does not exist".

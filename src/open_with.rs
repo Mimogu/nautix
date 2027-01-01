@@ -662,22 +662,14 @@ fn classify_and_sort_apps(apps: &mut [DesktopApp], mime: &str, gio_info: &GioMim
     });
 }
 
-fn find_terminal_wrapper() -> Option<(&'static str, &'static [&'static str])> {
-    let candidates: &[(&str, &[&str])] = &[
-        ("x-terminal-emulator", &["-e"]),
-        ("kitty", &["--"]),
-        ("alacritty", &["-e"]),
-        ("wezterm", &["start", "--"]),
-        ("foot", &["--"]),
-        ("konsole", &["-e"]),
-        ("gnome-terminal", &["--"]),
-        ("xfce4-terminal", &["-x"]),
-        ("xterm", &["-e"]),
-    ];
-    for &(bin, flags) in candidates {
-        if try_exec_available(bin) {
-            return Some((bin, flags));
-        }
+fn find_terminal_wrapper() -> Option<(String, &'static [&'static str])> {
+    let caps = crate::sys_caps::current();
+    if let Some(bin) = caps.terminals.preferred_terminal("") {
+        let flags = crate::sys_caps::TerminalCaps::exec_wrapper_flags(&bin);
+        return Some((bin, flags));
+    }
+    if try_exec_available("x-terminal-emulator") {
+        return Some(("x-terminal-emulator".to_owned(), &["-e"]));
     }
     None
 }
@@ -691,7 +683,7 @@ fn spawn_exec_fallback(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), String
     let mut fallback = if app.terminal
         && let Some((term_bin, term_flags)) = find_terminal_wrapper()
     {
-        let mut c = Command::new(term_bin);
+        let mut c = Command::new(&term_bin);
         c.args(term_flags).arg(program).args(rest);
         c
     } else {
@@ -747,7 +739,7 @@ fn launch_with_desktop_app_using(
             let app_clone = app.clone();
             let paths_clone = paths.to_vec();
             let _ = thread::Builder::new()
-                .name("rust-fm-gio-launch".to_owned())
+                .name("nautix-gio-launch".to_owned())
                 .spawn(move || {
                     if let Ok(status) = child.wait()
                         && !status.success()
@@ -964,15 +956,15 @@ fn build_custom_sh_command(cmd_template: &str, paths: &[PathBuf]) -> Command {
     let mut envs: Vec<(String, OsString)> = Vec::new();
 
     if let Some(first) = paths.first() {
-        envs.push(("_RUST_FM_F".to_owned(), first.as_os_str().to_os_string()));
+        envs.push(("_NAUTIX_F".to_owned(), first.as_os_str().to_os_string()));
         envs.push((
-            "_RUST_FM_U".to_owned(),
+            "_NAUTIX_U".to_owned(),
             OsString::from(path_to_file_uri(first)),
         ));
     }
 
     for (idx, p) in paths.iter().enumerate() {
-        let var = format!("_RUST_FM_U_{idx}");
+        let var = format!("_NAUTIX_U_{idx}");
         uri_vars.push(var.clone());
         envs.push((var, OsString::from(path_to_file_uri(p))));
     }
@@ -982,7 +974,7 @@ fn build_custom_sh_command(cmd_template: &str, paths: &[PathBuf]) -> Command {
         expand_shell_template(cmd_template, &['f', 'F', 'u', 'U'], |code, ctx| match code {
             'f' => {
                 if has_first {
-                    format_var_ref_for_ctx("_RUST_FM_F", ctx)
+                    format_var_ref_for_ctx("_NAUTIX_F", ctx)
                 } else {
                     String::new()
                 }
@@ -996,7 +988,7 @@ fn build_custom_sh_command(cmd_template: &str, paths: &[PathBuf]) -> Command {
             }
             'u' => {
                 if has_first {
-                    format_var_ref_for_ctx("_RUST_FM_U", ctx)
+                    format_var_ref_for_ctx("_NAUTIX_U", ctx)
                 } else {
                     String::new()
                 }
@@ -1012,7 +1004,7 @@ fn build_custom_sh_command(cmd_template: &str, paths: &[PathBuf]) -> Command {
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(&script)
-        .arg("rust-fm-open-with")
+        .arg("nautix-open-with")
         .args(paths)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1039,6 +1031,78 @@ pub fn launch_with_custom_command(cmd_template: &str, paths: &[PathBuf]) -> Resu
         .map_err(|e| format!("Failed to launch custom command: {e}"))?;
 
     Ok(())
+}
+
+/// Ensures relative `-`-prefixed paths cannot be parsed as CLI flags by external tools.
+fn safe_external_path(path: &Path) -> PathBuf {
+    if !path.is_absolute()
+        && let Some(first) = path.as_os_str().to_str()
+        && first.starts_with('-')
+    {
+        return Path::new(".").join(path);
+    }
+    path.to_path_buf()
+}
+
+/// Launch an external GUI tool (e.g. `ark`, `file-roller`, `meld`, `kdiff3`, `code`) detached
+/// with optional extra arguments, `paths`, and working directory.
+pub fn launch_external_tool_with_args(
+    bin: &str,
+    extra_args: &[&str],
+    paths: &[PathBuf],
+    cwd: Option<&Path>,
+) -> Result<(), String> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err("External tool command is empty or invalid".to_owned());
+    }
+
+    let safe_paths: Vec<PathBuf> = paths.iter().map(|p| safe_external_path(p)).collect();
+    let mut cmd = Command::new(trimmed);
+    cmd.args(extra_args);
+    if !safe_paths.is_empty() {
+        cmd.arg("--").args(&safe_paths);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    } else if let Some(dir) = first_target_parent_dir(paths) {
+        cmd.current_dir(dir);
+    }
+
+    crate::fs_ops::spawn_detached(&mut cmd)
+        .map_err(|e| format!("Failed to launch {trimmed}: {e}"))?;
+    Ok(())
+}
+
+/// Launch an external GUI tool (e.g. GUI archive manager `ark` or diff tool `meld`) detached.
+pub fn launch_external_tool(
+    bin: &str,
+    paths: &[PathBuf],
+    cwd: Option<&Path>,
+) -> Result<(), String> {
+    launch_external_tool_with_args(bin, &[], paths, cwd)
+}
+
+/// Launch an external diff tool comparing `left` and `right` (passing `--diff` for VS Code/Codium).
+pub fn launch_external_diff(
+    bin: &str,
+    left: &Path,
+    right: &Path,
+    cwd: Option<&Path>,
+) -> Result<(), String> {
+    let base = Path::new(bin.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(bin.trim());
+    let extra: &[&str] = match base {
+        "code" | "codium" => &["--diff"],
+        _ => &[],
+    };
+    launch_external_tool_with_args(bin, extra, &[left.to_path_buf(), right.to_path_buf()], cwd)
 }
 
 #[cfg(test)]
@@ -1152,7 +1216,7 @@ attributes:
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-openwith-timeout-{}-{nanos}",
+            "nautix-openwith-timeout-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -1226,8 +1290,8 @@ Exec=/usr/bin/code --new-window
 [Desktop Entry]
 Type=Application
 Name=GhostApp
-TryExec=/definitely/missing/binary/rust_fm_nope
-Exec=/definitely/missing/binary/rust_fm_nope %f
+TryExec=/definitely/missing/binary/nautix_nope
+Exec=/definitely/missing/binary/nautix_nope %f
 ";
         assert!(
             parse_desktop_entry(
@@ -1454,7 +1518,7 @@ Exec=sh -c true
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-openwith-cwd-{}-{nanos}",
+            "nautix-openwith-cwd-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -1482,7 +1546,7 @@ Exec=sh -c true
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-openwith-cycle-{}-{nanos}",
+            "nautix-openwith-cycle-{}-{nanos}",
             std::process::id()
         ));
         let sub = dir.join("sub");
@@ -1510,7 +1574,7 @@ Exec=sh -c true
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-openwith-nonblock-{}-{nanos}",
+            "nautix-openwith-nonblock-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -1628,6 +1692,63 @@ Exec=sh -c true
             fallback_marker.exists(),
             "Exec fallback should have executed when gio was missing"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_external_tool_and_diff_spawn_detached_with_paths_and_cwd() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nautix-openwith-exttool-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let marker = dir.join("out.txt");
+        let marker_tmp = dir.join("invoked.tmp");
+        let fake_tool = dir.join("code");
+        fs::write(
+            &fake_tool,
+            format!(
+                "#!/bin/sh\npwd > '{}'\nprintf '%s\\n' \"$@\" >> '{}'\nmv '{}' '{}'\n",
+                marker_tmp.display(),
+                marker_tmp.display(),
+                marker_tmp.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let left = dir.join("a.txt");
+        let right = dir.join("b.txt");
+        fs::write(&left, b"1").unwrap();
+        fs::write(&right, b"2").unwrap();
+
+        assert!(launch_external_tool("", &[], None).is_err());
+        assert!(launch_external_tool("-bad", &[], None).is_err());
+
+        launch_external_diff(
+            &fake_tool.to_string_lossy(),
+            &left,
+            &right,
+            Some(&dir),
+        )
+        .expect("external diff spawn should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !marker.exists() {
+            thread::sleep(Duration::from_millis(15));
+        }
+        let body = fs::read_to_string(&marker).unwrap_or_default();
+        assert!(body.contains("--diff"), "code diff must pass --diff: {body}");
+        assert!(body.contains("a.txt") && body.contains("b.txt"));
 
         let _ = fs::remove_dir_all(&dir);
     }

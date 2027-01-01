@@ -22,6 +22,7 @@ mod preview;
 mod remote;
 mod shortcuts;
 mod smart_search;
+mod sys_caps;
 mod tags;
 mod templates;
 mod terminal_panel;
@@ -38,9 +39,9 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 
 fn print_usage() {
-    println!("Usage: rust-fm [OPTIONS] [--] [DIRECTORY|URI]");
+    println!("Usage: nautix [OPTIONS] [--] [DIRECTORY|URI]");
     println!();
-    println!("Lightweight native Linux GUI file manager written in Rust with egui/eframe.");
+    println!("Nautix — lightweight native Linux GUI file manager written in Rust with egui/eframe.");
     println!();
     println!("Arguments:");
     println!("  DIRECTORY|URI    Start directory, file, or remote/device URI (sftp://, smb://, mtp://, ...) (default: $HOME)");
@@ -156,7 +157,7 @@ where
             }
             if arg.as_bytes().starts_with(b"-") && arg.as_bytes().len() > 1 {
                 warnings.push(format!(
-                    "rust-fm: ignoring unknown option '{}'",
+                    "nautix: ignoring unknown option '{}'",
                     arg.to_string_lossy()
                 ));
                 continue;
@@ -170,7 +171,7 @@ where
                 match validate_portable_uri(arg_str) {
                     Ok(clean) => remote_uri = Some(clean),
                     Err(e) => warnings.push(format!(
-                        "rust-fm: invalid portable URI '{}': {e}",
+                        "nautix: invalid portable URI '{}': {e}",
                         arg_str.escape_debug()
                     )),
                 }
@@ -178,7 +179,7 @@ where
                 match remote::validate_remote_uri(arg_str) {
                     Ok(clean) => remote_uri = Some(clean),
                     Err(e) => warnings.push(format!(
-                        "rust-fm: invalid remote URI '{}': {e}",
+                        "nautix: invalid remote URI '{}': {e}",
                         remote::redact_uri_credentials(arg_str)
                     )),
                 }
@@ -190,7 +191,7 @@ where
             start_dir = Some(resolved);
         } else {
             warnings.push(format!(
-                "rust-fm: path does not exist or is not accessible: {}",
+                "nautix: path does not exist or is not accessible: {}",
                 arg.to_string_lossy()
             ));
         }
@@ -218,7 +219,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         CliOutcome::Version => {
-            println!("rust-fm {}", env!("CARGO_PKG_VERSION"));
+            println!("Nautix {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         CliOutcome::Run {
@@ -232,15 +233,15 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1240.0, 780.0])
             .with_min_inner_size([740.0, 460.0])
-            .with_app_id("rust-fm"),
+            .with_app_id("nautix"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "rust-fm",
+        "Nautix",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(app::RustFmApp::new(
+            Ok(Box::new(app::NautixApp::new(
                 cc,
                 explicit_start_dir,
                 fallback_dir,
@@ -261,7 +262,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-main-test-{tag}-{}-{nanos}",
+            "nautix-main-test-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();

@@ -47,7 +47,7 @@ pub struct MetadataStore {
 
 impl MetadataStore {
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("rust-fm").join("metadata.ini"))
+        crate::fs_ops::app_config_dir().map(|d| d.join("metadata.ini"))
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -58,7 +58,7 @@ impl MetadataStore {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        let mut out = String::from("# rust-fm metadata sidecar (ratings & comments fallback)\n\n");
+        let mut out = String::from("# nautix metadata sidecar (ratings & comments fallback)\n\n");
         let mut entries: Vec<(&PathBuf, &FileMetaSidecar)> = self.sidecar.iter().collect();
         entries.sort_by_key(|(a, _)| *a);
 
@@ -486,7 +486,7 @@ pub struct FolderColorStore {
 
 impl FolderColorStore {
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("rust-fm").join("folder_colors.ini"))
+        crate::fs_ops::app_config_dir().map(|d| d.join("folder_colors.ini"))
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -532,7 +532,7 @@ impl FolderColorStore {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        let mut out = String::from("# rust-fm folder colors\n\n");
+        let mut out = String::from("# nautix folder colors\n\n");
         let mut entries: Vec<(&PathBuf, &FolderColor)> = self.colors.iter().collect();
         entries.sort_by_key(|(a, _)| *a);
 
@@ -1345,7 +1345,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-meta-test-{tag}-{}-{nanos}",
+            "nautix-meta-test-{tag}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();

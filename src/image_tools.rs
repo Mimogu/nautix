@@ -119,7 +119,7 @@ impl ImageToolsWorker {
         let active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
         let handle = thread::Builder::new()
-            .name("rust-fm-image-tools".to_owned())
+            .name("nautix-image-tools".to_owned())
             .spawn(move || {
                 while let Ok(mut job) = req_rx.recv() {
                     // Coalesce bursty runs and process only the latest batch request.
@@ -406,7 +406,7 @@ fn save_image_atomic(
     fmt: ImageFormat,
 ) -> Result<PathBuf, String> {
     let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent_dir.join(format!(".rust-fm-img.{}.{seq}.tmp", std::process::id()));
+    let tmp_path = parent_dir.join(format!(".nautix-img.{}.{seq}.tmp", std::process::id()));
 
     let write_res = (|| -> Result<(), String> {
         let file = OpenOptions::new()
@@ -475,7 +475,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-imgtools-test-{tag}-{}-{nanos}",
+            "nautix-imgtools-test-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("failed to create temp dir");
@@ -733,7 +733,7 @@ mod tests {
         let stray_tmps: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".rust-fm-img."))
+            .filter(|e| e.file_name().to_string_lossy().contains(".nautix-img."))
             .collect();
         assert!(stray_tmps.is_empty(), "failed encode must not leave stray temp files: {stray_tmps:?}");
 

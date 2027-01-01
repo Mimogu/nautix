@@ -121,7 +121,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-watcher-{tag}-{}-{nanos}",
+            "nautix-watcher-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("failed to create test dir");
@@ -232,7 +232,7 @@ mod tests {
         {
             let real_gvfs = rt
                 .join("gvfs")
-                .join(format!("rust-fm-watcher-gvfs-{}", std::process::id()));
+                .join(format!("nautix-watcher-gvfs-{}", std::process::id()));
             if std::fs::create_dir_all(&real_gvfs).is_ok() {
                 watcher.watch_dir(&real_gvfs);
                 assert!(

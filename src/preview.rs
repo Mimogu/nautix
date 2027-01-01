@@ -648,7 +648,7 @@ impl PreviewWorker {
         let worker_seq = Arc::clone(&latest_seq);
 
         thread::Builder::new()
-            .name("rust-fm-preview".to_owned())
+            .name("nautix-preview".to_owned())
             .spawn(move || {
                 while let Ok(mut latest) = req_rx.recv() {
                     // Discard stale queued requests so rapid arrow-key navigation stays instant.
@@ -1760,7 +1760,7 @@ mod tests {
                 .as_nanos();
             let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir()
-                .join(format!("rust-fm-preview-test-{label}-{nanos}-{seq}"));
+                .join(format!("nautix-preview-test-{label}-{nanos}-{seq}"));
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -1780,11 +1780,11 @@ mod tests {
     fn text_preview_loads_and_truncates_large_files() {
         let tmp = TempDir::new("text");
         let small = tmp.path().join("hello.txt");
-        fs::write(&small, "hello rust-fm\nsecond line").unwrap();
+        fs::write(&small, "hello nautix\nsecond line").unwrap();
 
         match load_preview(&small) {
             PreviewData::Text { content, truncated } => {
-                assert_eq!(content, "hello rust-fm\nsecond line");
+                assert_eq!(content, "hello nautix\nsecond line");
                 assert!(!truncated);
             }
             _ => panic!("expected text preview for small file"),
@@ -2415,7 +2415,7 @@ TAG:track=3/12
         {
             let gvfs_dir = rt
                 .join("gvfs")
-                .join(format!("rust-fm-preview-gvfs-{}", std::process::id()));
+                .join(format!("nautix-preview-gvfs-{}", std::process::id()));
             if fs::create_dir_all(&gvfs_dir).is_ok() {
                 let real_png = gvfs_dir.join("photo.png");
                 let real_mp4 = gvfs_dir.join("clip.mp4");

@@ -24,6 +24,87 @@ const ALLOWED_SCHEMES: &[&str] = &[
     "nfs://",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProtocolSpec {
+    pub scheme: &'static str,
+    pub label: &'static str,
+    pub example: &'static str,
+    pub install_hint: &'static str,
+}
+
+const PROTOCOL_SPECS: &[ProtocolSpec] = &[
+    ProtocolSpec {
+        scheme: "sftp",
+        label: "SFTP / SSH",
+        example: "sftp://user@host/path",
+        install_hint: "Install gvfs (sftp backend)",
+    },
+    ProtocolSpec {
+        scheme: "smb",
+        label: "SMB / Windows Share",
+        example: "smb://server/share",
+        install_hint: "Install gvfs-smb",
+    },
+    ProtocolSpec {
+        scheme: "ftp",
+        label: "FTP",
+        example: "ftp://host/path",
+        install_hint: "Install gvfs (ftp backend)",
+    },
+    ProtocolSpec {
+        scheme: "ftps",
+        label: "FTPS",
+        example: "ftps://host/path",
+        install_hint: "Install gvfs (ftps backend)",
+    },
+    ProtocolSpec {
+        scheme: "dav",
+        label: "WebDAV",
+        example: "dav://host/path",
+        install_hint: "Install gvfs-dnssd / gvfs-dav",
+    },
+    ProtocolSpec {
+        scheme: "davs",
+        label: "WebDAV (HTTPS)",
+        example: "davs://host/path",
+        install_hint: "Install gvfs-dnssd / gvfs-dav",
+    },
+    ProtocolSpec {
+        scheme: "nfs",
+        label: "NFS",
+        example: "nfs://host/export",
+        install_hint: "Install gvfs-nfs",
+    },
+    ProtocolSpec {
+        scheme: "mtp",
+        label: "MTP (Android)",
+        example: "mtp://device/",
+        install_hint: "Install gvfs-mtp",
+    },
+    ProtocolSpec {
+        scheme: "afc",
+        label: "AFC (iOS)",
+        example: "afc://device/",
+        install_hint: "Install gvfs-afc",
+    },
+    ProtocolSpec {
+        scheme: "gphoto2",
+        label: "Camera (gPhoto2)",
+        example: "gphoto2://camera/",
+        install_hint: "Install gvfs-gphoto2",
+    },
+];
+
+/// Returns metadata for all known remote/GVFS protocol chips in Connect to Server.
+pub fn known_protocol_specs() -> &'static [ProtocolSpec] {
+    PROTOCOL_SPECS
+}
+
+/// Returns `true` if `scheme` (e.g. `"sftp"`, `"smb://"`, `"ssh"`) is backed by `gio` + an installed GVFS mount.
+pub fn is_scheme_supported(scheme: &str, gvfs: &crate::sys_caps::GvfsCaps) -> bool {
+    gvfs.supports_scheme(scheme)
+}
+
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_FUSE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -250,7 +331,7 @@ impl RemoteWorker {
         let spawn_repaint = repaint_ctx.clone();
 
         if let Err(e) = thread::Builder::new()
-            .name("rust-fm-remote".to_owned())
+            .name("nautix-remote".to_owned())
             .spawn(move || {
                 // Startup auto-scan: populate already-mounted GVFS remote shares immediately.
                 let mut last_mounts = scan_mounts_with_config(&config);
@@ -3126,7 +3207,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-remote-test-{tag}-{}-{nanos}",
+            "nautix-remote-test-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("failed to create temp dir");
@@ -4867,5 +4948,33 @@ exit 1
         assert!(!worker.is_busy());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_protocol_specs_and_gvfs_support_check() {
+        let specs = known_protocol_specs();
+        for expected in ["sftp", "smb", "ftp", "ftps", "dav", "davs", "nfs", "mtp", "afc", "gphoto2"]
+        {
+            assert!(
+                specs.iter().any(|s| s.scheme == expected),
+                "missing protocol spec for {expected}"
+            );
+        }
+
+        let mut gvfs = crate::sys_caps::GvfsCaps {
+            gio: Some(PathBuf::from("/usr/bin/gio")),
+            ..Default::default()
+        };
+        gvfs.schemes.insert("sftp".to_owned());
+        gvfs.schemes.insert("ssh".to_owned());
+        gvfs.schemes.insert("smb".to_owned());
+
+        assert!(is_scheme_supported("sftp", &gvfs));
+        assert!(is_scheme_supported("ssh://", &gvfs));
+        assert!(is_scheme_supported("SMB", &gvfs));
+        assert!(!is_scheme_supported("dav", &gvfs));
+
+        gvfs.gio = None;
+        assert!(!is_scheme_supported("sftp", &gvfs));
     }
 }

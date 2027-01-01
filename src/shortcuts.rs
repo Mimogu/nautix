@@ -810,7 +810,7 @@ impl ShortcutStore {
     }
 
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|dir| dir.join("rust-fm").join("shortcuts.ini"))
+        crate::fs_ops::app_config_dir().map(|dir| dir.join("shortcuts.ini"))
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -879,7 +879,7 @@ impl ShortcutStore {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        let mut out = String::from("# rust-fm custom keyboard shortcuts\n[shortcuts]\n");
+        let mut out = String::from("# nautix custom keyboard shortcuts\n[shortcuts]\n");
         for action in ShortcutAction::ALL {
             if let Some(chord) = self.overrides.get(&action) {
                 out.push_str(action.key());
@@ -1218,7 +1218,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir()
-            .join(format!("rust_fm_shortcuts_test_{nanos}"))
+            .join(format!("nautix_shortcuts_test_{nanos}"))
             .join(filename)
     }
 

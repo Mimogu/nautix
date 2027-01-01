@@ -1,13 +1,13 @@
 [Desktop Entry]
 Type=Application
-Name=rust-fm
+Name=Nautix
 GenericName=File Manager
-Comment=Fast native Linux GUI file manager written in Rust
-Exec=rust-fm %U
-TryExec=rust-fm
-Icon=system-file-manager
+Comment=Fast native Rust file manager for Linux
+Exec=nautix %U
+TryExec=nautix
+Icon=nautix
 Terminal=false
 Categories=System;FileTools;FileManager;
 MimeType=inode/directory;
 StartupNotify=true
-StartupWMClass=rust-fm
+StartupWMClass=nautix

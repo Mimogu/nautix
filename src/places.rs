@@ -52,7 +52,7 @@ pub struct PlacesStore {
 
 impl PlacesStore {
     pub fn default_places_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|dir| dir.join("rust-fm").join("places.ini"))
+        crate::fs_ops::app_config_dir().map(|dir| dir.join("places.ini"))
     }
 
     pub fn default_system_places() -> Vec<PlaceItem> {
@@ -142,7 +142,7 @@ impl PlacesStore {
                 path.display()
             ));
         }
-        let mut out = String::from("# rust-fm customizable places\n\n");
+        let mut out = String::from("# nautix customizable places\n\n");
         for (idx, item) in self.items.iter().enumerate() {
             out.push_str(&format!("[place-{}]\n", idx + 1));
             out.push_str("label=");
@@ -442,7 +442,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir()
-            .join(format!("rust_fm_places_test_{nanos}"))
+            .join(format!("nautix_places_test_{nanos}"))
             .join(filename)
     }
 

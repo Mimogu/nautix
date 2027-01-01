@@ -63,7 +63,7 @@ impl DuplicateWorker {
         let active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
         let handle = thread::Builder::new()
-            .name("rust-fm-duplicates".to_owned())
+            .name("nautix-duplicates".to_owned())
             .spawn(move || {
                 while let Ok(mut job) = req_rx.recv() {
                     while let Ok(newer) = req_rx.try_recv() {
@@ -383,7 +383,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-dup-test-{tag}-{}-{nanos}",
+            "nautix-dup-test-{tag}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("failed to create temp dir");

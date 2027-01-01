@@ -22,18 +22,19 @@ This is a source inventory, not a claim that all bindings work on live Wayland. 
 
 ## Settings checklist
 
-`src/fs_ops.rs` defines 87 preference fields (removed dead `show_bookmarks_sidebar` and redundant `grid_mode`/`thumb_size` struct fields while preserving backward-compatible INI load migration and derived save keys; added `confirm_dnd_action`, `show_folders_panel`, `show_recent_files_sidebar`, `show_hidden_places`, and `show_col_{ext,owner,group,link_target,created,rating,comment,tags}`), including session state. `src/app.rs` lists eight Material 3 card-based tabs with `theme::m3_switch` toggle rows. In a temporary profile, test each tab by pointer and keyboard; change a value, inspect its live effect, restart, then restore defaults and compare with the original profile. Track persisted state outside `FmPrefs` separately.
+`src/fs_ops.rs` defines 88 preference fields (including `per_folder_zoom`, default `true`, alongside `confirm_dnd_action`, `show_folders_panel`, `show_recent_files_sidebar`, `show_hidden_places`, and `show_col_{ext,owner,group,link_target,created,rating,comment,tags}`; dead `show_bookmarks_sidebar` and redundant `grid_mode`/`thumb_size` struct fields remain retired with backward-compatible INI load migration), including session state. `src/app.rs` lists nine Material 3 card-based tabs with `theme::m3_switch` toggle rows (`Appearance`, `Behavior`, `Views & Sorting`, `Thumbnails & Preview`, `Sidebar`, `Toolbar`, `Shortcuts`, `Advanced`, and `System`). In a temporary profile, test each tab by pointer and keyboard; change a value, inspect its live effect, restart, then restore defaults and compare with the original profile. Track persisted state outside `FmPrefs` separately.
 
 | Tab | First round-trip to check |
 |---|---|
-| Appearance | Theme swatch pills, fonts, font scale (`0.85×–1.35×`), row density, grid label lines (2/3); all controls reachable with non-overlapping right scrollbar at `840×560` and `1280×720`. |
+| Appearance | Theme swatch pills, dynamic fontconfig UI/monospace dropdowns (`Auto (<Family>)`), font scale (`0.85×–1.35×` formatted cleanly), row density, grid label lines (2/3); all controls reachable with non-overlapping right scrollbar at `840×560` and `1280×720`. |
 | Behavior | Toggle single-click, hover `+`/`✓` selection badges, and confirm focus. Check selection modifiers, Enter and Escape independently, with disposable files. |
-| Views & Sorting | Change grouping, hidden columns and sort, switch folders with folder memory on and off. |
-| Thumbnails & Preview | Toggle Images, Videos, **Audio album covers** (`thumbs_audio`), PDFs, SVGs, folder previews, and `max_text_preview_kb` (live-refreshes preview). |
+| Views & Sorting | Change grouping, hidden columns, sort, and `Remember zoom level per folder` (`per_folder_zoom`, also toggleable via Status Bar zoom `%` right-click menu); switch folders with folder memory and per-folder zoom on and off. |
+| Thumbnails & Preview | Toggle Images, Videos, **Audio album covers** (`thumbs_audio`), PDFs, SVGs (with inline missing-tool hints from `sys_caps`), folder previews, and `max_text_preview_kb` (live-refreshes preview). |
 | Sidebar | Obsolete `Show Bookmarks` toggle retired (`UI-06`; migrated pins stay under unified `PLACES`). Exposes `Folders Tree Panel (F7)`, `Expand Places section`, `Show Trash in Places`, `Expand Tags`, `Expand Smart Searches`, `Expand Recent Folders`, `Expand Recent Files`, `Expand Drives`, and `Expand Network / Remote`. |
 | Toolbar | Hide Terminal, restart, restore it without relying on the hidden button. |
 | Shortcuts | Rebind Toggle Hidden, verify recorder blocks `Delete`, reload and reset via the UI. Check the separate shortcuts store. |
-| Advanced | Custom terminal, Manage Custom Actions, Clear Thumbnail Cache, Clear Recent Folders (duplicate Reset button removed; persistent footer `Reset to Defaults` resets fonts, `split_view`, thumbs, and preview). |
+| Advanced | Dynamic External Terminal ComboBox (`Auto (<Terminal>)`, detected terminals, `Custom…`), Manage Custom Actions, Clear Thumbnail Cache, Clear Recent Folders (persistent footer `Reset to Defaults` resets fonts, `split_view`, thumbs, and preview). |
+| System | Live categorized capability chips for Archives (CLI & GUI), Terminals, GVFS Protocols, Media/PDF/SVG, Search/Git/Diff/Clipboard, and Fonts, plus async `Re-scan System Tools`. |
 
 **Coverage update (31 Dec 2026):** `settings_dialog_all_six_tabs_live_behavior_and_full_prefs_roundtrip`, `modal_focus_skip_disabled_overwrite_queue_and_reset_split_view`, and Xvfb PNG captures at `840×560` verify all eight tabs, `thumbs_audio`, non-overlapping right scrollbar, theme swatch pills, and `reset_settings_to_defaults` (`UI-01`, `UI-06`). Live Wayland pointer/keyboard checks remain open.
 
@@ -45,7 +46,7 @@ Every field in `FmPrefs`, grouped by source default. These are not necessarily t
 |---|---|---|
 | obsidian, 1.0, auto, auto | `theme`, `font_scale`, `ui_font`, `mono_font` | Unavailable font after restart; check fallback and legibility. |
 | false, true, true | `show_hidden`, `show_preview`, `show_sidebar` | Compare toggling by menu and shortcut before and after restart. |
-| list, 100 | `view_mode`, `zoom_percent` | Legacy `grid_mode` / `thumb_size` INI keys still migrate on load and emit derived keys on save; new keys take precedence. |
+| list, 100, true | `view_mode`, `zoom_percent`, `per_folder_zoom` | Legacy `grid_mode` / `thumb_size` INI keys still migrate on load and emit derived keys on save; toggle `per_folder_zoom` between per-folder and global zoom across folders, tabs, and split panes. |
 | empty, empty, 0 | `bookmarks`, `session_tabs`, `session_active_tab` | Migrate pins only when appropriate; active tab within restored list. |
 | false, none, empty | `split_view`, `split_dir`, `recent_folders` | Missing right-hand directory on restart, recent duplicate handling. |
 | name, asc | `sort_col`, `sort_order` | Natural numeric names across tabs and folder overrides. |

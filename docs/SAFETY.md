@@ -2,6 +2,20 @@
 
 Test only in a fresh disposable directory and isolated user profile. Names below are relative to that directory. Keep the existing data set for inspection after a failure. These are release criteria, not promises about the current binary.
 
+## Nautix rebrand, dynamic capabilities, folder Merge, per-folder zoom & visual polish · 01 January 2027
+
+Environment: Linux, isolated temporary `HOME`, `TMPDIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` (`mktemp -d` + `EXIT` trap; `CARGO_HOME`/`RUSTUP_HOME` pointed at local offline cache).
+
+Commands and results:
+- `rg -n 'allow\(dead_code\)' src/`: **0 matches**.
+- `rg -in 'rust[-_ ]?fm|rustfm' src/ assets/ Cargo.toml`: only intentional legacy migration constant (`LEGACY_CONFIG_DIR_NAME = "rust-fm"`), legacy env-var fallbacks (`RUST_FM_THUMB_WORKERS`, `RUST_FM_ISOLATED_TRASH_ONLY`), and migration tests.
+- `RUSTFLAGS="-D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code" cargo check --offline --locked --bin nautix`: **0 warnings, 0 errors**.
+- `RUSTFLAGS="-D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code" cargo check --offline --locked --all-targets`: **0 warnings, 0 errors**.
+- `cargo clippy --offline --locked --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+- `cargo test --offline --locked -- --test-threads=2`: **432 passed, 0 failed, 0 ignored** (including Wave-2C headless tests covering `per_folder_zoom` enabled vs global across navigation without clobbering global default zoom, non-destructive folder `Merge` conflict dialog preserving `dst` tags with `SAFE-04` Overwrite refused, fail-closed `lsar`/`tar`/`bsdtar`/`unrar` archive validation & `-`-prefixed path sanitization, UTF-8 custom action command splitting, dynamic Compress/Properties live `SetDefaultApp` refresh/Settings `System` tab/ConnectServer GVFS chips/empty-space `"Open Terminal Here (<name>)"`, and narrow `1024×700` Split View Selection Mode & Open With non-overlapping layout).
+
+Remaining live checks (not covered by headless runs): live Wayland compositor input/shortcuts, cross-app clipboard (`OPS-05`), native Wayland fractional HiDPI scaling, screen-reader accessibility labels (`UI-04`), removable-volume Trash (`OPS-04`), external cross-app drag targets (`DND-03`, `DND-04`), and live phone/server mounts (`SYS-02`, `SYS-03`).
+
 ## Material 3 overhaul, rich Properties/Disk Info, location autocomplete & dead-code cleanup · 31 December 2026
 
 Environment: Linux, `env -i` isolated temporary `HOME`, `TMPDIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, with `DISPLAY`, `WAYLAND_DISPLAY`, and `DBUS_SESSION_BUS_ADDRESS` unset for headless checks (`CARGO_HOME`/`RUSTUP_HOME` pointed at local offline cache), plus real rendered PNG visual verification under Xvfb (`1280×800` and `840×560`).
@@ -89,7 +103,7 @@ The worker in `src/transfer.rs:253–334` permanently removes the existing targe
 
 ## SAFE-02 — history must not clobber a reused name
 
-Rename `one` (contents `first`) to `two`. Create a different `one` containing `second` outside Rust-FM. Undo the rename. Expect a conflict, `one=second`, `two=first`, and a retry after resolving the conflict. Mirror this after a successful undo: recreate `two`, then redo. Include dangling links and concurrent changes. Check that tag mappings and history advance only when the intended operation succeeds.
+Rename `one` (contents `first`) to `two`. Create a different `one` containing `second` outside Nautix. Undo the rename. Expect a conflict, `one=second`, `two=first`, and a retry after resolving the conflict. Mirror this after a successful undo: recreate `two`, then redo. Include dangling links and concurrent changes. Check that tag mappings and history advance only when the intended operation succeeds.
 
 Inline rename checks occupancy (`src/app.rs:1501–1534`), but undo and redo call `fs::rename` directly (`1845–1862`, `1969–1981`). A preflight check alone leaves a race: use a no-replace operation or safe refusal when the destination must be empty.
 

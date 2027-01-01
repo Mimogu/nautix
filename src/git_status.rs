@@ -69,7 +69,7 @@ impl GitWorker {
         let worker_gen = Arc::clone(&latest_gen);
 
         let _ = thread::Builder::new()
-            .name("rust-fm-git-status".to_owned())
+            .name("nautix-git-status".to_owned())
             .spawn(move || {
                 while let Ok((mut generation, mut dir)) = req_rx.recv() {
                     // Coalesce bursty navigation requests and process only the latest directory.
@@ -367,7 +367,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-git-test-{tag}-{}-{nanos}",
+            "nautix-git-test-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("failed to create temp dir");

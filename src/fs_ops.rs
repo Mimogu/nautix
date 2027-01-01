@@ -12,6 +12,167 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub const APP_CONFIG_DIR_NAME: &str = "nautix";
+pub const LEGACY_CONFIG_DIR_NAME: &str = "rust-fm";
+const MAX_MIGRATED_CONFIG_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Returns the Nautix configuration directory (`$XDG_CONFIG_HOME/nautix` or `~/.config/nautix`).
+pub fn app_config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join(APP_CONFIG_DIR_NAME))
+}
+
+/// Returns the legacy `rust-fm` configuration directory (`$XDG_CONFIG_HOME/rust-fm` or `~/.config/rust-fm`).
+pub fn legacy_config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join(LEGACY_CONFIG_DIR_NAME))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigMigrationReport {
+    pub skipped: bool,
+    pub migrated: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
+/// One-time, zero-data-loss migration of `*.ini` files from `legacy_dir` to `new_dir`.
+///
+/// Safety guarantees:
+/// - Idempotent: returns `skipped: true` immediately if `legacy_dir` is not a directory,
+///   or if `new_dir` already exists and is non-empty (or is not a directory).
+/// - Never creates `new_dir` when `legacy_dir` has no eligible `*.ini` files.
+/// - Follows regular-file symlinks (e.g. GNU Stow dotfiles) and skips subdirectories,
+///   FIFOs/sockets, broken symlinks, and temporary `.tmp` files.
+/// - Writes each file atomically via `atomic_write_file` without clobbering existing files.
+/// - Leaves `legacy_dir` completely untouched as a permanent backup.
+pub fn migrate_legacy_config_dirs(
+    legacy_dir: &Path,
+    new_dir: &Path,
+) -> io::Result<ConfigMigrationReport> {
+    if !legacy_dir.is_dir() {
+        return Ok(ConfigMigrationReport {
+            skipped: true,
+            ..Default::default()
+        });
+    }
+
+    match fs::symlink_metadata(new_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(_) => {
+            if !new_dir.is_dir() {
+                return Ok(ConfigMigrationReport {
+                    skipped: true,
+                    ..Default::default()
+                });
+            }
+            if fs::read_dir(new_dir)?.next().is_some() {
+                return Ok(ConfigMigrationReport {
+                    skipped: true,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    let mut eligible: Vec<(String, PathBuf, u64)> = Vec::new();
+    for entry in fs::read_dir(legacy_dir)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if !name.ends_with(".ini") || name.ends_with(".tmp") {
+            continue;
+        }
+        let src = entry.path();
+        let Ok(meta) = fs::metadata(&src) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        eligible.push((name.to_owned(), src, meta.len()));
+    }
+
+    if eligible.is_empty() {
+        return Ok(ConfigMigrationReport {
+            skipped: true,
+            ..Default::default()
+        });
+    }
+
+    eligible.sort_by(|a, b| a.0.cmp(&b.0));
+    fs::create_dir_all(new_dir)?;
+
+    let mut report = ConfigMigrationReport {
+        skipped: false,
+        migrated: Vec::new(),
+        failed: Vec::new(),
+    };
+
+    for (name, src, size) in eligible {
+        if size > MAX_MIGRATED_CONFIG_BYTES {
+            let reason = format!(
+                "file size ({size} bytes) exceeds {} MiB limit",
+                MAX_MIGRATED_CONFIG_BYTES / (1024 * 1024)
+            );
+            eprintln!("nautix: warning: skipping legacy config '{}': {reason}", src.display());
+            report.failed.push((name, reason));
+            continue;
+        }
+
+        let dst = new_dir.join(&name);
+        if fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+
+        match fs::read(&src) {
+            Ok(bytes) => match atomic_write_file(&dst, &bytes) {
+                Ok(()) => report.migrated.push(name),
+                Err(e) => {
+                    eprintln!(
+                        "nautix: warning: failed to write migrated config '{}': {e}",
+                        dst.display()
+                    );
+                    report.failed.push((name, e.to_string()));
+                }
+            },
+            Err(e) => {
+                eprintln!(
+                    "nautix: warning: skipping unreadable legacy config '{}': {e}",
+                    src.display()
+                );
+                report.failed.push((name, e.to_string()));
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Runs one-time migration from `~/.config/rust-fm` to `~/.config/nautix` if needed.
+pub fn migrate_legacy_config_if_needed() -> io::Result<ConfigMigrationReport> {
+    let (Some(legacy_dir), Some(new_dir)) = (legacy_config_dir(), app_config_dir()) else {
+        return Ok(ConfigMigrationReport {
+            skipped: true,
+            ..Default::default()
+        });
+    };
+    let report = migrate_legacy_config_dirs(&legacy_dir, &new_dir)?;
+    if !report.skipped && (!report.migrated.is_empty() || !report.failed.is_empty()) {
+        eprintln!(
+            "nautix: legacy config migration complete ({} migrated, {} failed) from {} to {}",
+            report.migrated.len(),
+            report.failed.len(),
+            legacy_dir.display(),
+            new_dir.display()
+        );
+    }
+    Ok(report)
+}
+
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 static RENAME_EXCHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -341,7 +502,7 @@ pub(crate) fn run_command_status_with_timeout(cmd: &mut Command, timeout: Durati
 static CHILD_REAPER: LazyLock<mpsc::Sender<std::process::Child>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::channel::<std::process::Child>();
     let _ = std::thread::Builder::new()
-        .name("rust-fm-reaper".to_owned())
+        .name("nautix-reaper".to_owned())
         .spawn(move || {
             let mut children: Vec<std::process::Child> = Vec::new();
             loop {
@@ -372,7 +533,7 @@ pub(crate) fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
     let child = cmd.spawn()?;
     if let Err(mpsc::SendError(mut orphaned)) = CHILD_REAPER.send(child) {
         let _ = std::thread::Builder::new()
-            .name("rust-fm-reap-once".to_owned())
+            .name("nautix-reap-once".to_owned())
             .spawn(move || {
                 let _ = orphaned.wait();
             });
@@ -395,7 +556,7 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
     fs::create_dir_all(parent)?;
 
     let seq = ATOMIC_WRITE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let tmp_path = parent.join(format!(".rust-fm.{}.{seq}.tmp", std::process::id()));
+    let tmp_path = parent.join(format!(".nautix.{}.{seq}.tmp", std::process::id()));
 
     let write_res = (|| -> io::Result<()> {
         let mut f = fs::OpenOptions::new()
@@ -1325,7 +1486,7 @@ fn unique_exchange_backup_path(b: &Path) -> io::Result<PathBuf> {
         .unwrap_or_else(|| Path::new("."));
     for _ in 0..32 {
         let seq = RENAME_EXCHANGE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-        let candidate = parent.join(format!(".rust-fm-xchg-{}-{seq}.tmp", std::process::id()));
+        let candidate = parent.join(format!(".nautix-xchg-{}-{seq}.tmp", std::process::id()));
         match fs::symlink_metadata(&candidate) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
             Ok(_) => continue,
@@ -1717,10 +1878,12 @@ pub(crate) fn build_terminal_argv(spec: &str, dir: &Path) -> Option<(String, Vec
             argv.push("--workdir".into());
             argv.push(dir.as_os_str().to_os_string());
         }
-    } else if base == "gnome-terminal"
-        && !extra_args
-            .iter()
-            .any(|a| a == "--working-directory" || a.starts_with("--working-directory="))
+    } else if matches!(base, "gnome-terminal" | "xfce4-terminal" | "tilix")
+        && !extra_args.iter().any(|a| {
+            a == "--working-directory"
+                || a.starts_with("--working-directory=")
+                || (base == "tilix" && (a == "-w" || a.starts_with("-w=")))
+        })
     {
         argv.push(format!("--working-directory={}", dir.display()).into());
     }
@@ -1743,14 +1906,17 @@ pub fn open_terminal_in_with_override(dir: &Path, custom_term: &str) -> Result<S
     }
     for term in [
         "kitty",
-        "ghostty",
         "foot",
         "alacritty",
         "wezterm",
+        "ghostty",
         "konsole",
         "gnome-terminal",
         "xfce4-terminal",
+        "tilix",
         "xterm",
+        "urxvt",
+        "st",
     ] {
         if !candidates.iter().any(|c| c == term) {
             candidates.push(term.to_owned());
@@ -2010,7 +2176,7 @@ impl FolderStatsJob {
         let (tx, rx) = mpsc::channel::<FolderStatsProgress>();
 
         let _ = std::thread::Builder::new()
-            .name("rust-fm-folder-stats".to_owned())
+            .name("nautix-folder-stats".to_owned())
             .spawn(move || {
                 let opts = WalkFolderOptions {
                     same_filesystem,
@@ -2838,6 +3004,7 @@ pub struct FmPrefs {
     pub show_col_comment: bool,
     pub show_col_tags: bool,
     pub show_hidden_places: bool,
+    pub per_folder_zoom: bool,
 }
 
 impl Default for FmPrefs {
@@ -2930,6 +3097,7 @@ impl Default for FmPrefs {
             show_col_comment: false,
             show_col_tags: false,
             show_hidden_places: false,
+            per_folder_zoom: true,
         }
     }
 }
@@ -2979,11 +3147,11 @@ fn safe_clamp_f32(val: f32, default: f32, min: f32, max: f32) -> f32 {
 
 impl FmPrefs {
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("rust-fm").join("prefs.ini"))
+        app_config_dir().map(|d| d.join("prefs.ini"))
     }
 
     pub fn folder_views_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("rust-fm").join("folder_views.ini"))
+        app_config_dir().map(|d| d.join("folder_views.ini"))
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -3227,6 +3395,7 @@ impl FmPrefs {
                 "show_col_comment" => prefs.show_col_comment = raw_val == "true",
                 "show_col_tags" => prefs.show_col_tags = raw_val == "true",
                 "show_hidden_places" => prefs.show_hidden_places = raw_val == "true",
+                "per_folder_zoom" => prefs.per_folder_zoom = raw_val == "true",
                 _ => {}
             }
         }
@@ -3322,7 +3491,7 @@ impl FmPrefs {
             escape_prefs_value(&self.custom_terminal),
         );
         out.push_str(&format!(
-            "confirm_dnd_action={}\nshow_folders_panel={}\nshow_col_ext={}\nshow_col_owner={}\nshow_col_group={}\nshow_col_link_target={}\nshow_col_created={}\nshow_col_rating={}\nshow_col_comment={}\nshow_col_tags={}\nshow_hidden_places={}\n",
+            "confirm_dnd_action={}\nshow_folders_panel={}\nshow_col_ext={}\nshow_col_owner={}\nshow_col_group={}\nshow_col_link_target={}\nshow_col_created={}\nshow_col_rating={}\nshow_col_comment={}\nshow_col_tags={}\nshow_hidden_places={}\nper_folder_zoom={}\n",
             self.confirm_dnd_action,
             self.show_folders_panel,
             self.show_col_ext,
@@ -3334,6 +3503,7 @@ impl FmPrefs {
             self.show_col_comment,
             self.show_col_tags,
             self.show_hidden_places,
+            self.per_folder_zoom,
         ));
         if let Some(sd) = &self.split_dir {
             out.push_str("split_dir=");
@@ -3364,7 +3534,8 @@ impl FmPrefs {
     }
 }
 
-/// Clears cached thumbnail files in `~/.cache/thumbnails/normal` and `~/.cache/thumbnails/fail/rust-fm`.
+/// Clears cached thumbnail files in `~/.cache/thumbnails/{normal,large}`,
+/// `~/.cache/thumbnails/fail/nautix`, and `~/.cache/nautix/folder-thumbs`.
 pub fn clear_thumbnail_cache() -> Result<usize, String> {
     let Some(cache_dir) = dirs::cache_dir() else {
         return Err("Cannot resolve cache directory".to_owned());
@@ -3373,7 +3544,8 @@ pub fn clear_thumbnail_cache() -> Result<usize, String> {
     for sub in [
         cache_dir.join("thumbnails").join("normal"),
         cache_dir.join("thumbnails").join("large"),
-        cache_dir.join("thumbnails").join("fail").join("rust-fm"),
+        cache_dir.join("thumbnails").join("fail").join(APP_CONFIG_DIR_NAME),
+        cache_dir.join(APP_CONFIG_DIR_NAME).join("folder-thumbs"),
     ] {
         if let Ok(rd) = fs::read_dir(&sub) {
             for entry in rd.flatten() {
@@ -3615,7 +3787,7 @@ impl FolderSizeWorker {
         let worker_token = Arc::clone(&cancel_token);
 
         std::thread::Builder::new()
-            .name("rust-fm-du".to_owned())
+            .name("nautix-du".to_owned())
             .spawn(move || {
                 let mut pending: Option<(u64, u64, Vec<PathBuf>)> = None;
                 loop {
@@ -4011,7 +4183,7 @@ mod tests {
             .as_nanos();
         let seq = TEST_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
         let dir = std::env::temp_dir()
-            .join(format!("rust-fm-test-{label}-{nanos}-{seq}"));
+            .join(format!("nautix-test-{label}-{nanos}-{seq}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -5065,7 +5237,7 @@ rootfs / rootfs rw 0 0\n\
         {
             let candidate = rt
                 .join("gvfs")
-                .join(format!("rust-fm-du-gvfs-{}", std::process::id()));
+                .join(format!("nautix-du-gvfs-{}", std::process::id()));
             if fs::create_dir_all(&candidate).is_ok()
                 && fs::write(candidate.join("big.bin"), vec![2u8; 4096]).is_ok()
             {
@@ -5685,6 +5857,7 @@ rootfs / rootfs rw 0 0\n\
         assert!(!defs.show_folders_panel);
         assert!(!defs.show_col_ext);
         assert!(!defs.show_hidden_places);
+        assert!(defs.per_folder_zoom);
 
         let custom = FmPrefs {
             confirm_dnd_action: false,
@@ -5697,6 +5870,7 @@ rootfs / rootfs rw 0 0\n\
             show_col_rating: true,
             show_col_comment: true,
             show_hidden_places: true,
+            per_folder_zoom: false,
             ..FmPrefs::default()
         };
         let prefs_path = dir.join("prefs.ini");
@@ -5704,5 +5878,177 @@ rootfs / rootfs rw 0 0\n\
         assert_eq!(FmPrefs::load_from(&prefs_path), custom);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_legacy_config_fresh_copies_all_ini_skips_tmp_and_subdirs_preserves_legacy() {
+        let base = make_temp_dir("mig-fresh");
+        let legacy = base.join("rust-fm");
+        let new_dir = base.join("nautix");
+        fs::create_dir_all(legacy.join("nested_subdir")).unwrap();
+
+        let ini_files: [(&str, &[u8]); 9] = [
+            ("prefs.ini", b"theme=obsidian\nper_folder_zoom=false\n"),
+            ("folder_views.ini", b"/tmp/a=grid\n"),
+            ("places.ini", b"# rust-fm customizable places\n[place-1]\nlabel=Home\n"),
+            ("shortcuts.ini", b"[shortcuts]\nopen_terminal=F4\n"),
+            ("tags.ini", b"[colors]\nUrgent=red\n"),
+            ("metadata.ini", b"[entry-1]\npath=/tmp/a\nrating=8\n"),
+            ("folder_colors.ini", b"[folder-1]\npath=/tmp/a\ncolor=blue\n"),
+            ("smart_searches.ini", b"[s1]\nname=Docs\nroot=/tmp\n"),
+            ("actions.ini", b"[action-1]\nname=Term\n"),
+        ];
+        for (name, bytes) in &ini_files {
+            fs::write(legacy.join(name), bytes).unwrap();
+        }
+        // Stray temp file and nested directory must be skipped.
+        fs::write(legacy.join(".rust-fm.123.0.tmp"), b"stray").unwrap();
+        fs::write(legacy.join("notes.txt"), b"ignore").unwrap();
+        fs::write(legacy.join("nested_subdir").join("inner.ini"), b"ignore").unwrap();
+
+        let report = migrate_legacy_config_dirs(&legacy, &new_dir).unwrap();
+        assert!(!report.skipped);
+        assert!(report.failed.is_empty());
+        assert_eq!(report.migrated.len(), 9);
+
+        for (name, bytes) in &ini_files {
+            assert_eq!(
+                fs::read(new_dir.join(name)).unwrap(),
+                *bytes,
+                "migrated {name} must match byte-for-byte"
+            );
+            assert_eq!(
+                fs::read(legacy.join(name)).unwrap(),
+                *bytes,
+                "legacy {name} must remain untouched"
+            );
+        }
+        assert!(!new_dir.join(".rust-fm.123.0.tmp").exists());
+        assert!(!new_dir.join("notes.txt").exists());
+        assert!(!new_dir.join("nested_subdir").exists());
+        assert!(legacy.join(".rust-fm.123.0.tmp").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_legacy_config_empty_existing_new_dir_migrates_cleanly() {
+        let base = make_temp_dir("mig-empty-new");
+        let legacy = base.join("rust-fm");
+        let new_dir = base.join("nautix");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::write(legacy.join("prefs.ini"), b"theme=daylight\n").unwrap();
+
+        let report = migrate_legacy_config_dirs(&legacy, &new_dir).unwrap();
+        assert!(!report.skipped);
+        assert_eq!(report.migrated, vec!["prefs.ini".to_owned()]);
+        assert!(report.failed.is_empty());
+        assert_eq!(fs::read(new_dir.join("prefs.ini")).unwrap(), b"theme=daylight\n");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_legacy_config_non_empty_new_dir_skips_and_never_overwrites() {
+        let base = make_temp_dir("mig-nonempty");
+        let legacy = base.join("rust-fm");
+        let new_dir = base.join("nautix");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::write(legacy.join("prefs.ini"), b"theme=legacy\n").unwrap();
+        fs::write(legacy.join("tags.ini"), b"[colors]\nOld=red\n").unwrap();
+        fs::write(new_dir.join("prefs.ini"), b"theme=nautix-new\n").unwrap();
+
+        let report = migrate_legacy_config_dirs(&legacy, &new_dir).unwrap();
+        assert!(report.skipped);
+        assert!(report.migrated.is_empty());
+        assert!(report.failed.is_empty());
+        assert_eq!(fs::read(new_dir.join("prefs.ini")).unwrap(), b"theme=nautix-new\n");
+        assert!(!new_dir.join("tags.ini").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_legacy_config_missing_or_empty_legacy_skips_without_creating_new_dir() {
+        let base = make_temp_dir("mig-missing-empty");
+        let missing_legacy = base.join("no-such-legacy");
+        let new_dir_a = base.join("nautix-a");
+
+        let report_missing = migrate_legacy_config_dirs(&missing_legacy, &new_dir_a).unwrap();
+        assert!(report_missing.skipped);
+        assert!(!new_dir_a.exists());
+
+        let empty_legacy = base.join("empty-legacy");
+        let new_dir_b = base.join("nautix-b");
+        fs::create_dir_all(&empty_legacy).unwrap();
+        fs::write(empty_legacy.join(".rust-fm.1.0.tmp"), b"temp").unwrap();
+
+        let report_empty = migrate_legacy_config_dirs(&empty_legacy, &new_dir_b).unwrap();
+        assert!(report_empty.skipped);
+        assert!(!new_dir_b.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_legacy_config_partial_unreadable_warns_and_migrates_rest() {
+        let base = make_temp_dir("mig-unreadable");
+        let legacy = base.join("rust-fm");
+        let new_dir = base.join("nautix");
+        fs::create_dir_all(&legacy).unwrap();
+
+        let good_src = legacy.join("prefs.ini");
+        let bad_src = legacy.join("tags.ini");
+        fs::write(&good_src, b"theme=obsidian\n").unwrap();
+        fs::write(&bad_src, b"[colors]\nLocked=red\n").unwrap();
+
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&bad_src, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let report = migrate_legacy_config_dirs(&legacy, &new_dir).unwrap();
+            assert!(!report.skipped);
+            assert_eq!(report.migrated, vec!["prefs.ini".to_owned()]);
+            assert_eq!(report.failed.len(), 1);
+            assert_eq!(report.failed[0].0, "tags.ini");
+            assert_eq!(fs::read(new_dir.join("prefs.ini")).unwrap(), b"theme=obsidian\n");
+            assert!(!new_dir.join("tags.ini").exists());
+
+            // Restore perms so temp dir cleans up cleanly.
+            fs::set_permissions(&bad_src, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_legacy_config_symlinked_ini_copies_as_regular_file() {
+        let base = make_temp_dir("mig-symlink");
+        let stow_dir = base.join("dotfiles");
+        let legacy = base.join("rust-fm");
+        let new_dir = base.join("nautix");
+        fs::create_dir_all(&stow_dir).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+
+        let real_prefs = stow_dir.join("prefs.ini");
+        fs::write(&real_prefs, b"theme=emerald\n").unwrap();
+        std::os::unix::fs::symlink(&real_prefs, legacy.join("prefs.ini")).unwrap();
+        // Broken symlink must be skipped safely.
+        std::os::unix::fs::symlink(base.join("missing.ini"), legacy.join("broken.ini")).unwrap();
+
+        let report = migrate_legacy_config_dirs(&legacy, &new_dir).unwrap();
+        assert!(!report.skipped);
+        assert!(report.failed.is_empty());
+        assert_eq!(report.migrated, vec!["prefs.ini".to_owned()]);
+
+        let dst = new_dir.join("prefs.ini");
+        let meta = fs::symlink_metadata(&dst).unwrap();
+        assert!(meta.file_type().is_file(), "migrated file must be a regular file, not a symlink");
+        assert_eq!(fs::read(&dst).unwrap(), b"theme=emerald\n");
+        assert!(!new_dir.join("broken.ini").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -5,7 +5,7 @@ use std::io::{Cursor, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -101,7 +101,7 @@ impl PrivateTempDir {
             .unwrap_or(0);
         let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!(
-            "rust-fm-{prefix}-{}-{seq}-{nanos}",
+            "nautix-{prefix}-{}-{seq}-{nanos}",
             std::process::id()
         ));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -199,6 +199,7 @@ struct CachedThumb {
     src_mtime: Option<SystemTime>,
     src_size: Option<u64>,
     folder_previews: Option<bool>,
+    folder_rgb: Option<[u8; 3]>,
 }
 
 struct WorkerMemCache {
@@ -339,20 +340,26 @@ impl<V> BoundedThumbCache<V> {
 /// Number of thumbnail worker threads, derived from available CPU cores.
 /// Clamped to 1..=4 so low-end dual-core machines aren't oversubscribed
 /// while high-core machines still get parallelism. Override via
-/// `RUST_FM_THUMB_WORKERS` for testing or special workloads.
+/// `NAUTIX_THUMB_WORKERS` (or legacy `RUST_FM_THUMB_WORKERS`) for testing or special workloads.
 fn thumb_worker_count() -> usize {
-    let env = std::env::var("RUST_FM_THUMB_WORKERS").ok().and_then(|v| v.parse().ok());
+    let env = std::env::var("NAUTIX_THUMB_WORKERS")
+        .or_else(|_| std::env::var("RUST_FM_THUMB_WORKERS"))
+        .ok()
+        .and_then(|v| v.parse().ok());
     let detected = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
     env.unwrap_or(detected).clamp(1, 4)
 }
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-const FAIL_APP_DIR: &str = "rust-fm";
+const FAIL_APP_DIR: &str = "nautix";
+
+const DEFAULT_FOLDER_THEME_RGB: u32 = (134 << 16) | (186 << 8) | 255;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static FOLDER_PREVIEWS_ENABLED: AtomicBool = AtomicBool::new(true);
 static FOLDER_PREVIEWS_EPOCH: AtomicU64 = AtomicU64::new(0);
+static FOLDER_THEME_RGB: AtomicU32 = AtomicU32::new(DEFAULT_FOLDER_THEME_RGB);
 
 pub fn folder_previews_enabled() -> bool {
     FOLDER_PREVIEWS_ENABLED.load(Ordering::Acquire)
@@ -363,6 +370,35 @@ pub fn set_folder_previews_enabled(enabled: bool) {
     if prev != enabled {
         FOLDER_PREVIEWS_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
+}
+
+/// Returns the active theme folder RGB used to tint folder collage bases.
+pub fn folder_theme_rgb() -> [u8; 3] {
+    let packed = FOLDER_THEME_RGB.load(Ordering::Acquire);
+    [
+        ((packed >> 16) & 0xFF) as u8,
+        ((packed >> 8) & 0xFF) as u8,
+        (packed & 0xFF) as u8,
+    ]
+}
+
+/// Updates the active theme folder RGB for folder collage thumbnails and invalidates
+/// cached directory entries whenever the theme folder color changes.
+pub fn set_folder_theme_rgb(rgb: [u8; 3]) {
+    let packed = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+    let prev = FOLDER_THEME_RGB.swap(packed, Ordering::AcqRel);
+    if prev != packed {
+        FOLDER_PREVIEWS_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Convenience wrapper accepting `egui::Color32` (e.g. `pal.folder_color`).
+pub fn set_folder_theme_color(color: eframe::egui::Color32) {
+    set_folder_theme_rgb([color.r(), color.g(), color.b()]);
+}
+
+fn format_rgb_hex(rgb: [u8; 3]) -> String {
+    format!("{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
 }
 
 const CRC32_TABLE: [u32; 256] = {
@@ -456,7 +492,7 @@ impl ThumbnailWorker {
             let mem_cache = Arc::clone(&mem_cache);
 
             let _ = thread::Builder::new()
-                .name(format!("rust-fm-thumbs-{worker_idx}"))
+                .name(format!("nautix-thumbs-{worker_idx}"))
                 .spawn(move || {
                     loop {
                         let req = {
@@ -488,8 +524,9 @@ impl ThumbnailWorker {
                             .map(|m| m.len());
                         let epoch_at_start = FOLDER_PREVIEWS_EPOCH.load(Ordering::Acquire);
                         let expected_folder_mode = is_dir.then(folder_previews_enabled);
+                        let expected_folder_rgb = is_dir.then(folder_theme_rgb);
 
-                        // Check bounded in-memory LRU cache first when mtime, size, and folder mode match.
+                        // Check bounded in-memory LRU cache first when mtime, size, folder mode, and theme color match.
                         let mem_hit = req.modified.and_then(|req_mtime| {
                             let mut state = mem_cache.lock().ok()?;
                             state.sync_folder_epoch();
@@ -497,6 +534,7 @@ impl ThumbnailWorker {
                             if entry.src_mtime == Some(req_mtime)
                                 && entry.src_size == req_size
                                 && entry.folder_previews == expected_folder_mode
+                                && entry.folder_rgb == expected_folder_rgb
                             {
                                 Some(ThumbResult::Ready {
                                     path: req.path.clone(),
@@ -513,12 +551,13 @@ impl ThumbnailWorker {
                         let result = if let Some(hit) = mem_hit {
                             hit
                         } else {
-                            let computed = generate_or_load_thumb_with_mode(
+                            let computed = generate_or_load_thumb_with_options(
                                 &req.path,
                                 req.modified,
                                 cache_dir.as_deref(),
                                 fail_dir.as_deref(),
                                 expected_folder_mode.unwrap_or_else(folder_previews_enabled),
+                                expected_folder_rgb.unwrap_or_else(folder_theme_rgb),
                             );
                             if let ThumbResult::Ready {
                                 ref path,
@@ -530,11 +569,12 @@ impl ThumbnailWorker {
                                 && let Ok(mut state) = mem_cache.lock()
                             {
                                 state.sync_folder_epoch();
-                                // Avoid caching a directory render that raced with a toggle.
+                                // Avoid caching a directory render that raced with a toggle or theme change.
                                 let still_valid_dir_mode = !is_dir
                                     || (FOLDER_PREVIEWS_EPOCH.load(Ordering::Acquire)
                                         == epoch_at_start
-                                        && expected_folder_mode == Some(folder_previews_enabled()));
+                                        && expected_folder_mode == Some(folder_previews_enabled())
+                                        && expected_folder_rgb == Some(folder_theme_rgb()));
                                 if still_valid_dir_mode {
                                     let byte_size = rgba.len();
                                     state.cache.insert(
@@ -547,6 +587,7 @@ impl ThumbnailWorker {
                                             src_mtime: req.modified,
                                             src_size: req_size,
                                             folder_previews: expected_folder_mode,
+                                            folder_rgb: expected_folder_rgb,
                                         },
                                         byte_size,
                                     );
@@ -937,219 +978,12 @@ fn aa_coverage(sdf: f32) -> f32 {
     (0.5 - sdf).clamp(0.0, 1.0)
 }
 
-/// Draws an anti-aliased line segment onto `dst` using distance-to-segment coverage.
-fn draw_aa_segment(
-    dst: &mut image::RgbaImage,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    thickness: f32,
-    color: image::Rgba<u8>,
-) {
-    let (w, h) = dst.dimensions();
-    let half = thickness * 0.5;
-    let pad = half + 1.5;
-    let min_x = (x0.min(x1) - pad).floor().max(0.0) as u32;
-    let max_x = (x0.max(x1) + pad).ceil().min((w.saturating_sub(1)) as f32) as u32;
-    let min_y = (y0.min(y1) - pad).floor().max(0.0) as u32;
-    let max_y = (y0.max(y1) + pad).ceil().min((h.saturating_sub(1)) as f32) as u32;
-
-    let vx = x1 - x0;
-    let vy = y1 - y0;
-    let len_sq = vx * vx + vy * vy;
-
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let t = if len_sq > 1e-6 {
-                (((px - x0) * vx + (py - y0) * vy) / len_sq).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let dx = px - (x0 + t * vx);
-            let dy = py - (y0 + t * vy);
-            let dist = (dx * dx + dy * dy).sqrt() - half;
-            let cov = aa_coverage(dist);
-            if cov > 0.0 {
-                let a = (f32::from(color[3]) * cov).round() as u8;
-                if a > 0 {
-                    blend_pixel(dst, x, y, image::Rgba([color[0], color[1], color[2], a]));
-                }
-            }
-        }
-    }
-}
-
-fn draw_aa_circle(
-    dst: &mut image::RgbaImage,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    color: image::Rgba<u8>,
-) {
-    let (w, h) = dst.dimensions();
-    let pad = radius + 1.5;
-    let min_x = (cx - pad).floor().max(0.0) as u32;
-    let max_x = (cx + pad).ceil().min((w.saturating_sub(1)) as f32) as u32;
-    let min_y = (cy - pad).floor().max(0.0) as u32;
-    let max_y = (cy + pad).ceil().min((h.saturating_sub(1)) as f32) as u32;
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let dx = x as f32 + 0.5 - cx;
-            let dy = y as f32 + 0.5 - cy;
-            let cov = aa_coverage((dx * dx + dy * dy).sqrt() - radius);
-            if cov > 0.0 {
-                let a = (f32::from(color[3]) * cov).round() as u8;
-                if a > 0 {
-                    blend_pixel(dst, x, y, image::Rgba([color[0], color[1], color[2], a]));
-                }
-            }
-        }
-    }
-}
-
-fn draw_aa_rounded_stroke(
-    dst: &mut image::RgbaImage,
-    bounds: [f32; 4],
-    r: f32,
-    thickness: f32,
-    color: image::Rgba<u8>,
-) {
-    let [x0, y0, x1, y1] = bounds;
-    let (w, h) = dst.dimensions();
-    let half = thickness * 0.5;
-    let pad = half + 1.5;
-    let min_x = (x0 - pad).floor().max(0.0) as u32;
-    let max_x = (x1 + pad).ceil().min((w.saturating_sub(1)) as f32) as u32;
-    let min_y = (y0 - pad).floor().max(0.0) as u32;
-    let max_y = (y1 + pad).ceil().min((h.saturating_sub(1)) as f32) as u32;
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let d = sdf_rounded_rect(x as f32 + 0.5, y as f32 + 0.5, x0, y0, x1, y1, r).abs() - half;
-            let cov = aa_coverage(d);
-            if cov > 0.0 {
-                let a = (f32::from(color[3]) * cov).round() as u8;
-                if a > 0 {
-                    blend_pixel(dst, x, y, image::Rgba([color[0], color[1], color[2], a]));
-                }
-            }
-        }
-    }
-}
-
-fn paint_raster_folder_emblem(
-    dst: &mut image::RgbaImage,
-    emblem: crate::icons::FolderEmblem,
-    cx: f32,
-    cy: f32,
-    side: f32,
-    color: image::Rgba<u8>,
-) {
-    use crate::icons::FolderEmblem;
-    let h = side * 0.5;
-    let stroke = (side * 0.095).clamp(2.2, 6.0);
-    let x0 = cx - h;
-    let x1 = cx + h;
-    let y0 = cy - h;
-    let y1 = cy + h;
-
-    match emblem {
-        FolderEmblem::Desktop => {
-            let screen_bot = y1 - side * 0.26;
-            draw_aa_rounded_stroke(dst, [x0, y0, x1, screen_bot], side * 0.12, stroke, color);
-            draw_aa_segment(dst, cx, screen_bot, cx, y1, stroke, color);
-            draw_aa_segment(dst, cx - side * 0.26, y1, cx + side * 0.26, y1, stroke, color);
-        }
-        FolderEmblem::Documents => {
-            let dx0 = x0 + side * 0.12;
-            let dx1 = x1 - side * 0.12;
-            draw_aa_rounded_stroke(dst, [dx0, y0, dx1, y1], side * 0.10, stroke, color);
-            let lx = dx0 + (dx1 - dx0) * 0.22;
-            let rx = dx1 - (dx1 - dx0) * 0.22;
-            for (i, frac) in [0.34, 0.54, 0.74].iter().enumerate() {
-                let y = y0 + side * frac;
-                let end_x = if i == 2 { rx - (rx - lx) * 0.25 } else { rx };
-                draw_aa_segment(dst, lx, y, end_x, y, stroke * 0.82, color);
-            }
-        }
-        FolderEmblem::Downloads => {
-            let tray_y = y1 - side * 0.24;
-            draw_aa_segment(dst, cx, y0, cx, tray_y - side * 0.10, stroke, color);
-            draw_aa_segment(dst, cx - side * 0.26, tray_y - side * 0.34, cx, tray_y - side * 0.08, stroke, color);
-            draw_aa_segment(dst, cx + side * 0.26, tray_y - side * 0.34, cx, tray_y - side * 0.08, stroke, color);
-            draw_aa_segment(dst, x0, tray_y, x0, y1, stroke, color);
-            draw_aa_segment(dst, x0, y1, x1, y1, stroke, color);
-            draw_aa_segment(dst, x1, y1, x1, tray_y, stroke, color);
-        }
-        FolderEmblem::Pictures => {
-            draw_aa_rounded_stroke(dst, [x0, y0, x1, y1], side * 0.12, stroke, color);
-            draw_aa_circle(dst, x0 + side * 0.30, y0 + side * 0.32, side * 0.095, color);
-            draw_aa_segment(dst, x0 + side * 0.14, y1 - side * 0.18, x0 + side * 0.44, y0 + side * 0.50, stroke * 0.85, color);
-            draw_aa_segment(dst, x0 + side * 0.44, y0 + side * 0.50, x0 + side * 0.64, y0 + side * 0.68, stroke * 0.85, color);
-            draw_aa_segment(dst, x0 + side * 0.64, y0 + side * 0.68, x0 + side * 0.80, y0 + side * 0.48, stroke * 0.85, color);
-            draw_aa_segment(dst, x0 + side * 0.80, y0 + side * 0.48, x1 - side * 0.12, y1 - side * 0.18, stroke * 0.85, color);
-        }
-        FolderEmblem::Music => {
-            let nx1 = x0 + side * 0.34;
-            let nx2 = x0 + side * 0.78;
-            let top1 = y0 + side * 0.22;
-            let top2 = y0 + side * 0.10;
-            let bot1 = y1 - side * 0.20;
-            let bot2 = y1 - side * 0.28;
-            draw_aa_segment(dst, nx1, bot1, nx1, top1, stroke, color);
-            draw_aa_segment(dst, nx2, bot2, nx2, top2, stroke, color);
-            draw_aa_segment(dst, nx1, top1, nx2, top2, stroke * 1.25, color);
-            let hr = side * 0.145;
-            draw_aa_circle(dst, nx1 - hr * 0.45, bot1, hr, color);
-            draw_aa_circle(dst, nx2 - hr * 0.45, bot2, hr, color);
-        }
-        FolderEmblem::Videos => {
-            draw_aa_rounded_stroke(dst, [x0, y0, x1, y1], side * 0.14, stroke, color);
-            let ps = side * 0.23;
-            draw_aa_segment(dst, cx - ps * 0.55, cy - ps, cx - ps * 0.55, cy + ps, stroke, color);
-            draw_aa_segment(dst, cx - ps * 0.55, cy - ps, cx + ps * 1.0, cy, stroke, color);
-            draw_aa_segment(dst, cx - ps * 0.55, cy + ps, cx + ps * 1.0, cy, stroke, color);
-        }
-        FolderEmblem::Code => {
-            let ch = side * 0.26;
-            draw_aa_segment(dst, x0 + side * 0.34, cy - ch, x0 + side * 0.08, cy, stroke, color);
-            draw_aa_segment(dst, x0 + side * 0.08, cy, x0 + side * 0.34, cy + ch, stroke, color);
-            draw_aa_segment(dst, x1 - side * 0.34, cy - ch, x1 - side * 0.08, cy, stroke, color);
-            draw_aa_segment(dst, x1 - side * 0.08, cy, x1 - side * 0.34, cy + ch, stroke, color);
-            draw_aa_segment(dst, cx + side * 0.08, cy - ch * 1.1, cx - side * 0.08, cy + ch * 1.1, stroke * 0.88, color);
-        }
-        FolderEmblem::Git => {
-            let lx = x0 + side * 0.28;
-            let rx = x1 - side * 0.24;
-            let nr = side * 0.12;
-            let ty = y0 + nr + 2.0;
-            let by = y1 - nr - 2.0;
-            let fy = y0 + side * 0.34;
-            draw_aa_segment(dst, lx, ty + nr, lx, by - nr, stroke, color);
-            draw_aa_segment(dst, lx, cy + side * 0.08, rx, cy - side * 0.04, stroke, color);
-            draw_aa_segment(dst, rx, cy - side * 0.04, rx, fy + nr, stroke, color);
-            draw_aa_circle(dst, lx, ty, nr, color);
-            draw_aa_circle(dst, lx, by, nr, color);
-            draw_aa_circle(dst, rx, fy, nr, color);
-        }
-    }
-}
-
-/// Renders a modern Material 3 / Breeze-style layered rounded folder icon into an `RgbaImage`.
+/// Renders a theme-tinted Material 3 / Breeze-style layered rounded folder base into an `RgbaImage`.
 ///
-/// Features a curved sloped folder tab, subtly darker back flap, soft bottom drop shadow,
-/// inner sheet peek, smooth vertical tonal gradient on the front pocket with top highlight sheen,
-/// and an optional subtle debossed watermark emblem for recognized folder names.
-fn render_folder_icon(size: u32) -> image::RgbaImage {
-    render_folder_icon_with_emblem(size, None)
-}
-
-fn render_folder_icon_with_emblem(
-    size: u32,
-    emblem: Option<crate::icons::FolderEmblem>,
-) -> image::RgbaImage {
+/// Features a curved sloped folder tab, subtly darker back flap derived from `base_rgb`,
+/// soft bottom drop shadow, inner sheet peek, and smooth vertical tonal gradient on the front
+/// pocket with top highlight sheen and bottom rim anchor.
+fn render_folder_icon_tinted(size: u32, base_rgb: [u8; 3]) -> image::RgbaImage {
     let mut img = image::RgbaImage::new(size, size);
     let s = size as f32;
 
@@ -1164,12 +998,17 @@ fn render_folder_icon_with_emblem(
     let tab_flat_end = s * 0.41;
     let tab_slope_end = s * 0.53;
 
-    // Back-flap palette (subtly darker saturated Breeze/M3 blue)
-    let back_top = [78.0f32, 128.0, 212.0];
-    let back_bot = [62.0f32, 108.0, 188.0];
-    // Front-pocket vertical gradient palette (crisp modern Material 3 blue)
-    let front_hi = [126.0f32, 178.0, 252.0];
-    let front_lo = [84.0f32, 138.0, 224.0];
+    let base = [
+        f32::from(base_rgb[0]),
+        f32::from(base_rgb[1]),
+        f32::from(base_rgb[2]),
+    ];
+    // Back-flap palette (subtly darker tonal shade derived faithfully from the theme folder color)
+    let back_top = [base[0] * 0.68, base[1] * 0.68, base[2] * 0.68];
+    let back_bot = [base[0] * 0.56, base[1] * 0.56, base[2] * 0.56];
+    // Front-pocket vertical gradient palette matching `pal.folder_color`
+    let front_hi = base;
+    let front_lo = [base[0] * 0.76, base[1] * 0.76, base[2] * 0.76];
 
     for y in 0..size {
         let fy = y as f32 + 0.5;
@@ -1270,24 +1109,6 @@ fn render_folder_icon_with_emblem(
         }
     }
 
-    // 5. Optional subtle debossed watermark emblem centered on the front body
-    if let Some(kind) = emblem
-        && size >= 48
-    {
-        let side = (bottom_y - front_top) * 0.44;
-        let cx = s * 0.5;
-        let cy = (front_top + bottom_y) * 0.51;
-        paint_raster_folder_emblem(
-            &mut img,
-            kind,
-            cx,
-            cy + (s * 0.008).max(1.0),
-            side,
-            image::Rgba([210, 232, 255, 65]),
-        );
-        paint_raster_folder_emblem(&mut img, kind, cx, cy, side, image::Rgba([38, 72, 138, 165]));
-    }
-
     img
 }
 
@@ -1316,6 +1137,7 @@ fn try_load_cached_child_thumb(path: &Path, cache_dir: Option<&Path>) -> Option<
         Some(meta.len()),
         Some(uri.as_str()),
         None,
+        None,
     ) {
         return None;
     }
@@ -1323,21 +1145,23 @@ fn try_load_cached_child_thumb(path: &Path, cache_dir: Option<&Path>) -> Option<
     Some(img.to_rgba8())
 }
 
+/// Renders a theme-tinted folder collage thumbnail when `dir` contains at least one
+/// thumbnailable child media item. Returns `None` when `collages_enabled` is false or when
+/// the folder has zero child media collage tiles so Grid View falls back cleanly to crisp
+/// theme-aware vector folder icons (`paint_grid_entry_icon_tinted`).
 fn render_folder_collage_icon_with_mode(
     dir: &Path,
     size: u32,
     cache_dir: Option<&Path>,
     fail_dir: Option<&Path>,
     collages_enabled: bool,
-) -> image::RgbaImage {
-    let emblem = crate::icons::folder_emblem_for_path(dir);
+    folder_rgb: [u8; 3],
+) -> Option<image::RgbaImage> {
     if !collages_enabled || size < 32 || crate::fs_ops::is_gvfs_path(dir) {
-        return render_folder_icon_with_emblem(size, emblem);
+        return None;
     }
 
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return render_folder_icon_with_emblem(size, emblem);
-    };
+    let read_dir = fs::read_dir(dir).ok()?;
 
     // Prioritize fast in-process raster images (tier 0) before external-subprocess media
     // (tier 1) so folders full of corrupt/slow videos never starve valid images or stall workers.
@@ -1364,7 +1188,7 @@ fn render_folder_collage_icon_with_mode(
     }
 
     if candidates.is_empty() {
-        return render_folder_icon_with_emblem(size, emblem);
+        return None;
     }
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
 
@@ -1421,10 +1245,10 @@ fn render_folder_collage_icon_with_mode(
     }
 
     if tiles.is_empty() {
-        return render_folder_icon_with_emblem(size, emblem);
+        return None;
     }
 
-    let mut base = render_folder_icon(size);
+    let mut base = render_folder_icon_tinted(size, folder_rgb);
 
     let s = size as f32;
     let body_x0 = (s * 0.09).round() as u32;
@@ -1474,7 +1298,7 @@ fn render_folder_collage_icon_with_mode(
         composite_framed_tile(&mut base, tile, rx, ry, rw, rh, border);
     }
 
-    base
+    Some(base)
 }
 
 fn composite_framed_tile(
@@ -1601,7 +1425,7 @@ pub fn freedesktop_large_cache_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|d| d.join("thumbnails").join("large"))
 }
 
-/// Returns `$XDG_CACHE_HOME/thumbnails/fail/rust-fm` per the Freedesktop Thumbnail Managing Standard.
+/// Returns `$XDG_CACHE_HOME/thumbnails/fail/nautix` per the Freedesktop Thumbnail Managing Standard.
 fn freedesktop_fail_cache_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|d| d.join("thumbnails").join("fail").join(FAIL_APP_DIR))
 }
@@ -1619,13 +1443,12 @@ fn folder_cache_dir_for(cache_dir: &Path) -> PathBuf {
     {
         return cache_root.join(FAIL_APP_DIR).join("folder-thumbs");
     }
-    cache_dir.join("rust-fm-folders")
+    cache_dir.join("nautix-folders")
 }
 
-fn folder_cache_filename(base_filename: &str, collages_enabled: bool) -> String {
+fn folder_cache_filename(base_filename: &str, folder_color_hex: &str) -> String {
     let stem = base_filename.strip_suffix(".png").unwrap_or(base_filename);
-    let suffix = if collages_enabled { "collage" } else { "plain" };
-    format!("{stem}-{suffix}.png")
+    format!("{stem}-collage-{folder_color_hex}.png")
 }
 
 /// Encodes a canonical file path as a `file://` URI per RFC 3986 / Freedesktop spec.
@@ -1689,7 +1512,7 @@ fn write_bytes_atomic_0600(dest: &Path, data: &[u8]) -> std::io::Result<()> {
         .unwrap_or(0);
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".rust-fm-{}-{seq}-{nanos}.png",
+        ".nautix-{}-{seq}-{nanos}.png",
         std::process::id()
     ));
 
@@ -1893,6 +1716,7 @@ fn is_cache_fresh_chunks(
     src_size: Option<u64>,
     expected_uri: Option<&str>,
     expected_folder_collage: Option<bool>,
+    expected_folder_color: Option<&str>,
 ) -> bool {
     if let (Some(thumb_uri), Some(expected)) = (png_text_value(chunks, "Thumb::URI"), expected_uri)
         && thumb_uri != expected
@@ -1905,6 +1729,12 @@ fn is_cache_fresh_chunks(
         if png_text_value(chunks, "Thumb::FolderCollage") != Some(expected_tag) {
             return false;
         }
+    }
+
+    if let Some(expected_color) = expected_folder_color
+        && png_text_value(chunks, "Thumb::FolderColor") != Some(expected_color)
+    {
+        return false;
     }
 
     if let (Some(size_str), Some(expected_size)) = (png_text_value(chunks, "Thumb::Size"), src_size)
@@ -2016,21 +1846,23 @@ fn generate_or_load_thumb(
     cache_dir: Option<&Path>,
     fail_dir: Option<&Path>,
 ) -> ThumbResult {
-    generate_or_load_thumb_with_mode(
+    generate_or_load_thumb_with_options(
         path,
         src_modified,
         cache_dir,
         fail_dir,
         folder_previews_enabled(),
+        folder_theme_rgb(),
     )
 }
 
-fn generate_or_load_thumb_with_mode(
+fn generate_or_load_thumb_with_options(
     path: &Path,
     src_modified: Option<SystemTime>,
     cache_dir: Option<&Path>,
     fail_dir: Option<&Path>,
     folder_collages_enabled: bool,
+    folder_rgb: [u8; 3],
 ) -> ThumbResult {
     let on_gvfs = crate::fs_ops::is_gvfs_path(path);
     // Avoid spawning external thumbnailer subprocesses (ffmpeg/ffprobe/pdftoppm/rsvg-convert)
@@ -2052,8 +1884,9 @@ fn generate_or_load_thumb_with_mode(
         };
     };
     let is_dir = meta.is_dir();
-    if is_dir && on_gvfs {
-        // Skip crawling directories on GVFS mounts for folder-preview collages.
+    if is_dir && (on_gvfs || !folder_collages_enabled) {
+        // Skip crawling directories on GVFS mounts or when folder collages are disabled;
+        // Grid View falls back cleanly to theme-aware vector folder icons.
         return ThumbResult::Failed {
             path: path.to_path_buf(),
         };
@@ -2080,12 +1913,12 @@ fn generate_or_load_thumb_with_mode(
     let src_mtime = src_modified.or_else(|| meta.modified().ok());
     let src_mtime_secs = src_mtime.map(system_time_to_unix_secs);
     let src_size = if is_dir { None } else { Some(meta.len()) };
-    let expected_folder_collage = is_dir.then_some(folder_collages_enabled);
+    let expected_folder_collage = is_dir.then_some(true);
+    let folder_color_hex = is_dir.then(|| format_rgb_hex(folder_rgb));
 
     let cache_path = cache_dir.map(|dir| {
-        if is_dir {
-            folder_cache_dir_for(dir)
-                .join(folder_cache_filename(&filename, folder_collages_enabled))
+        if let Some(ref color_hex) = folder_color_hex {
+            folder_cache_dir_for(dir).join(folder_cache_filename(&filename, color_hex))
         } else {
             dir.join(&filename)
         }
@@ -2097,7 +1930,7 @@ fn generate_or_load_thumb_with_mode(
     };
 
     // Try disk thumbnail cache hit first if fresh via Thumb::URI + Thumb::MTime + Thumb::Size
-    // (+ Thumb::FolderCollage for directories).
+    // (+ Thumb::FolderCollage & Thumb::FolderColor for directories).
     // Parse PNG tEXt chunks once to check freshness and extract video duration in one pass.
     if let Some(cp) = &cache_path
         && let Ok(cache_meta) = fs::metadata(cp)
@@ -2111,6 +1944,7 @@ fn generate_or_load_thumb_with_mode(
             src_size,
             Some(uri.as_str()),
             expected_folder_collage,
+            folder_color_hex.as_deref(),
         )
         && let Ok(img) = decode_image_from_memory_limited(&bytes)
     {
@@ -2145,16 +1979,23 @@ fn generate_or_load_thumb_with_mode(
         };
     }
 
-    // Cache miss: render folder icon/collage, extract audio/video/pdf/svg, or decode source image.
+    // Cache miss: render folder collage (if folder has media tiles), extract audio/video/pdf/svg,
+    // or decode source image.
     let mut duration: Option<String> = None;
     let rgba = if is_dir {
-        render_folder_collage_icon_with_mode(
+        let Some(collage) = render_folder_collage_icon_with_mode(
             path,
             THUMB_DIM,
             cache_dir,
             fail_dir,
             folder_collages_enabled,
-        )
+            folder_rgb,
+        ) else {
+            return ThumbResult::Failed {
+                path: path.to_path_buf(),
+            };
+        };
+        collage
     } else if is_audio {
         let Some(cover) = extract_audio_cover_uncached(path, THUMB_DIM) else {
             record_audio_negative_miss(path, src_mtime_secs, meta.len());
@@ -2237,6 +2078,9 @@ fn generate_or_load_thumb_with_mode(
                     if collage_flag { "1" } else { "0" },
                 ));
             }
+            if let Some(ref color_hex) = folder_color_hex {
+                entries.push(("Thumb::FolderColor", color_hex.as_str()));
+            }
             if let Some(d) = &duration {
                 entries.push(("Thumb::VideoDuration", d.as_str()));
             }
@@ -2282,7 +2126,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let path = base.join(format!(
-                "rust-fm-thumbs-test-{label}-{}-{seq}-{nanos}",
+                "nautix-thumbs-test-{label}-{}-{seq}-{nanos}",
                 std::process::id()
             ));
             fs::create_dir_all(&path).expect("create test scratch dir");
@@ -2309,7 +2153,7 @@ mod tests {
         let Some(chunks) = read_png_text_chunks(png_bytes) else {
             return false;
         };
-        is_cache_fresh_chunks(&chunks, cache_mtime, src_modified, src_size, None, None)
+        is_cache_fresh_chunks(&chunks, cache_mtime, src_modified, src_size, None, None, None)
     }
 
     fn make_solid_png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
@@ -2672,15 +2516,41 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         set_folder_previews_enabled(true);
+        set_folder_theme_rgb([134, 186, 255]);
 
         let scratch = ScratchDir::new("folder-thumb");
         let normal_dir = scratch.path.join("thumbnails").join("normal");
         let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
-        let folder_path = scratch.path.join("my_folder");
-        fs::create_dir_all(&folder_path).expect("create test folder");
+
+        // 1. Empty folder (or text/code-only folder) MUST return Failed so Grid View falls back
+        // to theme-aware vector folder icons, writing neither disk cache PNG nor fail marker.
+        let empty_folder = scratch.path.join("empty_folder");
+        fs::create_dir_all(&empty_folder).expect("create empty folder");
+        fs::write(empty_folder.join("notes.txt"), b"plain text").unwrap();
 
         let t1 = UNIX_EPOCH + Duration::from_secs(1_700_002_000);
         let t2 = UNIX_EPOCH + Duration::from_secs(1_700_002_100);
+
+        let empty_res = generate_or_load_thumb(
+            &empty_folder,
+            Some(t1),
+            Some(&normal_dir),
+            Some(&fail_dir),
+        );
+        assert!(
+            matches!(empty_res, ThumbResult::Failed { .. }),
+            "folder with zero media tiles must fall back to theme-aware vector icon"
+        );
+        assert!(!fail_file_for(&fail_dir, &empty_folder).exists());
+
+        // 2. Media-bearing folder renders a Ready collage cached in app-private folder-thumbs.
+        let folder_path = scratch.path.join("my_folder");
+        fs::create_dir_all(&folder_path).expect("create test folder");
+        fs::write(
+            folder_path.join("cover.png"),
+            make_solid_png_bytes(64, 64, [220, 60, 60, 255]),
+        )
+        .unwrap();
 
         let res = generate_or_load_thumb(
             &folder_path,
@@ -2696,15 +2566,13 @@ mod tests {
                 ..
             } => {
                 assert_eq!((width, height), (THUMB_DIM, THUMB_DIM));
-                // Folder icons are alpha-blended: a center pixel should be opaque folder blue,
-                // not transparent black.
                 let i = ((THUMB_DIM / 2) as usize * width as usize + (THUMB_DIM / 2) as usize) * 4;
                 let center = &rgba[i..i + 4];
                 assert_ne!(center, &[0, 0, 0, 0]);
                 assert!(center[3] > 0);
                 assert!(!fail_file_for(&fail_dir, &folder_path).exists());
             }
-            ThumbResult::Failed { .. } => panic!("folder should always yield a Ready icon"),
+            ThumbResult::Failed { .. } => panic!("media folder should yield a Ready collage"),
         }
 
         // Folder thumbnails must live in app-private folder-thumbs, NOT shared Freedesktop cache.
@@ -2715,7 +2583,7 @@ mod tests {
         );
         let base_name = thumbnail_cache_filename(&folder_path);
         let cache_file =
-            folder_cache_dir_for(&normal_dir).join(folder_cache_filename(&base_name, true));
+            folder_cache_dir_for(&normal_dir).join(folder_cache_filename(&base_name, "86baff"));
         assert!(cache_file.exists());
         assert_eq!(
             fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777,
@@ -2740,7 +2608,7 @@ mod tests {
             ThumbResult::Failed { .. } => panic!("expected cached Ready folder thumbnail"),
         }
 
-        // New mtime: still Ready (regenerated icon), since folder icons never fail.
+        // New mtime: still Ready (regenerated collage).
         let refreshed = generate_or_load_thumb(
             &folder_path,
             Some(t2),
@@ -2972,11 +2840,17 @@ mod tests {
         }
         let _ = fs::remove_file(&master_vid);
 
-        // 10 directories
+        // 10 directories: 5 with media (Ready collage) + 5 empty (Failed -> vector fallback)
+        let tiny_png = make_solid_png_bytes(16, 16, [80, 180, 240, 255]);
         for i in 0..10 {
             let d = scratch.path.join(format!("folder_{i:02}"));
             fs::create_dir(&d).unwrap();
-            expected_ready.push(d);
+            if i < 5 {
+                fs::write(d.join("img.png"), &tiny_png).unwrap();
+                expected_ready.push(d);
+            } else {
+                expected_failed.push(d);
+            }
         }
 
         // 10 corrupt files (5 images + 5 videos)
@@ -3034,13 +2908,15 @@ mod tests {
         assert_eq!(
             ready_paths.len(),
             expected_ready.len(),
-            "expected all 50 ready thumbs, got {}",
+            "expected all {} ready thumbs, got {}",
+            expected_ready.len(),
             ready_paths.len()
         );
         assert_eq!(
             failed_paths.len(),
             expected_failed.len(),
-            "expected all 10 failed thumbs, got {}",
+            "expected all {} failed thumbs, got {}",
+            expected_failed.len(),
             failed_paths.len()
         );
     }
@@ -3294,45 +3170,92 @@ startxref\n261\n%%EOF\n";
         assert!(bl[2] > 200 && bl[0] < 50 && bl[1] < 70, "bottom-left should be blue: {bl:?}");
         assert!(br[0] > 200 && br[1] > 180 && br[2] < 50, "bottom-right should be yellow: {br:?}");
 
-        // Empty folder still produces the modern layered folder blue icon.
+        // Empty folder and text/code-only folder MUST return None so Grid View falls back
+        // to theme-aware crisp vector folder icons (with XDG emblems).
         let empty = scratch.path.join("empty_folder");
         fs::create_dir_all(&empty).unwrap();
-        let empty_img = render_folder_collage_icon_with_mode(
-            &empty,
-            256,
-            Some(&cache_dir),
-            Some(&fail_dir),
-            true,
+        assert!(
+            render_folder_collage_icon_with_mode(
+                &empty,
+                256,
+                Some(&cache_dir),
+                Some(&fail_dir),
+                true,
+                [134, 186, 255],
+            )
+            .is_none()
         );
-        let plain_ref = render_folder_icon(256);
-        let center = empty_img.get_pixel(128, 150).0;
-        assert_eq!(center, plain_ref.get_pixel(128, 150).0);
-        assert!(center[2] > center[1] && center[1] > center[0] && center[3] == 255, "center={center:?}");
-        // Top-right above back flap shoulder should stay transparent (curved folder tab silhouette).
-        assert_eq!(empty_img.get_pixel(220, 32).0[3], 0);
 
-        // Recognized folder name (Music) renders a subtle watermark distinct from plain folder.
-        let music_dir = scratch.path.join("Music");
-        fs::create_dir_all(&music_dir).unwrap();
-        let music_img = render_folder_collage_icon_with_mode(
-            &music_dir,
-            256,
-            Some(&cache_dir),
-            Some(&fail_dir),
-            true,
+        let code_dir = scratch.path.join("src");
+        fs::create_dir_all(&code_dir).unwrap();
+        fs::write(code_dir.join("main.rs"), b"fn main() {}").unwrap();
+        assert!(
+            render_folder_collage_icon_with_mode(
+                &code_dir,
+                256,
+                Some(&cache_dir),
+                Some(&fail_dir),
+                true,
+                [88, 232, 178],
+            )
+            .is_none()
         );
-        assert_ne!(music_img.as_raw(), empty_img.as_raw());
 
-        // Disabling folder previews produces plain folder icon even for non-empty album.
-        set_folder_previews_enabled(false);
-        let disabled_img = render_folder_collage_icon_with_mode(
+        // Switching theme folder color tints the folder tab/back-flap of collage folders
+        // to match Midnight purple, Emerald green, and Daylight royal blue.
+        let midnight_rgb = [194, 164, 255];
+        let emerald_rgb = [88, 232, 178];
+        let daylight_rgb = [20, 72, 196];
+        let midnight_collage = render_folder_collage_icon_with_mode(
             &album,
             256,
             Some(&cache_dir),
             Some(&fail_dir),
-            false,
+            true,
+            midnight_rgb,
+        )
+        .expect("midnight collage");
+        let emerald_collage = render_folder_collage_icon_with_mode(
+            &album,
+            256,
+            Some(&cache_dir),
+            Some(&fail_dir),
+            true,
+            emerald_rgb,
+        )
+        .expect("emerald collage");
+        let daylight_collage = render_folder_collage_icon_with_mode(
+            &album,
+            256,
+            Some(&cache_dir),
+            Some(&fail_dir),
+            true,
+            daylight_rgb,
+        )
+        .expect("daylight collage");
+        // Sample inside the folder top-left tab (x=60, y=42):
+        let mid_tab = midnight_collage.get_pixel(60, 42).0;
+        let eme_tab = emerald_collage.get_pixel(60, 42).0;
+        let day_tab = daylight_collage.get_pixel(60, 42).0;
+        assert!(mid_tab[2] > mid_tab[1] && mid_tab[0] > mid_tab[1], "Midnight tab should be purple: {mid_tab:?}");
+        assert!(eme_tab[1] > eme_tab[0] && eme_tab[1] > eme_tab[2], "Emerald tab should be green: {eme_tab:?}");
+        assert!(day_tab[2] > day_tab[1] && day_tab[0] < 35, "Daylight tab should be deep royal blue: {day_tab:?}");
+        // Top-right above back flap shoulder stays transparent (curved folder tab silhouette).
+        assert_eq!(emerald_collage.get_pixel(220, 32).0[3], 0);
+
+        // Disabling folder previews returns None even for non-empty album.
+        set_folder_previews_enabled(false);
+        assert!(
+            render_folder_collage_icon_with_mode(
+                &album,
+                256,
+                Some(&cache_dir),
+                Some(&fail_dir),
+                false,
+                [134, 186, 255],
+            )
+            .is_none()
         );
-        assert_eq!(disabled_img.get_pixel(73, 113).0, plain_ref.get_pixel(73, 113).0);
         set_folder_previews_enabled(true);
     }
 
@@ -3609,22 +3532,24 @@ startxref\n261\n%%EOF\n";
         {
             let gvfs_dir = rt
                 .join("gvfs")
-                .join(format!("rust-fm-thumb-gvfs-{}", std::process::id()));
+                .join(format!("nautix-thumb-gvfs-{}", std::process::id()));
             if fs::create_dir_all(&gvfs_dir).is_ok() {
                 let png = make_solid_png_bytes(64, 64, [255, 0, 0, 255]);
                 fs::write(gvfs_dir.join("red.png"), &png).unwrap();
                 assert!(crate::fs_ops::is_gvfs_path(&gvfs_dir));
 
                 set_folder_previews_enabled(true);
-                let rendered = render_folder_collage_icon_with_mode(&gvfs_dir, 64, None, None, true);
-                let plain = render_folder_icon_with_emblem(
-                    64,
-                    crate::icons::folder_emblem_for_path(&gvfs_dir),
-                );
-                assert_eq!(
-                    rendered.as_raw(),
-                    plain.as_raw(),
-                    "GVFS folder must render plain icon without crawling child media"
+                assert!(
+                    render_folder_collage_icon_with_mode(
+                        &gvfs_dir,
+                        64,
+                        None,
+                        None,
+                        true,
+                        folder_theme_rgb(),
+                    )
+                    .is_none(),
+                    "GVFS folder must return None without crawling child media"
                 );
                 assert!(matches!(
                     generate_or_load_thumb(&gvfs_dir, None, None, None),
@@ -3740,6 +3665,7 @@ startxref\n261\n%%EOF\n";
             Some(1234),
             Some("file:///tmp/photo_a.png"),
             None,
+            None,
         ));
         assert!(
             !is_cache_fresh_chunks(
@@ -3749,13 +3675,15 @@ startxref\n261\n%%EOF\n";
                 Some(1234),
                 Some("file:///tmp/photo_b.png"),
                 None,
+                None,
             ),
             "mismatched Thumb::URI must be rejected"
         );
 
-        // Folder collage tag check requires exact match.
+        // Folder collage & color tag checks require exact match.
         let mut dir_chunks = chunks.clone();
         dir_chunks.push(("Thumb::FolderCollage".to_owned(), "1".to_owned()));
+        dir_chunks.push(("Thumb::FolderColor".to_owned(), "86baff".to_owned()));
         assert!(is_cache_fresh_chunks(
             &dir_chunks,
             Some(t1),
@@ -3763,6 +3691,7 @@ startxref\n261\n%%EOF\n";
             None,
             Some("file:///tmp/photo_a.png"),
             Some(true),
+            Some("86baff"),
         ));
         assert!(!is_cache_fresh_chunks(
             &dir_chunks,
@@ -3771,7 +3700,20 @@ startxref\n261\n%%EOF\n";
             None,
             Some("file:///tmp/photo_a.png"),
             Some(false),
+            Some("86baff"),
         ));
+        assert!(
+            !is_cache_fresh_chunks(
+                &dir_chunks,
+                Some(t1),
+                Some(t1),
+                None,
+                Some("file:///tmp/photo_a.png"),
+                Some(true),
+                Some("58e8b2"),
+            ),
+            "mismatched Thumb::FolderColor must be rejected on theme switch"
+        );
         assert!(
             !is_cache_fresh_chunks(
                 &chunks,
@@ -3780,6 +3722,7 @@ startxref\n261\n%%EOF\n";
                 None,
                 Some("file:///tmp/photo_a.png"),
                 Some(true),
+                Some("86baff"),
             ),
             "missing Thumb::FolderCollage must be rejected for directory entries"
         );
@@ -3800,43 +3743,61 @@ startxref\n261\n%%EOF\n";
         fs::write(&photo, make_solid_png_bytes(64, 64, [240, 20, 20, 255])).unwrap();
 
         let t1 = UNIX_EPOCH + Duration::from_secs(1_700_070_000);
-        let plain_ref = render_folder_icon(THUMB_DIM);
+        let obsidian_rgb = [134, 186, 255];
+        let emerald_rgb = [88, 232, 178];
 
         // 1. Enabled -> renders collage and writes ONLY to app-private folder-thumbs (not shared).
         set_folder_previews_enabled(true);
+        set_folder_theme_rgb(obsidian_rgb);
         let enabled_res =
             generate_or_load_thumb(&album, Some(t1), Some(&shared_large), Some(&fail_dir));
-        let enabled_rgba = match enabled_res {
+        let obsidian_rgba = match enabled_res {
             ThumbResult::Ready { rgba, .. } => rgba,
             ThumbResult::Failed { .. } => panic!("expected collage Ready"),
         };
-        assert_ne!(enabled_rgba, *plain_ref.as_raw());
         assert!(
             !shared_large.join(thumbnail_cache_filename(&album)).exists(),
             "shared Freedesktop cache must not contain folder PNGs"
         );
 
-        // 2. Disabled with SAME mtime -> returns plain icon immediately (no stale collage!).
+        // 2. Switching theme color with SAME mtime re-tints collage cleanly via separate color cache!
+        set_folder_theme_rgb(emerald_rgb);
+        let emerald_res =
+            generate_or_load_thumb(&album, Some(t1), Some(&shared_large), Some(&fail_dir));
+        let emerald_rgba = match emerald_res {
+            ThumbResult::Ready { rgba, .. } => rgba,
+            ThumbResult::Failed { .. } => panic!("expected Emerald collage Ready"),
+        };
+        assert_ne!(
+            obsidian_rgba, emerald_rgba,
+            "switching theme folder color must re-tint collage folder base"
+        );
+
+        // 3. Disabled with SAME mtime -> returns Failed so Grid View uses theme-aware vector icon.
         set_folder_previews_enabled(false);
         let disabled_res =
             generate_or_load_thumb(&album, Some(t1), Some(&shared_large), Some(&fail_dir));
-        let disabled_rgba = match disabled_res {
-            ThumbResult::Ready { rgba, .. } => rgba,
-            ThumbResult::Failed { .. } => panic!("expected plain Ready"),
-        };
-        assert_eq!(disabled_rgba, *plain_ref.as_raw());
+        assert!(
+            matches!(disabled_res, ThumbResult::Failed { .. }),
+            "disabled folder previews must return Failed to fall back to vector icon"
+        );
 
-        // 3. Verify ThumbnailWorker mem_cache evicts directory entries on toggle while keeping files.
+        // 4. Verify ThumbnailWorker mem_cache evicts directory entries on toggle & theme switch
+        // while preserving regular file thumbnails.
         let worker = ThumbnailWorker::spawn(egui::Context::default());
 
-        let wait_for = |target: &Path| -> Vec<u8> {
+        let wait_for = |target: &Path| -> Option<Vec<u8>> {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
                 for res in worker.drain() {
-                    if let ThumbResult::Ready { path, rgba, .. } = res
-                        && path == target
-                    {
-                        return rgba;
+                    match res {
+                        ThumbResult::Ready { path, rgba, .. } if path == target => {
+                            return Some(rgba);
+                        }
+                        ThumbResult::Failed { path } if path == target => {
+                            return None;
+                        }
+                        _ => {}
                     }
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -3845,17 +3806,33 @@ startxref\n261\n%%EOF\n";
         };
 
         set_folder_previews_enabled(true);
+        set_folder_theme_rgb(obsidian_rgb);
         worker.request(photo.clone(), Some(t1));
-        let _ = wait_for(&photo);
+        assert!(wait_for(&photo).is_some());
         worker.request(album.clone(), Some(t1));
-        let worker_collage = wait_for(&album);
-        assert_ne!(worker_collage, *plain_ref.as_raw());
+        let worker_obsidian = wait_for(&album).expect("worker Obsidian collage");
 
-        // Toggle OFF -> mem_cache directory entry must be evicted while file entry stays cached.
+        // Switch theme to Emerald -> evicts folder from mem_cache, keeps file, re-tints collage!
+        set_folder_theme_color(eframe::egui::Color32::from_rgb(
+            emerald_rgb[0],
+            emerald_rgb[1],
+            emerald_rgb[2],
+        ));
+        worker.request(album.clone(), Some(t1));
+        let worker_emerald = wait_for(&album).expect("worker Emerald collage");
+        assert_ne!(worker_obsidian, worker_emerald);
+        {
+            let state = worker.mem_cache.lock().unwrap();
+            assert!(
+                state.cache.peek(&photo).is_some(),
+                "file thumbnail must remain in mem_cache after theme switch"
+            );
+        }
+
+        // Toggle OFF -> mem_cache directory entry evicted, returns Failed -> vector fallback!
         set_folder_previews_enabled(false);
         worker.request(album.clone(), Some(t1));
-        let worker_plain = wait_for(&album);
-        assert_eq!(worker_plain, *plain_ref.as_raw());
+        assert!(wait_for(&album).is_none());
         {
             let state = worker.mem_cache.lock().unwrap();
             assert!(
@@ -3866,9 +3843,9 @@ startxref\n261\n%%EOF\n";
 
         // Toggle back ON -> immediately returns collage again with same mtime!
         set_folder_previews_enabled(true);
+        set_folder_theme_rgb(obsidian_rgb);
         worker.request(album.clone(), Some(t1));
-        let worker_collage_again = wait_for(&album);
-        assert_ne!(worker_collage_again, *plain_ref.as_raw());
+        assert!(wait_for(&album).is_some());
     }
 
     #[test]
@@ -3902,7 +3879,9 @@ startxref\n261\n%%EOF\n";
             Some(&cache_dir),
             Some(&fail_dir),
             true,
-        );
+            [134, 186, 255],
+        )
+        .expect("mixed folder with valid image should render collage");
         let elapsed = start.elapsed();
         assert!(
             elapsed < Duration::from_secs(6),

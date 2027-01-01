@@ -548,7 +548,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("rust_fm_diff_{prefix}_{nanos}"));
+        let dir = std::env::temp_dir().join(format!("nautix_diff_{prefix}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

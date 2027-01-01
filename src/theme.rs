@@ -1,6 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
+
+use crate::sys_caps::{FontCaps, is_supported_egui_font_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeId {
@@ -78,6 +80,25 @@ pub struct Palette {
     pub secondary_container: egui::Color32,
     pub outline: egui::Color32,
     pub outline_variant: egui::Color32,
+}
+
+impl Palette {
+    /// Readable foreground color for disabled buttons and icons across both Daylight and dark themes.
+    /// Guarantees crisp non-text UI contrast (`>= 3.0:1` on `surface_low`) without looking active.
+    pub fn disabled_fg(&self) -> egui::Color32 {
+        let alpha = if self.is_light { 168 } else { 142 };
+        egui::Color32::from_rgba_unmultiplied(
+            self.text_muted.r(),
+            self.text_muted.g(),
+            self.text_muted.b(),
+            alpha,
+        )
+    }
+}
+
+/// Returns a readable disabled foreground color for buttons and icons in the given palette.
+pub fn disabled_fg(pal: &Palette) -> egui::Color32 {
+    pal.disabled_fg()
 }
 
 pub fn palette(id: ThemeId) -> Palette {
@@ -233,16 +254,119 @@ pub struct FontOption {
     pub bold_path: Option<PathBuf>,
 }
 
+/// Normalizes a font family name into a stable lowercase kebab-case identifier
+/// (e.g. `"IBM Plex Sans"` -> `"ibm-plex-sans"`, `"JetBrains Mono"` -> `"jetbrains-mono"`).
+pub fn font_id_for_family(family: &str) -> String {
+    let mut out = String::with_capacity(family.len());
+    let mut prev_dash = true;
+    for ch in family.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
 fn find_first_font(dirs: &[PathBuf], filenames: &[&str]) -> Option<PathBuf> {
     for dir in dirs {
         for name in filenames {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if candidate.is_file() && is_supported_egui_font_path(&candidate) {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+fn strip_regular_suffix(stem: &str) -> &str {
+    for suffix in [
+        "-Regular",
+        "_Regular",
+        " Regular",
+        "-regular",
+        "_regular",
+        " regular",
+        "-Book",
+        "-Normal",
+        "-Roman",
+        "-R",
+    ] {
+        if let Some(prefix) = stem.strip_suffix(suffix)
+            && !prefix.is_empty()
+        {
+            return prefix;
+        }
+    }
+    stem
+}
+
+fn bold_companion_rank(filename_lower: &str) -> Option<u8> {
+    if filename_lower.contains("italic")
+        || filename_lower.contains("oblique")
+        || filename_lower.contains("black")
+        || filename_lower.contains("extrabold")
+        || filename_lower.contains("heavy")
+    {
+        return None;
+    }
+    if filename_lower.contains("semibold")
+        || filename_lower.contains("semi-bold")
+        || filename_lower.contains("smbd")
+        || filename_lower.contains("demibold")
+    {
+        Some(0)
+    } else if filename_lower.contains("medium") {
+        Some(1)
+    } else if filename_lower.contains("bold") || filename_lower.ends_with("-b.ttf") || filename_lower.ends_with("-b.otf") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// Locates a sibling SemiBold/Medium/Bold `.ttf`/`.otf` face alongside `regular_path`.
+fn find_bold_companion(regular_path: &Path) -> Option<PathBuf> {
+    let parent = regular_path.parent()?;
+    let reg_stem = regular_path.file_stem()?.to_str()?;
+    let prefix = strip_regular_suffix(reg_stem).to_ascii_lowercase();
+    if prefix.is_empty() {
+        return None;
+    }
+
+    let rd = std::fs::read_dir(parent).ok()?;
+    let mut best: Option<(u8, PathBuf)> = None;
+    for entry in rd.flatten() {
+        let candidate = entry.path();
+        if candidate == regular_path
+            || !candidate.is_file()
+            || !is_supported_egui_font_path(&candidate)
+        {
+            continue;
+        }
+        let Some(fname) = candidate.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        if !lower.starts_with(&prefix) {
+            continue;
+        }
+        let Some(rank) = bold_companion_rank(&lower) else {
+            continue;
+        };
+        match &best {
+            Some((best_rank, _)) if *best_rank <= rank => {}
+            _ => best = Some((rank, candidate)),
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn system_font_search_dirs() -> Vec<PathBuf> {
@@ -287,10 +411,8 @@ fn system_font_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Discovers installed Linux sans-serif and monospace fonts along with matching SemiBold/Bold faces.
-pub fn discover_system_fonts() -> (Vec<FontOption>, Vec<FontOption>) {
+fn discover_fallback_sans_fonts() -> Vec<FontOption> {
     let search_dirs = system_font_search_dirs();
-
     let sans_specs: &[(&str, &str, &[&str], &[&str])] = &[
         (
             "inter",
@@ -354,6 +476,24 @@ pub fn discover_system_fonts() -> (Vec<FontOption>, Vec<FontOption>) {
         ),
     ];
 
+    let mut sans = Vec::new();
+    for &(id, label, reg_names, bold_names) in sans_specs {
+        if let Some(path) = find_first_font(&search_dirs, reg_names) {
+            let bold_path = find_first_font(&search_dirs, bold_names)
+                .or_else(|| find_bold_companion(&path));
+            sans.push(FontOption {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                path,
+                bold_path,
+            });
+        }
+    }
+    sans
+}
+
+fn discover_fallback_mono_fonts() -> Vec<FontOption> {
+    let search_dirs = system_font_search_dirs();
     let mono_specs: &[(&str, &str, &[&str], &[&str])] = &[
         (
             "jetbrains-mono",
@@ -412,23 +552,11 @@ pub fn discover_system_fonts() -> (Vec<FontOption>, Vec<FontOption>) {
         ),
     ];
 
-    let mut sans = Vec::new();
-    for &(id, label, reg_names, bold_names) in sans_specs {
-        if let Some(path) = find_first_font(&search_dirs, reg_names) {
-            let bold_path = find_first_font(&search_dirs, bold_names);
-            sans.push(FontOption {
-                id: id.to_owned(),
-                label: label.to_owned(),
-                path,
-                bold_path,
-            });
-        }
-    }
-
     let mut mono = Vec::new();
     for &(id, label, reg_names, bold_names) in mono_specs {
         if let Some(path) = find_first_font(&search_dirs, reg_names) {
-            let bold_path = find_first_font(&search_dirs, bold_names);
+            let bold_path = find_first_font(&search_dirs, bold_names)
+                .or_else(|| find_bold_companion(&path));
             mono.push(FontOption {
                 id: id.to_owned(),
                 label: label.to_owned(),
@@ -437,8 +565,131 @@ pub fn discover_system_fonts() -> (Vec<FontOption>, Vec<FontOption>) {
             });
         }
     }
+    mono
+}
+
+fn font_option_from_detected(family: &str, path: &Path) -> Option<FontOption> {
+    let label = family.trim();
+    if label.is_empty() || !path.is_file() || !is_supported_egui_font_path(path) {
+        return None;
+    }
+    let id = font_id_for_family(label);
+    if id.is_empty() {
+        return None;
+    }
+    Some(FontOption {
+        id,
+        label: label.to_owned(),
+        path: path.to_path_buf(),
+        bold_path: find_bold_companion(path),
+    })
+}
+
+/// Converts dynamic `sys_caps::FontCaps` (`fc-match` / `fc-list`, `.ttf`/`.otf`-only) into
+/// UI and monospace `FontOption` lists, falling back cleanly to filesystem paths if `fontconfig`
+/// is unavailable or has not populated `caps` yet.
+pub fn discover_system_fonts_from_caps(caps: &FontCaps) -> (Vec<FontOption>, Vec<FontOption>) {
+    let mut sans = Vec::new();
+    for f in &caps.ui_fonts {
+        if let Some(opt) = font_option_from_detected(&f.family, &f.path)
+            && !sans.iter().any(|existing: &FontOption| existing.id == opt.id)
+        {
+            sans.push(opt);
+        }
+    }
+    if let (Some(fam), Some(path)) = (&caps.auto_ui_family, &caps.auto_ui_path)
+        && let Some(opt) = font_option_from_detected(fam, path)
+        && !sans.iter().any(|existing| existing.id == opt.id)
+    {
+        sans.insert(0, opt);
+    }
+    if sans.is_empty() {
+        sans = discover_fallback_sans_fonts();
+    }
+
+    let mut mono = Vec::new();
+    for f in &caps.mono_fonts {
+        if let Some(opt) = font_option_from_detected(&f.family, &f.path)
+            && !mono.iter().any(|existing: &FontOption| existing.id == opt.id)
+        {
+            mono.push(opt);
+        }
+    }
+    if let (Some(fam), Some(path)) = (&caps.auto_mono_family, &caps.auto_mono_path)
+        && let Some(opt) = font_option_from_detected(fam, path)
+        && !mono.iter().any(|existing| existing.id == opt.id)
+    {
+        mono.insert(0, opt);
+    }
+    if mono.is_empty() {
+        mono = discover_fallback_mono_fonts();
+    }
 
     (sans, mono)
+}
+
+/// Discovers installed Linux sans-serif and monospace fonts via `sys_caps::current().fonts`
+/// (dynamic fontconfig discovery) with safe filesystem fallback paths.
+#[cfg(test)]
+pub fn discover_system_fonts() -> (Vec<FontOption>, Vec<FontOption>) {
+    let caps = crate::sys_caps::current();
+    discover_system_fonts_from_caps(&caps.fonts)
+}
+
+/// Returns the `"Auto (<Family>)"` display label for the resolved UI font from `FontCaps`.
+pub fn auto_ui_font_label(caps: &FontCaps) -> String {
+    if let Some(ref fam) = caps.auto_ui_family
+        && !fam.trim().is_empty()
+    {
+        return caps.auto_ui_label();
+    }
+    let (sans, _) = discover_system_fonts_from_caps(caps);
+    if let Some(first) = sans.first() {
+        format!("Auto ({})", first.label)
+    } else {
+        "Auto (System Default)".to_owned()
+    }
+}
+
+/// Returns the `"Auto (<Family>)"` display label for the resolved monospace font from `FontCaps`.
+pub fn auto_mono_font_label(caps: &FontCaps) -> String {
+    if let Some(ref fam) = caps.auto_mono_family
+        && !fam.trim().is_empty()
+    {
+        return caps.auto_mono_label();
+    }
+    let (_, mono) = discover_system_fonts_from_caps(caps);
+    if let Some(first) = mono.first() {
+        format!("Auto ({})", first.label)
+    } else {
+        "Auto (System Default)".to_owned()
+    }
+}
+
+/// Resolves the ComboBox display label for a stored font preference (`"auto"`, font id, or family).
+pub fn resolve_font_display_label(choice: &str, opts: &[FontOption], auto_label: &str) -> String {
+    let trimmed = choice.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return auto_label.to_owned();
+    }
+    let norm = font_id_for_family(trimmed);
+    opts.iter()
+        .find(|o| {
+            o.id.eq_ignore_ascii_case(trimmed)
+                || o.label.eq_ignore_ascii_case(trimmed)
+                || (!norm.is_empty() && o.id == norm)
+        })
+        .map(|o| o.label.clone())
+        .unwrap_or_else(|| trimmed.to_owned())
+}
+
+/// Clamps and sanitizes `font_scale` into `[0.85, 1.35]` (defaulting non-finite values to `1.0`).
+pub fn sanitize_font_scale(font_scale: f32) -> f32 {
+    if font_scale.is_finite() {
+        font_scale.clamp(0.85, 1.35)
+    } else {
+        1.0
+    }
 }
 
 /// Returns a `FontId` using the dedicated SemiBold/Bold proportional font family.
@@ -446,28 +697,127 @@ pub fn semibold_font(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name("semibold".into()))
 }
 
+/// Returns a proportional `FontId` scaled by the sanitized user `font_scale`.
+pub fn scaled_font(size: f32, scale: f32) -> egui::FontId {
+    egui::FontId::proportional(size * sanitize_font_scale(scale))
+}
+
+/// Returns a monospace `FontId` scaled by the sanitized user `font_scale`.
+pub fn scaled_mono(size: f32, scale: f32) -> egui::FontId {
+    egui::FontId::monospace(size * sanitize_font_scale(scale))
+}
+
+/// Returns a SemiBold `FontId` scaled by the sanitized user `font_scale`.
+pub fn scaled_semibold(size: f32, scale: f32) -> egui::FontId {
+    semibold_font(size * sanitize_font_scale(scale))
+}
+
 /// Loads crisp native Linux UI & monospace fonts into egui with graceful fallback.
+#[cfg(test)]
 pub fn install_fonts(ctx: &egui::Context) {
     install_fonts_with_choice(ctx, "auto", "auto");
 }
 
-fn pick_font<'a>(opts: &'a [FontOption], choice: &str) -> Option<&'a FontOption> {
+fn pick_font_with_auto(
+    opts: &[FontOption],
+    choice: &str,
+    auto_family: Option<&str>,
+    auto_path: Option<&Path>,
+) -> Option<FontOption> {
+    let resolve_auto = || -> Option<FontOption> {
+        if let Some(path) = auto_path
+            && path.is_file()
+            && is_supported_egui_font_path(path)
+        {
+            if let Some(existing) = opts.iter().find(|o| o.path == path) {
+                return Some(existing.clone());
+            }
+            let fam = auto_family
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("System Default");
+            return Some(FontOption {
+                id: font_id_for_family(fam),
+                label: fam.to_owned(),
+                path: path.to_path_buf(),
+                bold_path: find_bold_companion(path),
+            });
+        }
+        if let Some(fam) = auto_family.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(found) = opts.iter().find(|o| o.label.eq_ignore_ascii_case(fam))
+        {
+            return Some(found.clone());
+        }
+        opts.first().cloned()
+    };
+
     let trimmed = choice.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        opts.first()
+        resolve_auto()
     } else {
+        let norm = font_id_for_family(trimmed);
         opts.iter()
             .find(|o| {
-                o.id.eq_ignore_ascii_case(trimmed) || o.label.eq_ignore_ascii_case(trimmed)
+                o.id.eq_ignore_ascii_case(trimmed)
+                    || o.label.eq_ignore_ascii_case(trimmed)
+                    || (!norm.is_empty() && o.id == norm)
             })
-            .or_else(|| opts.first())
+            .cloned()
+            .or_else(resolve_auto)
     }
 }
 
-/// Loads user-selected (or `"auto"`) system sans-serif, semibold, and monospace fonts into egui.
-pub fn install_fonts_with_choice(ctx: &egui::Context, sans_id: &str, mono_id: &str) {
+fn find_symbol_fallback_path(caps: &FontCaps) -> Option<PathBuf> {
+    // 1. Dynamic fontconfig symbol font match (strictly .ttf/.otf)
+    for needle in [
+        "symbols nerd font",
+        "noto sans symbols 2",
+        "noto sans symbols",
+        "dejavu sans",
+    ] {
+        for f in caps.ui_fonts.iter().chain(caps.mono_fonts.iter()) {
+            if f.family.to_ascii_lowercase().contains(needle)
+                && f.path.is_file()
+                && is_supported_egui_font_path(&f.path)
+            {
+                return Some(f.path.clone());
+            }
+        }
+    }
+
+    // 2. Safe static fallback paths when fontconfig is unavailable
+    let symbol_candidates = [
+        "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf",
+        "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/google-noto-vf/NotoSansSymbols[wght].ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    ];
+    for path in symbol_candidates {
+        let p = Path::new(path);
+        if p.is_file() && is_supported_egui_font_path(p) {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Loads user-selected (or `"auto"`) system sans-serif, semibold, and monospace fonts into egui
+/// using the supplied `FontCaps` (with safe filesystem fallbacks).
+pub fn install_fonts_with_caps(
+    ctx: &egui::Context,
+    sans_id: &str,
+    mono_id: &str,
+    caps: &FontCaps,
+) {
     let mut fonts = egui::FontDefinitions::default();
-    let (sans_opts, mono_opts) = discover_system_fonts();
+    let (sans_opts, mono_opts) = discover_system_fonts_from_caps(caps);
 
     // Always register the dedicated "semibold" family with egui's default proportional fallbacks
     let mut semibold_chain = fonts
@@ -476,7 +826,12 @@ pub fn install_fonts_with_choice(ctx: &egui::Context, sans_id: &str, mono_id: &s
         .cloned()
         .unwrap_or_default();
 
-    if let Some(sans) = pick_font(&sans_opts, sans_id) {
+    if let Some(sans) = pick_font_with_auto(
+        &sans_opts,
+        sans_id,
+        caps.auto_ui_family.as_deref(),
+        caps.auto_ui_path.as_deref(),
+    ) {
         if let Ok(bytes) = std::fs::read(&sans.path) {
             fonts.font_data.insert(
                 "ui_sans".to_owned(),
@@ -505,8 +860,12 @@ pub fn install_fonts_with_choice(ctx: &egui::Context, sans_id: &str, mono_id: &s
         .families
         .insert(egui::FontFamily::Name("semibold".into()), semibold_chain);
 
-    if let Some(mono) = pick_font(&mono_opts, mono_id)
-        && let Ok(bytes) = std::fs::read(&mono.path)
+    if let Some(mono) = pick_font_with_auto(
+        &mono_opts,
+        mono_id,
+        caps.auto_mono_family.as_deref(),
+        caps.auto_mono_path.as_deref(),
+    ) && let Ok(bytes) = std::fs::read(&mono.path)
     {
         fonts.font_data.insert(
             "ui_mono".to_owned(),
@@ -519,46 +878,38 @@ pub fn install_fonts_with_choice(ctx: &egui::Context, sans_id: &str, mono_id: &s
             .insert(0, "ui_mono".to_owned());
     }
 
-    // Optional Nerd Font / Unicode symbol fallback for crisp glyphs (Arch, Debian/Ubuntu, Fedora)
-    let symbol_candidates = [
-        "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf",
-        "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
-        "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/google-noto/NotoSansSymbols-Regular.ttf",
-        "/usr/share/fonts/google-noto-vf/NotoSansSymbols[wght].ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-    ];
-    for path in symbol_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "ui_symbols".to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push("ui_symbols".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Name("semibold".into()))
-                .or_default()
-                .push("ui_symbols".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("ui_symbols".to_owned());
-            break;
-        }
+    if let Some(sym_path) = find_symbol_fallback_path(caps)
+        && let Ok(bytes) = std::fs::read(&sym_path)
+    {
+        fonts.font_data.insert(
+            "ui_symbols".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("ui_symbols".to_owned());
+        fonts
+            .families
+            .entry(egui::FontFamily::Name("semibold".into()))
+            .or_default()
+            .push("ui_symbols".to_owned());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push("ui_symbols".to_owned());
     }
 
     ctx.set_fonts(fonts);
+}
+
+/// Loads user-selected (or `"auto"`) system sans-serif, semibold, and monospace fonts into egui.
+#[cfg(test)]
+pub fn install_fonts_with_choice(ctx: &egui::Context, sans_id: &str, mono_id: &str) {
+    let caps = crate::sys_caps::current();
+    install_fonts_with_caps(ctx, sans_id, mono_id, &caps.fonts);
 }
 
 pub fn apply_theme(ctx: &egui::Context, id: ThemeId) {
@@ -566,11 +917,7 @@ pub fn apply_theme(ctx: &egui::Context, id: ThemeId) {
 }
 
 pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
-    let scale = if font_scale.is_finite() {
-        font_scale.clamp(0.85, 1.35)
-    } else {
-        1.0
-    };
+    let scale = sanitize_font_scale(font_scale);
     let p = palette(id);
     let mut visuals = if p.is_light {
         egui::Visuals::light()
@@ -588,6 +935,7 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     visuals.extreme_bg_color = p.bg_surface;
     visuals.faint_bg_color = p.bg_panel;
     visuals.override_text_color = Some(p.text_primary);
+    visuals.weak_text_alpha = if p.is_light { 0.72 } else { 0.64 };
     visuals.hyperlink_color = p.accent;
     visuals.warn_fg_color = p.warning;
     visuals.error_fg_color = p.danger;
@@ -619,11 +967,22 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     visuals.selection.stroke = egui::Stroke::new(1.0, p.accent);
 
     // Clean Dolphin/Breeze widget states (8px controls, crisp Material 3 borders & hover/active).
-    // Note: egui checkboxes & radio buttons paint their unchecked box/circle with
-    // `widgets.inactive.bg_fill` + `bg_stroke`, whereas standard buttons use `weak_bg_fill`.
+    // Note: egui sliders paint their unfilled rail with `widgets.inactive.bg_fill`, checkboxes
+    // & radio buttons use `bg_fill` + `bg_stroke`, and standard buttons use `weak_bg_fill`.
+    // Using `surface_highest` in Daylight (and `surface_high` on dark themes) keeps unfilled
+    // slider tracks clearly visible on `m3_card_frame` (`surface_low`), dialogs, and status bars.
     let subtle_stroke = egui::Stroke::new(0.75, p.outline_variant);
     let control_stroke = egui::Stroke::new(1.25, p.outline);
-    let inactive_control_fill = p.surface_lowest;
+    let inactive_control_fill = if p.is_light {
+        p.surface_highest
+    } else {
+        p.surface_high
+    };
+    let hovered_control_fill = if p.is_light {
+        p.outline_variant
+    } else {
+        p.surface_highest
+    };
     let inactive_btn_fill = if p.is_light {
         p.surface
     } else {
@@ -642,7 +1001,7 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
     visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
 
-    visuals.widgets.hovered.bg_fill = p.surface_highest;
+    visuals.widgets.hovered.bg_fill = hovered_control_fill;
     visuals.widgets.hovered.weak_bg_fill = p.surface_highest;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, p.accent);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
@@ -740,6 +1099,26 @@ pub fn m3_card_frame(pal: &Palette) -> egui::Frame {
         .stroke(egui::Stroke::new(1.0, pal.outline_variant))
         .corner_radius(egui::CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(14, 12))
+}
+
+/// Compact, well-proportioned button (`min_size >= 22px` height, `6px` corner radius)
+/// that avoids the vertically crushed oval capsule look of `ui.small_button`.
+pub fn compact_button(label: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(label)
+        .min_size(egui::vec2(0.0, 22.0))
+        .corner_radius(egui::CornerRadius::same(6))
+}
+
+/// Renders a `compact_button` with crisp `(8.0, 3.0)` button padding and comfortable `22px` height.
+pub fn compact_button_ui(
+    ui: &mut egui::Ui,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let prev_pad = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+    let resp = ui.add(compact_button(label));
+    ui.spacing_mut().button_padding = prev_pad;
+    resp
 }
 
 /// Sleek Material 3 pill toggle switch with smooth animated circular thumb.
@@ -954,29 +1333,6 @@ pub fn paint_chip(
         text,
         egui::FontId::proportional((rect.height() * 0.54).clamp(10.5, 13.0)),
         fg,
-    );
-}
-
-/// Paint a Material 3 Floating Action Button (FAB) squircle container.
-pub fn paint_fab(painter: &egui::Painter, rect: egui::Rect, pal: &Palette, hovered: bool) {
-    let radius = (rect.height() * 0.32).clamp(10.0, 16.0);
-    let fill = if hovered {
-        pal.accent
-    } else {
-        pal.primary_container
-    };
-    let shadow_rect = rect.translate(egui::vec2(0.0, 2.0));
-    painter.rect_filled(
-        shadow_rect,
-        radius,
-        egui::Color32::from_rgba_unmultiplied(0, 0, 0, if pal.is_light { 36 } else { 90 }),
-    );
-    painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(
-        rect,
-        radius,
-        egui::Stroke::new(1.0, pal.accent),
-        egui::StrokeKind::Inside,
     );
 }
 
@@ -1425,6 +1781,157 @@ mod tests {
         let sb = semibold_font(15.0);
         assert_eq!(sb.size, 15.0);
         assert_eq!(sb.family, egui::FontFamily::Name("semibold".into()));
+    }
+
+    #[test]
+    fn dynamic_font_caps_discovery_labels_and_ttf_otf_filtering() {
+        use crate::sys_caps::DetectedFont;
+        let dir = std::env::temp_dir().join(format!(
+            "nautix-theme-font-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let reg_otf = dir.join("AcmeSans-Regular.otf");
+        let semi_otf = dir.join("AcmeSans-SemiBold.otf");
+        let mono_ttf = dir.join("AcmeMono-Regular.ttf");
+        let bad_woff2 = dir.join("SkipWeb-Regular.woff2");
+        let bad_ttc = dir.join("SkipCjk.ttc");
+        for p in [&reg_otf, &semi_otf, &mono_ttf, &bad_woff2, &bad_ttc] {
+            std::fs::write(p, b"fake-font-bytes").unwrap();
+        }
+
+        let caps = FontCaps {
+            auto_ui_family: Some("Acme Sans".to_owned()),
+            auto_ui_path: Some(reg_otf.clone()),
+            auto_mono_family: Some("Acme Mono".to_owned()),
+            auto_mono_path: Some(mono_ttf.clone()),
+            ui_fonts: vec![
+                DetectedFont {
+                    family: "SkipWeb".to_owned(),
+                    path: bad_woff2,
+                    style: "Regular".to_owned(),
+                    is_mono: false,
+                },
+                DetectedFont {
+                    family: "SkipCjk".to_owned(),
+                    path: bad_ttc,
+                    style: "Regular".to_owned(),
+                    is_mono: false,
+                },
+                DetectedFont {
+                    family: "Acme Sans".to_owned(),
+                    path: reg_otf.clone(),
+                    style: "Regular".to_owned(),
+                    is_mono: false,
+                },
+            ],
+            mono_fonts: vec![DetectedFont {
+                family: "Acme Mono".to_owned(),
+                path: mono_ttf.clone(),
+                style: "Regular".to_owned(),
+                is_mono: true,
+            }],
+        };
+
+        let (sans, mono) = discover_system_fonts_from_caps(&caps);
+        assert_eq!(sans.len(), 1);
+        assert_eq!(sans[0].id, "acme-sans");
+        assert_eq!(sans[0].label, "Acme Sans");
+        assert_eq!(sans[0].path, reg_otf);
+        assert_eq!(sans[0].bold_path.as_deref(), Some(semi_otf.as_path()));
+
+        assert_eq!(mono.len(), 1);
+        assert_eq!(mono[0].id, "acme-mono");
+        assert_eq!(mono[0].label, "Acme Mono");
+        assert_eq!(mono[0].path, mono_ttf);
+
+        assert_eq!(auto_ui_font_label(&caps), "Auto (Acme Sans)");
+        assert_eq!(auto_mono_font_label(&caps), "Auto (Acme Mono)");
+        assert_eq!(
+            resolve_font_display_label("auto", &sans, "Auto (Acme Sans)"),
+            "Auto (Acme Sans)"
+        );
+        assert_eq!(
+            resolve_font_display_label("acme-sans", &sans, "Auto (Acme Sans)"),
+            "Acme Sans"
+        );
+        assert_eq!(
+            resolve_font_display_label("Acme Sans", &sans, "Auto (Acme Sans)"),
+            "Acme Sans"
+        );
+
+        let ctx = egui::Context::default();
+        install_fonts_with_caps(&ctx, "auto", "acme-mono", &caps);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daylight_slider_track_disabled_fg_scaled_fonts_and_compact_button() {
+        let ctx = egui::Context::default();
+
+        // 1. Daylight unfilled slider rail must contrast cleanly against m3_card_frame (`surface_low`).
+        apply_theme(&ctx, ThemeId::Daylight);
+        let light_pal = palette(ThemeId::Daylight);
+        let light_style = ctx.style_of(egui::Theme::Light);
+        let rail_fill = light_style.visuals.widgets.inactive.bg_fill;
+        assert_ne!(
+            rail_fill, light_pal.surface_lowest,
+            "Daylight slider rail must not be pure white on light cards"
+        );
+        assert_eq!(rail_fill, light_pal.surface_highest);
+        assert!(
+            relative_luminance(light_pal.surface_low) - relative_luminance(rail_fill) >= 0.12,
+            "Daylight slider rail must stand out clearly on m3_card_frame"
+        );
+
+        // 2. Disabled foreground color meets WCAG 2.1 non-text UI contrast (>= 3.0:1) on all themes.
+        // Note: egui::Color32 stores premultiplied RGBA, so Porter-Duff source-over is `fg + bg * (1 - a)`.
+        for tid in [
+            ThemeId::Obsidian,
+            ThemeId::Midnight,
+            ThemeId::Forest,
+            ThemeId::Daylight,
+        ] {
+            let pal = palette(tid);
+            let fg = disabled_fg(&pal);
+            let inv_a = 1.0 - f32::from(fg.a()) / 255.0;
+            let blended = egui::Color32::from_rgb(
+                (f32::from(fg.r()) + f32::from(pal.surface_low.r()) * inv_a).round() as u8,
+                (f32::from(fg.g()) + f32::from(pal.surface_low.g()) * inv_a).round() as u8,
+                (f32::from(fg.b()) + f32::from(pal.surface_low.b()) * inv_a).round() as u8,
+            );
+            let cr = contrast_ratio(blended, pal.surface_low);
+            assert!(
+                cr >= 3.0,
+                "{tid:?} disabled_fg contrast on surface_low too low: {cr:.2}"
+            );
+        }
+
+        // 3. Scaled font helpers clamp and sanitize identically to apply_theme_scaled.
+        assert!((scaled_font(14.0, 1.25).size - 17.5).abs() < 0.01);
+        assert!((scaled_mono(12.0, 0.5).size - 12.0 * 0.85).abs() < 0.01);
+        assert!((scaled_semibold(13.0, 2.0).size - 13.0 * 1.35).abs() < 0.01);
+        assert!((scaled_font(14.0, f32::NAN).size - 14.0).abs() < 0.01);
+        assert_eq!(
+            scaled_semibold(13.0, 1.0).family,
+            egui::FontFamily::Name("semibold".into())
+        );
+
+        // 4. Compact button helper renders at >= 22px vertical height and restores button_padding.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let before_pad = ui.spacing().button_padding;
+            let resp = compact_button_ui(ui, "Copy");
+            assert!(
+                resp.rect.height() >= 22.0,
+                "compact_button_ui height should be >= 22.0, got {}",
+                resp.rect.height()
+            );
+            assert_eq!(ui.spacing().button_padding, before_pad);
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

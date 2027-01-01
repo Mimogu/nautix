@@ -1,6 +1,6 @@
-# Packaging & Cross-Platform Guide for `rust-fm`
+# Packaging & Cross-Platform Guide for `nautix` (Nautix)
 
-This document covers build/runtime dependencies, Arch Linux AUR packaging (`PKGBUILD` + `.desktop`), and a complete module-by-module Windows portability audit based on the current `rust-fm` codebase.
+This document covers build/runtime dependencies, Arch Linux AUR packaging (`PKGBUILD` + `.desktop` + `.svg`), and a complete module-by-module Windows portability audit based on the current Nautix codebase.
 
 ---
 
@@ -21,7 +21,7 @@ This document covers build/runtime dependencies, Arch Linux AUR packaging (`PKGB
 | UDisks2 | `udisks2` | Removable drive detection, mount, unmount, and safe power-off (`src/drives.rs`) |
 
 ### Optional Runtime Tools (Graceful Degradation)
-`rust-fm` never crashes if an optional CLI tool is absent; each feature falls back cleanly or disables only that capability:
+Nautix dynamically detects installed Linux CLI and GUI tools at startup (`src/sys_caps.rs`) and never crashes if an optional tool is absent; each feature falls back cleanly or disables only that capability:
 
 | Tool / Binary | Arch Package | Feature & Module |
 | :--- | :--- | :--- |
@@ -46,12 +46,12 @@ This document covers build/runtime dependencies, Arch Linux AUR packaging (`PKGB
 ### `PKGBUILD` Template (AUR)
 ```bash
 # Maintainer: Your Name <you@example.com>
-pkgname=rust-fm
+pkgname=nautix
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Lightweight native Linux GUI file manager written in Rust with egui/eframe"
+pkgdesc="Nautix — lightweight native Linux GUI file manager written in Rust with egui/eframe"
 arch=('x86_64' 'aarch64')
-url="https://github.com/YOUR_USERNAME/rust-fm"
+url="https://github.com/YOUR_USERNAME/nautix"
 license=('MIT')
 depends=(
   'gcc-libs'
@@ -108,26 +108,28 @@ package() {
   cd "${srcdir}/${pkgname}-${pkgver}"
   install -Dm755 "target/release/${pkgname}" "${pkgdir}/usr/bin/${pkgname}"
   install -Dm644 "assets/${pkgname}.desktop" "${pkgdir}/usr/share/applications/${pkgname}.desktop"
+  install -Dm644 "assets/${pkgname}.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/${pkgname}.svg"
   if [[ -f LICENSE ]]; then
     install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   fi
 }
 ```
 
-### Desktop Entry Spec (`assets/rust-fm.desktop`)
+### Desktop Entry Spec (`assets/nautix.desktop`)
 ```ini
 [Desktop Entry]
 Type=Application
-Name=Rust FM
+Name=Nautix
 GenericName=File Manager
-Comment=Lightweight native GUI file manager written in Rust
-Exec=rust-fm %F
-Icon=system-file-manager
+Comment=Fast native Rust file manager for Linux
+Exec=nautix %U
+TryExec=nautix
+Icon=nautix
 Terminal=false
 Categories=System;FileTools;FileManager;
 MimeType=inode/directory;
 StartupNotify=true
-StartupWMClass=rust-fm
+StartupWMClass=nautix
 ```
 
 ---
@@ -181,7 +183,7 @@ arboard = "3"
 | **`src/cmd_drawer.rs`** | `std::os::unix::process::CommandExt` (`setsid`/process group), `libc::kill(-pgid, SIGKILL)`, `sh -c` | Spawn via `cmd.exe /C` (or `pwsh.exe -Command`) attached to a Win32 **Job Object** (`CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `AssignProcessToJobObject`) so `cancel()` and `Drop` cleanly terminate the entire child process tree. |
 | **`src/custom_actions.rs`** | `sh -c` with POSIX single-quote escaping (`shell_quote`) | Under `#[cfg(windows)]`, execute via `cmd.exe /C` or `powershell.exe -NoProfile -Command` with Windows argument quoting (`"` escaping) and provide Windows-appropriate starter defaults. |
 | **`src/remote.rs`** | `libc::geteuid()`, `/run/user/<uid>/gvfs`, `gio mount` | Support UNC paths (`\\server\share`) and mapped network drives via `WNetAddConnection2W` / `WNetCancelConnection2W` (or `net use`). |
-| **`src/thumbs.rs`** | `std::os::unix::fs::{OpenOptionsExt, PermissionsExt}` (0600/0700 cache permissions), `~/.cache/thumbnails/large`, `ffmpegthumbnailer`/`rsvg-convert`/`pdftoppm` | Use `dirs::cache_dir().join("rust-fm").join("thumbnails")` without Unix `mode()` flags; keep pure-Rust `image` decoding for images and optional PATH lookup for `ffmpeg`/`pdftoppm`. |
+| **`src/thumbs.rs`** | `std::os::unix::fs::{OpenOptionsExt, PermissionsExt}` (0600/0700 cache permissions), `~/.cache/thumbnails/large`, `~/.cache/nautix/folder-thumbs`, `ffmpegthumbnailer`/`rsvg-convert`/`pdftoppm` | Use `dirs::cache_dir().join("nautix").join("thumbnails")` without Unix `mode()` flags; keep pure-Rust `image` decoding for images and optional PATH lookup for `ffmpeg`/`pdftoppm`. |
 | **`src/trash_ops.rs`** | FreeDesktop `$XDG_DATA_HOME/Trash` (`~/.local/share/Trash/info` & `files`) parsing | On Windows, `trash::os_limited::list()` / `restore_all()` / `purge_all()` from the `trash` crate already abstracts the Windows Recycle Bin (`IShellItem` / `SHFileOperationW`). |
 | **`src/transfer.rs`** | `std::os::unix::fs::symlink` | Gate with `#[cfg(windows)]` calling `std::os::windows::fs::symlink_dir` / `symlink_file` (falling back to regular copy if Developer Mode / symlink privilege is absent). |
 | **`src/watcher.rs`** | `std::os::unix::fs::MetadataExt` (inode/dev/ctime change fingerprint) | Use portable `metadata.len()` + `metadata.modified()` (+ `creation_time()` via `std::os::windows::fs::MetadataExt`) alongside `notify-debouncer-mini` (which natively uses `ReadDirectoryChangesW` on Windows). |

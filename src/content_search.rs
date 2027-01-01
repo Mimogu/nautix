@@ -547,7 +547,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-search-test-{tag}-{}-{nanos}",
+            "nautix-search-test-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("failed to create temp dir");

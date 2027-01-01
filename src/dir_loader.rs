@@ -82,7 +82,7 @@ impl DirLoaderWorker {
         let local_tx = tx.clone();
         let local_ctx = repaint_ctx.clone();
         let _ = thread::Builder::new()
-            .name("rust-fm-dir-loader-local".to_string())
+            .name("nautix-dir-loader-local".to_string())
             .spawn(move || {
                 dir_loader_loop(local_q, local_gen, local_tx, local_ctx);
             });
@@ -90,7 +90,7 @@ impl DirLoaderWorker {
         let gvfs_q = Arc::clone(&gvfs_queue);
         let gvfs_gen = Arc::clone(&latest_gen);
         let _ = thread::Builder::new()
-            .name("rust-fm-dir-loader-gvfs".to_string())
+            .name("nautix-dir-loader-gvfs".to_string())
             .spawn(move || {
                 dir_loader_loop(gvfs_q, gvfs_gen, tx, repaint_ctx);
             });
@@ -574,7 +574,7 @@ impl SearchWorker {
         let worker_queue = Arc::clone(&queue);
 
         let _ = thread::Builder::new()
-            .name("rust-fm-search".to_string())
+            .name("nautix-search".to_string())
             .spawn(move || {
                 search_worker_loop(worker_queue, tx, repaint_ctx);
             });
@@ -764,7 +764,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("rust_fm_{prefix}_{nanos}"));
+        let dir = std::env::temp_dir().join(format!("nautix_{prefix}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -879,7 +879,7 @@ mod tests {
         let dir = unique_temp_dir("search_worker");
         let sub = dir.join("nested");
         fs::create_dir_all(&sub).unwrap();
-        fs::write(sub.join("alpha_notes.txt"), "hello rust-fm async search\nsecond line\n").unwrap();
+        fs::write(sub.join("alpha_notes.txt"), "hello nautix async search\nsecond line\n").unwrap();
         fs::write(dir.join("beta.rs"), "fn main() { /* needle_token */ }\n").unwrap();
 
         let worker = SearchWorker::spawn(egui::Context::default());

@@ -15,18 +15,30 @@ pub struct CustomAction {
     pub on_files: bool,
 }
 
-/// Default config file path: `~/.config/rust-fm/actions.ini`.
+/// Default config file path: `~/.config/nautix/actions.ini`.
 pub fn default_actions_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("rust-fm").join("actions.ini"))
+    crate::fs_ops::app_config_dir().map(|dir| dir.join("actions.ini"))
 }
 
-/// Starter custom actions provided when `actions.ini` does not exist yet.
-pub fn default_starter_actions() -> Vec<CustomAction> {
+/// Starter custom actions adapted to the currently detected `SystemCapabilities`
+/// (selecting detected clipboard tool `wl-copy`/`xclip`/`xsel` and available editor).
+pub fn default_starter_actions_for(caps: &crate::sys_caps::SystemCapabilities) -> Vec<CustomAction> {
+    let editor_cmd = ["code", "codium", "zed", "kate", "gedit", "geany"]
+        .into_iter()
+        .find(|bin| caps.has_bin(bin))
+        .map(|bin| format!("{bin} %F || xdg-open %f"))
+        .unwrap_or_else(|| "code %F || xdg-open %f".to_owned());
+
+    let clip_stage = match caps.tools.preferred_clipboard_copy_cmd(caps.is_wayland) {
+        Some(cmd) => cmd.to_owned(),
+        None => "(wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null || xsel --clipboard --input 2>/dev/null)".to_owned(),
+    };
+
     vec![
         CustomAction {
             id: "open-in-editor".to_string(),
             name: "Open in Code / Editor".to_string(),
-            command: "code %F || xdg-open %f".to_string(),
+            command: editor_cmd,
             pattern: "*".to_string(),
             on_dirs: true,
             on_files: true,
@@ -34,7 +46,7 @@ pub fn default_starter_actions() -> Vec<CustomAction> {
         CustomAction {
             id: "copy-sha256".to_string(),
             name: "Copy SHA-256 to Clipboard".to_string(),
-            command: "sha256sum -- %f | sed 's/^\\\\//' | awk '{print $1}' | (wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null || xsel --clipboard --input 2>/dev/null)".to_string(),
+            command: format!("sha256sum -- %f | sed 's/^\\\\//' | awk '{{print $1}}' | {clip_stage}"),
             pattern: "*".to_string(),
             on_dirs: false,
             on_files: true,
@@ -49,6 +61,11 @@ pub fn default_starter_actions() -> Vec<CustomAction> {
             on_files: true,
         },
     ]
+}
+
+/// Starter custom actions provided when `actions.ini` does not exist yet.
+pub fn default_starter_actions() -> Vec<CustomAction> {
+    default_starter_actions_for(&crate::sys_caps::current())
 }
 
 /// Load custom actions from an INI file, returning `default_starter_actions()` if the file does not exist.
@@ -179,7 +196,7 @@ fn parse_actions_ini(content: &str) -> Vec<CustomAction> {
 
 fn serialize_actions_ini(actions: &[CustomAction]) -> String {
     let mut out = String::from(
-        "# rust-fm custom context-menu actions\n\
+        "# nautix custom context-menu actions\n\
          # Placeholders: %f (first path), %F (all paths), %n (first filename), %d (current dir)\n\n",
     );
 
@@ -455,7 +472,7 @@ pub(crate) fn format_many_literals_for_ctx(vals: &[String], ctx: Option<ShellFra
     }
 }
 
-/// Format a safe shell variable reference (e.g. `_RUST_FM_F`) for the current POSIX context.
+/// Format a safe shell variable reference (e.g. `_NAUTIX_F`) for the current POSIX context.
 /// Because the untrusted path lives in an env var / positional arg rather than the script text,
 /// shell metacharacters (`$(...)`, backticks, `$VAR`, quotes, newlines, non-UTF-8 bytes) can
 /// NEVER be parsed or executed by `sh`.
@@ -831,20 +848,20 @@ fn build_action_sh_command(command: &str, current_dir: &Path, selected: &[PathBu
     let mut envs: Vec<(String, OsString)> = Vec::new();
 
     if let Some(first) = selected.first() {
-        envs.push(("_RUST_FM_F".to_owned(), first.as_os_str().to_os_string()));
+        envs.push(("_NAUTIX_F".to_owned(), first.as_os_str().to_os_string()));
         let first_name = first
             .file_name()
             .unwrap_or_else(|| first.as_os_str())
             .to_os_string();
-        envs.push(("_RUST_FM_N".to_owned(), first_name));
+        envs.push(("_NAUTIX_N".to_owned(), first_name));
     }
     envs.push((
-        "_RUST_FM_D".to_owned(),
+        "_NAUTIX_D".to_owned(),
         current_dir.as_os_str().to_os_string(),
     ));
 
     for (idx, path) in selected.iter().enumerate() {
-        let var = format!("_RUST_FM_N_{idx}");
+        let var = format!("_NAUTIX_N_{idx}");
         let name = path
             .file_name()
             .unwrap_or_else(|| path.as_os_str())
@@ -858,7 +875,7 @@ fn build_action_sh_command(command: &str, current_dir: &Path, selected: &[PathBu
         match code {
             'f' => {
                 if has_first {
-                    format_var_ref_for_ctx("_RUST_FM_F", ctx)
+                    format_var_ref_for_ctx("_NAUTIX_F", ctx)
                 } else {
                     String::new()
                 }
@@ -872,13 +889,13 @@ fn build_action_sh_command(command: &str, current_dir: &Path, selected: &[PathBu
             }
             'n' => {
                 if has_first {
-                    format_var_ref_for_ctx("_RUST_FM_N", ctx)
+                    format_var_ref_for_ctx("_NAUTIX_N", ctx)
                 } else {
                     String::new()
                 }
             }
             'N' => format_many_var_refs_for_ctx(&name_vars, false, ctx),
-            'd' => format_var_ref_for_ctx("_RUST_FM_D", ctx),
+            'd' => format_var_ref_for_ctx("_NAUTIX_D", ctx),
             _ => String::new(),
         }
     });
@@ -886,7 +903,7 @@ fn build_action_sh_command(command: &str, current_dir: &Path, selected: &[PathBu
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(&script)
-        .arg("rust-fm-action")
+        .arg("nautix-action")
         .args(selected)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -924,6 +941,368 @@ pub fn expand_and_run_action(
     Ok(expanded_preview)
 }
 
+fn is_shell_builtin(word: &str) -> bool {
+    matches!(
+        word,
+        "cd" | "echo"
+            | "printf"
+            | "test"
+            | "["
+            | "[["
+            | "true"
+            | "false"
+            | "export"
+            | "unset"
+            | "set"
+            | "read"
+            | "exit"
+            | "return"
+            | "shift"
+            | "eval"
+            | "exec"
+            | "command"
+            | "builtin"
+            | "type"
+            | "pwd"
+            | "umask"
+            | "wait"
+            | "kill"
+            | "trap"
+            | "local"
+            | ":"
+            | "."
+            | "source"
+            | "if"
+            | "then"
+            | "else"
+            | "elif"
+            | "fi"
+            | "for"
+            | "in"
+            | "do"
+            | "done"
+            | "while"
+            | "until"
+            | "case"
+            | "esac"
+            | "{"
+            | "}"
+            | "!"
+    )
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((lhs, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = lhs.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn split_shell_top_level(input: &str, sep: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth = 0usize;
+
+    while i < input.len() {
+        let rest = &input[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            current.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '\\' {
+            current.push(ch);
+            i += ch.len_utf8();
+            if let Some(next_ch) = input[i..].chars().next() {
+                current.push(next_ch);
+                i += next_ch.len_utf8();
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            }
+            current.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                current.push('\'');
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                current.push('"');
+                i += 1;
+            }
+            '(' => {
+                paren_depth += 1;
+                current.push('(');
+                i += 1;
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                current.push(')');
+                i += 1;
+            }
+            _ if paren_depth == 0 && rest.starts_with(sep) => {
+                // Ensure `|` does not match `||` and `&` does not match `&&`.
+                if sep == "|" && rest.starts_with("||") {
+                    current.push_str("||");
+                    i += 2;
+                    continue;
+                }
+                if sep == "&" && rest.starts_with("&&") {
+                    current.push_str("&&");
+                    i += 2;
+                    continue;
+                }
+                parts.push(std::mem::take(&mut current));
+                i += sep.len();
+            }
+            _ => {
+                current.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+fn split_shell_seq(input: &str) -> Vec<String> {
+    // Split on top-level `&&`, `;`, and `\n`.
+    let mut out = Vec::new();
+    for a in split_shell_top_level(input, "&&") {
+        for b in split_shell_top_level(&a, ";") {
+            for c in split_shell_top_level(&b, "\n") {
+                let t = c.trim();
+                if !t.is_empty() {
+                    out.push(t.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn first_shell_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_tok = false;
+
+    for ch in segment.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_tok = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            has_tok = true;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+            has_tok = true;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                has_tok = true;
+            }
+            '\'' => {
+                in_single = true;
+                has_tok = true;
+            }
+            '"' => {
+                in_double = true;
+                has_tok = true;
+            }
+            c if c.is_whitespace() => {
+                if has_tok {
+                    words.push(std::mem::take(&mut current));
+                    has_tok = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_tok = true;
+            }
+        }
+    }
+    if has_tok {
+        words.push(current);
+    }
+    words
+}
+
+fn extract_primary_bin(simple_cmd: &str) -> Option<String> {
+    let words = first_shell_words(simple_cmd);
+    let mut idx = 0usize;
+    let mut skip_next = false;
+
+    while idx < words.len() {
+        let w = words[idx].as_str();
+        idx += 1;
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if w.is_empty() {
+            continue;
+        }
+        // Skip redirections like `2>/dev/null`, `>/tmp/out`, `> out`, `< in`.
+        if matches!(w, ">" | ">>" | "<" | "2>" | "2>>" | "&>" | "1>") {
+            skip_next = true;
+            continue;
+        }
+        if w.starts_with('>')
+            || w.starts_with('<')
+            || w.contains(">/dev/")
+            || w.starts_with("2>")
+            || w.starts_with("1>")
+            || w.starts_with("&>")
+        {
+            continue;
+        }
+        if is_env_assignment(w) {
+            continue;
+        }
+        // Unwrap `env [flags] [VAR=VAL ...] <cmd>` or `command`/`nohup`/`exec` wrappers.
+        if w == "env" {
+            while idx < words.len() {
+                let next = words[idx].as_str();
+                if next == "--" {
+                    idx += 1;
+                    break;
+                }
+                if next.starts_with('-') || is_env_assignment(next) {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if matches!(w, "command" | "nohup" | "exec" | "!") {
+            continue;
+        }
+        if is_shell_builtin(w) || w.starts_with('$') || w.starts_with('%') {
+            return None;
+        }
+        return Some(w.to_owned());
+    }
+    None
+}
+
+fn push_unique_missing(dst: &mut Vec<String>, items: Vec<String>) {
+    for item in items {
+        if !dst.contains(&item) {
+            dst.push(item);
+        }
+    }
+}
+
+fn check_shell_expr(
+    expr: &str,
+    caps: &crate::sys_caps::SystemCapabilities,
+) -> Result<(), Vec<String>> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    let mut missing = Vec::new();
+    for seq_part in split_shell_seq(trimmed) {
+        let or_branches = split_shell_top_level(&seq_part, "||");
+        if or_branches.is_empty() {
+            continue;
+        }
+        let mut branch_ok = false;
+        let mut branch_missing = Vec::new();
+
+        for branch in &or_branches {
+            let stages = split_shell_top_level(branch, "|");
+            let mut stage_missing = Vec::new();
+            for stage in stages {
+                let st = stage.trim();
+                if st.is_empty() {
+                    continue;
+                }
+                if st.starts_with('(') && st.ends_with(')') && st.len() >= 2 {
+                    if let Err(sub_missing) = check_shell_expr(&st[1..st.len() - 1], caps) {
+                        push_unique_missing(&mut stage_missing, sub_missing);
+                    }
+                } else if let Some(bin) = extract_primary_bin(st)
+                    && !caps.has_bin(&bin)
+                {
+                    push_unique_missing(&mut stage_missing, vec![bin]);
+                }
+            }
+            if stage_missing.is_empty() {
+                branch_ok = true;
+                break;
+            }
+            push_unique_missing(&mut branch_missing, stage_missing);
+        }
+
+        if !branch_ok {
+            push_unique_missing(&mut missing, branch_missing);
+        }
+    }
+
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
+/// Checks whether the required executables in `action.command` are installed in `caps`.
+/// Understands `||` alternatives, `|` pipelines, `&&`/`;` chains, `( ... )` subshells, and `env` prefixes.
+/// Returns `Ok(())` if runnable, or `Err(missing_bins)` listing missing executables.
+pub fn check_action_availability(
+    action: &CustomAction,
+    caps: &crate::sys_caps::SystemCapabilities,
+) -> Result<(), Vec<String>> {
+    check_shell_expr(&action.command, caps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,7 +1314,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir()
-            .join(format!("rust_fm_custom_actions_test_{nanos}"))
+            .join(format!("nautix_custom_actions_test_{nanos}"))
             .join(filename)
     }
 
@@ -1239,5 +1618,82 @@ mod tests {
                 "nasty payload failed for `{template}`"
             );
         }
+    }
+
+    #[test]
+    fn check_action_availability_handles_or_pipe_env_subshell_and_missing_bins() {
+        let mut caps = crate::sys_caps::SystemCapabilities::default();
+        for b in ["sha256sum", "sed", "awk", "xclip", "xdg-open"] {
+            caps.path_bins.insert(b.to_owned());
+        }
+        caps.tools.xclip = Some(PathBuf::from("/usr/bin/xclip"));
+
+        let make = |cmd: &str| CustomAction {
+            id: "t".into(),
+            name: "T".into(),
+            command: cmd.into(),
+            pattern: "*".into(),
+            on_dirs: true,
+            on_files: true,
+        };
+
+        // `||` passes if ANY alternative exists (`code` missing, `xdg-open` present).
+        assert_eq!(
+            check_action_availability(&make("code %F || xdg-open %f"), &caps),
+            Ok(())
+        );
+        // Pipeline with grouped `(wl-copy || xclip || xsel)` passes when `xclip` exists!
+        assert_eq!(
+            check_action_availability(
+                &make("sha256sum -- %f | sed 's/^\\\\//' | awk '{print $1}' | (wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null || xsel --clipboard --input 2>/dev/null)"),
+                &caps
+            ),
+            Ok(())
+        );
+        // `env` + variable prefix extracts true binary.
+        assert_eq!(
+            check_action_availability(&make("FOO=1 env BAR=2 xdg-open %f"), &caps),
+            Ok(())
+        );
+        assert_eq!(
+            check_action_availability(&make("FOO=1 env -i missing_tool %f"), &caps),
+            Err(vec!["missing_tool".to_owned()])
+        );
+        // Missing `ffmpeg` reported clearly.
+        assert_eq!(
+            check_action_availability(&make("ffmpeg -n -i %f out.mp4"), &caps),
+            Err(vec!["ffmpeg".to_owned()])
+        );
+        // Pipeline where one stage is missing fails.
+        assert_eq!(
+            check_action_availability(&make("sha256sum -- %f | nonexistent_pipe"), &caps),
+            Err(vec!["nonexistent_pipe".to_owned()])
+        );
+        // Starter actions adapt clipboard command to detected tool (`xclip`).
+        let starters = default_starter_actions_for(&caps);
+        let sha = starters.iter().find(|a| a.id == "copy-sha256").unwrap();
+        assert!(sha.command.contains("xclip -selection clipboard"));
+        assert_eq!(check_action_availability(sha, &caps), Ok(()));
+    }
+
+    #[test]
+    fn split_shell_top_level_preserves_utf8_characters() {
+        let cmd = "xdg-open '/home/用户/résumé — naïve.pdf' || xclip -selection clipboard";
+        let parts = split_shell_top_level(cmd, "||");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].trim(), "xdg-open '/home/用户/résumé — naïve.pdf'");
+        assert_eq!(parts[1].trim(), "xclip -selection clipboard");
+
+        let mut caps = crate::sys_caps::SystemCapabilities::default();
+        caps.path_bins.insert("xdg-open".to_owned());
+        let act = CustomAction {
+            id: "utf8".to_owned(),
+            name: "UTF-8 Action".to_owned(),
+            command: cmd.to_owned(),
+            pattern: "*".to_owned(),
+            on_dirs: true,
+            on_files: true,
+        };
+        assert_eq!(check_action_availability(&act, &caps), Ok(()));
     }
 }

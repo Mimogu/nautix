@@ -202,7 +202,9 @@ pub(crate) fn discover_volume_trash_roots_from_mounts(
 /// plus mounted per-volume `.Trash-$UID` / `.Trash/$UID` directories (skipping GVFS/virtual FS).
 pub fn discover_trash_roots() -> Vec<PathBuf> {
     let home = trash_root_dir();
-    if std::env::var_os("RUST_FM_ISOLATED_TRASH_ONLY").is_some() {
+    if std::env::var_os("NAUTIX_ISOLATED_TRASH_ONLY").is_some()
+        || std::env::var_os("RUST_FM_ISOLATED_TRASH_ONLY").is_some()
+    {
         return home.into_iter().collect();
     }
     let proc_mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
@@ -819,7 +821,7 @@ mod tests {
             .as_nanos();
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir()
-            .join(format!("rust-fm-trash-test-{label}-{nanos}-{n}"));
+            .join(format!("nautix-trash-test-{label}-{nanos}-{n}"));
         fs::create_dir_all(&p).unwrap();
         p
     }

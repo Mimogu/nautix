@@ -96,7 +96,7 @@ impl CmdRunner {
         let shutdown_ref = Arc::clone(&shutdown);
 
         let handle = thread::Builder::new()
-            .name("rust-fm-cmd-drawer".to_owned())
+            .name("nautix-cmd-drawer".to_owned())
             .spawn(move || {
                 while let Ok(mut job) = cmd_rx.recv() {
                     while let Ok(newer) = cmd_rx.try_recv() {
@@ -716,7 +716,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-cmd-test-{tag}-{}-{nanos}",
+            "nautix-cmd-test-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("failed to create temp dir");

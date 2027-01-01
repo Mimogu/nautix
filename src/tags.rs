@@ -112,7 +112,7 @@ pub struct TagStore {
 
 impl TagStore {
     pub fn default_tags_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|dir| dir.join("rust-fm").join("tags.ini"))
+        crate::fs_ops::app_config_dir().map(|dir| dir.join("tags.ini"))
     }
 
     #[cfg(test)]
@@ -301,7 +301,7 @@ impl TagStore {
             .collect();
         file_rows.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut out = String::from("# rust-fm custom tags\n[colors]\n");
+        let mut out = String::from("# nautix custom tags\n[colors]\n");
         for (k, v) in color_rows {
             out.push_str(&k);
             out.push('=');
@@ -756,7 +756,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir()
-            .join(format!("rust_fm_tags_test_{nanos}"))
+            .join(format!("nautix_tags_test_{nanos}"))
             .join(filename)
     }
 
@@ -968,7 +968,7 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             use std::os::unix::fs::PermissionsExt;
             let perm_path = base.join("unreadable_tags.ini");
-            let orig = b"# rust-fm custom tags\n[files]\n/tmp/keep.txt=Urgent\n";
+            let orig = b"# nautix custom tags\n[files]\n/tmp/keep.txt=Urgent\n";
             fs::write(&perm_path, orig).unwrap();
             fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o000)).unwrap();
 

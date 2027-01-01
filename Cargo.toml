@@ -1,8 +1,8 @@
 [package]
-name = "rust-fm"
+name = "nautix"
 version = "0.1.0"
 edition = "2024"
-description = "Lightweight native Linux GUI file manager written in Rust with egui/eframe"
+description = "Nautix — fast native Linux GUI file manager written in Rust with egui/eframe"
 
 [dependencies]
 eframe = "0.38"

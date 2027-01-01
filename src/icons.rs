@@ -86,6 +86,7 @@ pub enum UiIcon {
     Duplicate,
     InvertSelection,
     Filter,
+    Hidden,
     Lock,
     Star,
     StarFilled,
@@ -970,48 +971,73 @@ fn paint_symlink_overlay(painter: &egui::Painter, rect: egui::Rect, pal: &Palett
     );
 }
 
-/// Paint a crisp Material-style rounded monochrome UI icon (1.75px stroke) for toolbars & sidebar.
+/// Snaps an orthogonal coordinate to the nearest half-pixel (or integer pixel for >=1.8px strokes)
+/// so horizontal/vertical stems render crisply without subpixel blur on 1x and HiDPI screens.
+fn snap_coord(v: f32, stroke_w: f32) -> f32 {
+    if stroke_w >= 1.75 {
+        v.round()
+    } else {
+        v.floor() + 0.5
+    }
+}
+
+/// Paint a crisp Material-style rounded monochrome UI icon for toolbars & sidebar,
+/// with pixel-aligned orthogonal strokes and balanced optical weight across themes.
 pub fn paint_ui_icon(
     painter: &egui::Painter,
     rect: egui::Rect,
     icon: UiIcon,
     color: egui::Color32,
 ) {
-    let r = rect.shrink(2.0);
-    let stroke = egui::Stroke::new(1.75, color);
-    let thin_stroke = egui::Stroke::new(1.4, color);
+    let raw_r = rect.shrink((rect.width().min(rect.height()) * 0.125).clamp(1.5, 2.2));
+    let r = if raw_r.width() >= 6.0 && raw_r.height() >= 6.0 {
+        let min_x = raw_r.min.x.round();
+        let min_y = raw_r.min.y.round();
+        let max_x = raw_r.max.x.round().max(min_x + 4.0);
+        let max_y = raw_r.max.y.round().max(min_y + 4.0);
+        egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y))
+    } else {
+        raw_r
+    };
+    let dim = r.width().min(r.height());
+    let stroke_w = (dim * 0.145).clamp(1.45, 1.85);
+    let thin_w = (stroke_w * 0.80).clamp(1.2, 1.45);
+    let stroke = egui::Stroke::new(stroke_w, color);
+    let thin_stroke = egui::Stroke::new(thin_w, color);
     let c = r.center();
+    let cx = snap_coord(c.x, stroke_w);
+    let cy = snap_coord(c.y, stroke_w);
     let rad_box = (r.height() * 0.18).clamp(2.0, 4.0);
 
     match icon {
         UiIcon::Back => {
-            painter.line_segment([egui::pos2(r.max.x, c.y), egui::pos2(r.min.x, c.y)], stroke);
+            painter.line_segment([egui::pos2(r.max.x, cy), egui::pos2(r.min.x, cy)], stroke);
             painter.add(egui::Shape::line(
                 vec![
                     egui::pos2(r.min.x + r.width() * 0.42, r.min.y + r.height() * 0.18),
-                    egui::pos2(r.min.x, c.y),
+                    egui::pos2(r.min.x, cy),
                     egui::pos2(r.min.x + r.width() * 0.42, r.max.y - r.height() * 0.18),
                 ],
                 stroke,
             ));
         }
         UiIcon::Forward => {
-            painter.line_segment([egui::pos2(r.min.x, c.y), egui::pos2(r.max.x, c.y)], stroke);
+            painter.line_segment([egui::pos2(r.min.x, cy), egui::pos2(r.max.x, cy)], stroke);
             painter.add(egui::Shape::line(
                 vec![
                     egui::pos2(r.max.x - r.width() * 0.42, r.min.y + r.height() * 0.18),
-                    egui::pos2(r.max.x, c.y),
+                    egui::pos2(r.max.x, cy),
                     egui::pos2(r.max.x - r.width() * 0.42, r.max.y - r.height() * 0.18),
                 ],
                 stroke,
             ));
         }
         UiIcon::Up => {
-            painter.line_segment([egui::pos2(c.x, r.max.y), egui::pos2(c.x, r.min.y)], stroke);
+            painter.line_segment([egui::pos2(cx, r.max.y), egui::pos2(cx, r.min.y)], stroke);
             painter.add(egui::Shape::line(
                 vec![
                     egui::pos2(r.min.x + r.width() * 0.18, r.min.y + r.height() * 0.42),
-                    egui::pos2(c.x, r.min.y),
+                    egui::pos2(cx, r.min.y),
                     egui::pos2(r.max.x - r.width() * 0.18, r.min.y + r.height() * 0.42),
                 ],
                 stroke,
@@ -1031,7 +1057,7 @@ pub fn paint_ui_icon(
         }
         UiIcon::Sidebar => {
             painter.rect_stroke(r, rad_box, stroke, egui::StrokeKind::Inside);
-            let split_x = r.min.x + r.width() * 0.36;
+            let split_x = snap_coord(r.min.x + r.width() * 0.36, stroke_w);
             painter.line_segment(
                 [egui::pos2(split_x, r.min.y), egui::pos2(split_x, r.max.y)],
                 stroke,
@@ -1039,17 +1065,17 @@ pub fn paint_ui_icon(
         }
         UiIcon::Split => {
             painter.rect_stroke(r, rad_box, stroke, egui::StrokeKind::Inside);
-            painter.line_segment([egui::pos2(c.x, r.min.y), egui::pos2(c.x, r.max.y)], stroke);
+            painter.line_segment([egui::pos2(cx, r.min.y), egui::pos2(cx, r.max.y)], stroke);
         }
         UiIcon::List => {
             for frac in [0.22, 0.50, 0.78] {
-                let y = r.min.y + r.height() * frac;
+                let y = snap_coord(r.min.y + r.height() * frac, stroke_w);
                 painter.line_segment([egui::pos2(r.min.x, y), egui::pos2(r.max.x, y)], stroke);
             }
         }
         UiIcon::Grid => {
-            let half_w = r.width() * 0.42;
-            let half_h = r.height() * 0.42;
+            let half_w = (r.width() * 0.42).round().max(2.0);
+            let half_h = (r.height() * 0.42).round().max(2.0);
             for dx in [0.0, r.width() - half_w] {
                 for dy in [0.0, r.height() - half_h] {
                     let cell = egui::Rect::from_min_size(
@@ -1064,7 +1090,7 @@ pub fn paint_ui_icon(
             let col_w = r.width() * 0.42;
             for col_x in [r.min.x, r.max.x - col_w] {
                 for frac in [0.20, 0.50, 0.80] {
-                    let y = r.min.y + r.height() * frac;
+                    let y = snap_coord(r.min.y + r.height() * frac, stroke_w);
                     painter.line_segment(
                         [egui::pos2(col_x, y), egui::pos2(col_x + col_w, y)],
                         stroke,
@@ -1494,12 +1520,12 @@ pub fn paint_ui_icon(
             }
         }
         UiIcon::ChevronDown => {
-            // Crisp downward Material chevron
+            // Crisp optically centered downward Material chevron
             painter.add(egui::Shape::line(
                 vec![
-                    egui::pos2(r.min.x + r.width() * 0.16, c.y - r.height() * 0.14),
-                    egui::pos2(c.x, c.y + r.height() * 0.20),
-                    egui::pos2(r.max.x - r.width() * 0.16, c.y - r.height() * 0.14),
+                    egui::pos2(r.min.x + r.width() * 0.16, c.y - r.height() * 0.16),
+                    egui::pos2(cx, c.y + r.height() * 0.18),
+                    egui::pos2(r.max.x - r.width() * 0.16, c.y - r.height() * 0.16),
                 ],
                 stroke,
             ));
@@ -2177,6 +2203,57 @@ pub fn paint_ui_icon(
             ];
             painter.add(egui::Shape::line(pts, stroke));
         }
+        UiIcon::Hidden => {
+            // Clean vector eye-with-slash (EyeOff / visibility_off) for Hidden Files toggles
+            let w = r.width();
+            let h = r.height() * 0.34;
+            // Upper-left stub before slash
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x, c.y),
+                    egui::pos2(r.min.x + w * 0.16, c.y - h * 0.58),
+                ],
+                stroke,
+            ));
+            // Upper-right almond arc after slash
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x + w * 0.36, c.y - h * 0.94),
+                    egui::pos2(c.x, c.y - h),
+                    egui::pos2(r.max.x - w * 0.24, c.y - h * 0.85),
+                    egui::pos2(r.max.x, c.y),
+                ],
+                stroke,
+            ));
+            // Lower-left almond arc before slash
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x, c.y),
+                    egui::pos2(r.min.x + w * 0.24, c.y + h * 0.85),
+                    egui::pos2(c.x, c.y + h),
+                    egui::pos2(r.max.x - w * 0.36, c.y + h * 0.94),
+                ],
+                stroke,
+            ));
+            // Lower-right stub after slash
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.max.x - w * 0.16, c.y + h * 0.58),
+                    egui::pos2(r.max.x, c.y),
+                ],
+                stroke,
+            ));
+            // Subtle iris ring in the center
+            painter.circle_stroke(c, (r.height() * 0.15).max(1.5), thin_stroke);
+            // Crisp top-left to bottom-right diagonal slash
+            painter.line_segment(
+                [
+                    egui::pos2(r.min.x + w * 0.10, r.min.y + r.height() * 0.10),
+                    egui::pos2(r.max.x - w * 0.10, r.max.y - r.height() * 0.10),
+                ],
+                stroke,
+            );
+        }
         UiIcon::Lock => {
             // Rounded padlock body with semicircular shackle arch and keyhole dot
             let body = egui::Rect::from_min_max(
@@ -2292,22 +2369,22 @@ pub fn paint_ui_icon(
             ));
         }
         UiIcon::ChevronLeft => {
-            // Crisp leftward Material chevron (replaces raw '◀')
+            // Crisp optically centered leftward Material chevron (replaces raw '◀')
             painter.add(egui::Shape::line(
                 vec![
                     egui::pos2(c.x + r.width() * 0.16, r.min.y + r.height() * 0.14),
-                    egui::pos2(c.x - r.width() * 0.20, c.y),
+                    egui::pos2(c.x - r.width() * 0.18, cy),
                     egui::pos2(c.x + r.width() * 0.16, r.max.y - r.height() * 0.14),
                 ],
                 stroke,
             ));
         }
         UiIcon::ChevronRight => {
-            // Crisp rightward Material chevron (replaces raw '▶' and '›')
+            // Crisp optically centered rightward Material chevron (replaces raw '▶' and '›')
             painter.add(egui::Shape::line(
                 vec![
                     egui::pos2(c.x - r.width() * 0.16, r.min.y + r.height() * 0.14),
-                    egui::pos2(c.x + r.width() * 0.20, c.y),
+                    egui::pos2(c.x + r.width() * 0.18, cy),
                     egui::pos2(c.x - r.width() * 0.16, r.max.y - r.height() * 0.14),
                 ],
                 stroke,
@@ -2327,31 +2404,31 @@ pub fn paint_ui_icon(
             ));
         }
         UiIcon::Plus => {
-            // Crisp centered vector '+' (replaces raw '+' text glyph)
+            // Crisp pixel-aligned centered vector '+' (replaces raw '+' text glyph)
             let arm = (r.width().min(r.height()) * 0.38).max(2.5);
             painter.line_segment(
-                [egui::pos2(c.x - arm, c.y), egui::pos2(c.x + arm, c.y)],
+                [egui::pos2(cx - arm, cy), egui::pos2(cx + arm, cy)],
                 stroke,
             );
             painter.line_segment(
-                [egui::pos2(c.x, c.y - arm), egui::pos2(c.x, c.y + arm)],
+                [egui::pos2(cx, cy - arm), egui::pos2(cx, cy + arm)],
                 stroke,
             );
         }
         UiIcon::Minus => {
-            // Crisp centered vector '−' (replaces raw Unicode '−' text glyph)
+            // Crisp pixel-aligned centered vector '−' (replaces raw Unicode '−' text glyph)
             let arm = (r.width().min(r.height()) * 0.38).max(2.5);
             painter.line_segment(
-                [egui::pos2(c.x - arm, c.y), egui::pos2(c.x + arm, c.y)],
+                [egui::pos2(cx - arm, cy), egui::pos2(cx + arm, cy)],
                 stroke,
             );
         }
         UiIcon::FolderTree => {
-            // Hierarchical tree: vertical trunk + 3 indented branches with folder squares
-            let trunk_x = r.min.x + r.width() * 0.20;
-            let y0 = r.min.y + r.height() * 0.16;
-            let y1 = r.min.y + r.height() * 0.50;
-            let y2 = r.min.y + r.height() * 0.82;
+            // Hierarchical tree: pixel-aligned trunk + 3 indented branches with folder squares
+            let trunk_x = snap_coord(r.min.x + r.width() * 0.20, thin_w);
+            let y0 = snap_coord(r.min.y + r.height() * 0.18, thin_w);
+            let y1 = snap_coord(r.min.y + r.height() * 0.50, thin_w);
+            let y2 = snap_coord(r.min.y + r.height() * 0.82, thin_w);
             painter.line_segment([egui::pos2(trunk_x, y0), egui::pos2(trunk_x, y2)], thin_stroke);
             for (y, x_end) in [
                 (y0, r.min.x + r.width() * 0.36),
@@ -2360,10 +2437,10 @@ pub fn paint_ui_icon(
             ] {
                 painter.line_segment([egui::pos2(trunk_x, y), egui::pos2(x_end, y)], thin_stroke);
                 let box_r = egui::Rect::from_min_max(
-                    egui::pos2(x_end + 1.2, y - r.height() * 0.10),
-                    egui::pos2(r.max.x - 0.5, y + r.height() * 0.10),
+                    egui::pos2(x_end + 1.2, y - r.height() * 0.11),
+                    egui::pos2(r.max.x - 0.5, y + r.height() * 0.11),
                 );
-                painter.rect_stroke(box_r, 1.5, thin_stroke, egui::StrokeKind::Inside);
+                painter.rect_stroke(box_r, 1.5, stroke, egui::StrokeKind::Inside);
             }
         }
         UiIcon::StarOutline => {
@@ -2376,14 +2453,14 @@ pub fn paint_ui_icon(
                 let rad = if idx % 2 == 0 { outer_r } else { inner_r };
                 pts.push(egui::pos2(c.x + rad * angle.cos(), c.y + rad * angle.sin()));
             }
-            painter.add(egui::Shape::line(pts, thin_stroke));
+            painter.add(egui::Shape::line(pts, stroke));
         }
         UiIcon::Palette => {
-            // Painter's palette outline with 4 color dots
-            let rad = r.width().min(r.height()) * 0.44;
-            painter.circle_stroke(c, rad, thin_stroke);
-            let dot_r = (rad * 0.17).max(1.1);
-            for (dx, dy) in [(-0.38, -0.25), (0.0, -0.45), (0.38, -0.22), (0.30, 0.25)] {
+            // Painter's palette outline with 4 balanced color dots
+            let rad = r.width().min(r.height()) * 0.45;
+            painter.circle_stroke(c, rad, stroke);
+            let dot_r = (rad * 0.18).max(1.2);
+            for (dx, dy) in [(-0.38, -0.24), (0.0, -0.44), (0.38, -0.22), (0.30, 0.26)] {
                 painter.circle_filled(
                     egui::pos2(c.x + rad * dx, c.y + rad * dy),
                     dot_r,
@@ -2392,32 +2469,37 @@ pub fn paint_ui_icon(
             }
         }
         UiIcon::FilterType => {
-            // Funnel icon with small tag badge dot
-            let top_y = r.min.y + r.height() * 0.14;
-            let mid_y = r.min.y + r.height() * 0.52;
-            let bot_y = r.max.y - r.height() * 0.12;
+            // Funnel icon with crisp type badge dot in bottom-right (visually distinct from Filter)
+            let top_y = r.min.y + r.height() * 0.12;
+            let mid_y = r.min.y + r.height() * 0.50;
+            let bot_y = r.max.y - r.height() * 0.10;
             painter.add(egui::Shape::line(
                 vec![
-                    egui::pos2(r.min.x + r.width() * 0.10, top_y),
-                    egui::pos2(r.max.x - r.width() * 0.10, top_y),
+                    egui::pos2(r.min.x + r.width() * 0.08, top_y),
+                    egui::pos2(r.max.x - r.width() * 0.08, top_y),
                     egui::pos2(c.x + r.width() * 0.12, mid_y),
                     egui::pos2(c.x + r.width() * 0.12, bot_y),
                     egui::pos2(c.x - r.width() * 0.12, bot_y - r.height() * 0.10),
                     egui::pos2(c.x - r.width() * 0.12, mid_y),
-                    egui::pos2(r.min.x + r.width() * 0.10, top_y),
+                    egui::pos2(r.min.x + r.width() * 0.08, top_y),
                 ],
-                thin_stroke,
+                stroke,
             ));
+            painter.circle_filled(
+                egui::pos2(r.max.x - r.width() * 0.16, r.max.y - r.height() * 0.18),
+                (r.width() * 0.12).max(1.5),
+                color,
+            );
         }
         UiIcon::SplitSync => {
-            // Two panes with bidirectional sync arrows across center divider
-            painter.rect_stroke(r, rad_box, thin_stroke, egui::StrokeKind::Inside);
+            // Two panes with bidirectional sync arrows across pixel-aligned center divider
+            painter.rect_stroke(r, rad_box, stroke, egui::StrokeKind::Inside);
             painter.line_segment(
-                [egui::pos2(c.x, r.min.y + 1.0), egui::pos2(c.x, r.max.y - 1.0)],
-                thin_stroke,
+                [egui::pos2(cx, r.min.y + 1.0), egui::pos2(cx, r.max.y - 1.0)],
+                stroke,
             );
-            let y_top = c.y - r.height() * 0.14;
-            let y_bot = c.y + r.height() * 0.14;
+            let y_top = snap_coord(c.y - r.height() * 0.14, thin_w);
+            let y_bot = snap_coord(c.y + r.height() * 0.14, thin_w);
             let x_l = r.min.x + r.width() * 0.22;
             let x_r = r.max.x - r.width() * 0.22;
             painter.line_segment([egui::pos2(x_l, y_top), egui::pos2(x_r, y_top)], thin_stroke);
@@ -2649,6 +2731,7 @@ mod tests {
             UiIcon::Duplicate,
             UiIcon::InvertSelection,
             UiIcon::Filter,
+            UiIcon::Hidden,
             UiIcon::Lock,
             UiIcon::Star,
             UiIcon::StarFilled,
@@ -2667,7 +2750,7 @@ mod tests {
             UiIcon::SplitSync,
             UiIcon::Extract,
         ];
-        assert_eq!(icons.len(), 83);
+        assert_eq!(icons.len(), 84);
         for i in 0..icons.len() {
             for j in (i + 1)..icons.len() {
                 assert_ne!(icons[i], icons[j]);
@@ -2750,10 +2833,33 @@ mod tests {
                 UiIcon::Drive,
                 UiIcon::Usb,
                 UiIcon::Smartphone,
+                UiIcon::Hidden,
             ] {
                 paint_ui_icon(ui.painter(), rect, ic, pal.accent);
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn hidden_icon_emits_distinct_eye_off_geometry_from_filter_and_quicklook() {
+        let ctx = egui::Context::default();
+        let pal = theme::palette(ThemeId::Daylight);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(16.0, 16.0));
+
+        let render_shape_count = |icon: UiIcon| -> usize {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_ui_icon(ui.painter(), rect, icon, pal.text_primary);
+            });
+            let count = out.shapes.len();
+            out.textures_delta.clear();
+            count
+        };
+
+        let hidden_shapes = render_shape_count(UiIcon::Hidden);
+        let filter_shapes = render_shape_count(UiIcon::Filter);
+        let ql_shapes = render_shape_count(UiIcon::QuickLook);
+        assert!(hidden_shapes > filter_shapes, "UiIcon::Hidden must paint eye-off arcs + slash, not funnel");
+        assert!(hidden_shapes > ql_shapes, "UiIcon::Hidden must include distinct slash & split arcs vs QuickLook");
     }
 }

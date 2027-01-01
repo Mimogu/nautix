@@ -911,7 +911,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "rust-fm-checksum-test-{tag}-{}-{nanos}",
+            "nautix-checksum-test-{tag}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("failed to create temp dir");
@@ -1006,7 +1006,7 @@ mod tests {
 
         // Nonexistent base directory must fail closed (not fall back to uncanonicalized path).
         assert!(
-            resolve_manifest_base_dir(Path::new("/nonexistent_rust_fm_dir_xyz/SHA256SUMS")).is_err()
+            resolve_manifest_base_dir(Path::new("/nonexistent_nautix_dir_xyz/SHA256SUMS")).is_err()
         );
 
         let dir = unique_temp_dir("security");
