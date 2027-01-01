@@ -1,5 +1,7 @@
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::BinaryHeap;
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 #[cfg(unix)]

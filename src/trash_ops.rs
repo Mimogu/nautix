@@ -762,11 +762,13 @@ pub fn trash_item_with_id(path: &Path) -> Result<Option<TrashEntryId>, String> {
                     trash::TrashItemSize::Entries(_) => 0,
                 })
                 .unwrap_or(0);
+            let original_path = fs_ops::strip_windows_verbatim_path(ti.original_path());
+            let trash_name = ti.name.to_string_lossy().into_owned();
             return Ok(Some(TrashEntryId {
                 trash_root: PathBuf::new(),
-                trash_name: ti.name.to_string_lossy().into_owned(),
+                trash_name,
                 recycle_id: Some(ti.id),
-                original_path: fs_ops::strip_windows_verbatim_path(ti.original_path()),
+                original_path,
                 deletion_date,
                 is_dir,
                 is_symlink: false,

@@ -107,9 +107,14 @@ impl PrivateTempDir {
             "nautix-{prefix}-{}-{seq}-{nanos}",
             std::process::id()
         ));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        builder.mode(0o700);
+        let builder = {
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         builder.create(&path)?;
         Ok(Self { path })
     }

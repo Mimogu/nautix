@@ -2475,12 +2475,15 @@ fn create_staging_dir(base_dir: &Path) -> Result<PathBuf, String> {
             base_dir.display()
         )
     })?;
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+        let mut b = std::fs::DirBuilder::new();
+        b.mode(0o700);
+        b
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
     for _ in 0..64 {
         let token = random_staging_token();
         let cand = base_dir.join(format!(

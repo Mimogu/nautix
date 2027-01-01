@@ -2225,7 +2225,7 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
             }
         };
         #[cfg(not(unix))]
-        let close_res = {
+        let close_res: io::Result<()> = {
             drop(writer);
             Ok(())
         };
