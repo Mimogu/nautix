@@ -49,21 +49,219 @@ pub fn trash_root_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("Trash"))
 }
 
+fn is_virtual_or_skipped_trash_fs(fs_type: &str, mount_point: &Path) -> bool {
+    if fs_ops::is_gvfs_path(mount_point) {
+        return true;
+    }
+    let mp_str = mount_point.to_string_lossy();
+    if mp_str == "/proc"
+        || mp_str.starts_with("/proc/")
+        || mp_str == "/sys"
+        || mp_str.starts_with("/sys/")
+        || mp_str == "/dev"
+        || mp_str.starts_with("/dev/")
+        || mp_str.starts_with("/run/user/")
+        || mp_str.starts_with("/var/run/user/")
+        || mp_str.starts_with("/snap/")
+    {
+        return true;
+    }
+    matches!(
+        fs_type,
+        "proc"
+            | "sysfs"
+            | "devtmpfs"
+            | "devpts"
+            | "tmpfs"
+            | "cgroup"
+            | "cgroup2"
+            | "pstore"
+            | "securityfs"
+            | "debugfs"
+            | "tracefs"
+            | "configfs"
+            | "fusectl"
+            | "mqueue"
+            | "hugetlbfs"
+            | "autofs"
+            | "binfmt_misc"
+            | "efivarfs"
+            | "ramfs"
+            | "squashfs"
+            | "overlay"
+            | "nsfs"
+            | "bpf"
+            | "rpc_pipefs"
+            | "fuse.gvfsd-fuse"
+            | "fuse.portal"
+            | "fuse.kio-fuse"
+            | "fuse.lxcfs"
+    )
+}
+
+fn unescape_proc_mount_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val = ((bytes[i + 1] - b'0') << 6)
+                | ((bytes[i + 2] - b'0') << 3)
+                | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_valid_owned_trash_dir(candidate: &Path, uid: u32) -> Option<(u64, u64)> {
+    let meta = fs::symlink_metadata(candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    if meta.uid() != uid {
+        return None;
+    }
+    let files_meta = fs::symlink_metadata(candidate.join("files")).ok()?;
+    if files_meta.file_type().is_symlink() || !files_meta.is_dir() {
+        return None;
+    }
+    Some((meta.dev(), meta.ino()))
+}
+
+/// Discovers per-volume FreeDesktop.org Trash roots (`<mount>/.Trash-$UID` and sticky
+/// `<mount>/.Trash/$UID`) from `/proc/mounts` text, skipping virtual/GVFS filesystems
+/// and deduplicating by `(dev, ino)` against `home_trash` and bind mounts.
+pub(crate) fn discover_volume_trash_roots_from_mounts(
+    proc_mounts: &str,
+    uid: u32,
+    home_trash: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+
+    if let Some(home) = home_trash {
+        if let Ok(meta) = fs::symlink_metadata(home) {
+            seen_inodes.insert((meta.dev(), meta.ino()));
+        }
+        roots.push(home.to_path_buf());
+    }
+
+    let uid_dir_name = format!(".Trash-{uid}");
+    let uid_str = uid.to_string();
+
+    for line in proc_mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(_dev), Some(raw_mount), Some(fs_type)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let mount_path = PathBuf::from(unescape_proc_mount_field(raw_mount));
+        if is_virtual_or_skipped_trash_fs(fs_type, &mount_path) {
+            continue;
+        }
+
+        // 1. Standard FreeDesktop per-user top-level Trash: `<mount>/.Trash-$UID`
+        let per_user = mount_path.join(&uid_dir_name);
+        if let Some(key) = is_valid_owned_trash_dir(&per_user, uid)
+            && seen_inodes.insert(key)
+        {
+            roots.push(per_user);
+        }
+
+        // 2. Shared sticky-bit Trash directory per FreeDesktop spec: `<mount>/.Trash/$UID`
+        let shared_parent = mount_path.join(".Trash");
+        if let Ok(parent_meta) = fs::symlink_metadata(&shared_parent)
+            && !parent_meta.file_type().is_symlink()
+            && parent_meta.is_dir()
+            && (parent_meta.permissions().mode() & libc::S_ISVTX) != 0
+        {
+            let shared_user = shared_parent.join(&uid_str);
+            if let Some(key) = is_valid_owned_trash_dir(&shared_user, uid)
+                && seen_inodes.insert(key)
+            {
+                roots.push(shared_user);
+            }
+        }
+    }
+
+    roots
+}
+
+/// Discovers all active FreeDesktop.org Trash roots: home Trash (`$XDG_DATA_HOME/Trash`)
+/// plus mounted per-volume `.Trash-$UID` / `.Trash/$UID` directories (skipping GVFS/virtual FS).
+pub fn discover_trash_roots() -> Vec<PathBuf> {
+    let home = trash_root_dir();
+    if std::env::var_os("RUST_FM_ISOLATED_TRASH_ONLY").is_some() {
+        return home.into_iter().collect();
+    }
+    let proc_mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    discover_volume_trash_roots_from_mounts(&proc_mounts, uid, home.as_deref())
+}
+
+fn relative_base_for_trash_root(trash_root: &Path) -> Option<PathBuf> {
+    if let Some(name) = trash_root.file_name().and_then(|n| n.to_str()) {
+        if name.starts_with(".Trash-") {
+            return trash_root.parent().map(Path::to_path_buf);
+        }
+        if !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_digit())
+            && let Some(parent) = trash_root.parent()
+            && parent.file_name().and_then(|n| n.to_str()) == Some(".Trash")
+        {
+            return parent.parent().map(Path::to_path_buf);
+        }
+    }
+    dirs::home_dir()
+}
+
 pub fn list_trash_items() -> Vec<TrashItem> {
-    let Some(root) = trash_root_dir() else {
-        return Vec::new();
-    };
-    list_trash_items_in(&root)
+    let roots = discover_trash_roots();
+    list_trash_items_in_roots(&roots)
+}
+
+pub fn list_trash_items_in_roots(roots: &[PathBuf]) -> Vec<TrashItem> {
+    let mut items = Vec::new();
+    for root in roots {
+        items.extend(list_trash_items_in(root));
+    }
+    // Newest deleted first, then alphabetical
+    items.sort_by(|a, b| {
+        b.deletion_date
+            .cmp(&a.deletion_date)
+            .then_with(|| fs_ops::compare_natural_ci(&a.trash_name, &b.trash_name))
+    });
+    items
 }
 
 pub fn trash_item_count() -> usize {
-    let Some(root) = trash_root_dir() else {
-        return 0;
-    };
-    let files_dir = root.join("files");
-    fs::read_dir(files_dir)
-        .map(|rd| rd.flatten().count())
-        .unwrap_or(0)
+    let roots = discover_trash_roots();
+    trash_item_count_in_roots(&roots)
+}
+
+pub fn trash_item_count_in_roots(roots: &[PathBuf]) -> usize {
+    let mut total = 0usize;
+    for root in roots {
+        let files_dir = root.join("files");
+        total = total.saturating_add(
+            fs::read_dir(files_dir)
+                .map(|rd| rd.flatten().count())
+                .unwrap_or(0),
+        );
+    }
+    total
 }
 
 pub fn list_trash_items_in(trash_root: &Path) -> Vec<TrashItem> {
@@ -72,6 +270,7 @@ pub fn list_trash_items_in(trash_root: &Path) -> Vec<TrashItem> {
     let Ok(rd) = fs::read_dir(&files_dir) else {
         return Vec::new();
     };
+    let rel_base = relative_base_for_trash_root(trash_root);
 
     let mut items = Vec::new();
     for entry in rd.flatten() {
@@ -79,7 +278,7 @@ pub fn list_trash_items_in(trash_root: &Path) -> Vec<TrashItem> {
         let trash_name = entry.file_name().to_string_lossy().into_owned();
         let info_path = info_dir.join(format!("{trash_name}.trashinfo"));
 
-        let (original_path, deletion_date) = parse_trashinfo(&info_path)
+        let (original_path, deletion_date) = parse_trashinfo_with_base(&info_path, rel_base.as_deref())
             .unwrap_or_else(|| (PathBuf::from(&trash_name), String::new()));
 
         let meta = fs::symlink_metadata(&trashed_path).ok();
@@ -109,7 +308,10 @@ pub fn list_trash_items_in(trash_root: &Path) -> Vec<TrashItem> {
     items
 }
 
-fn parse_trashinfo(info_path: &Path) -> Option<(PathBuf, String)> {
+fn parse_trashinfo_with_base(
+    info_path: &Path,
+    relative_base: Option<&Path>,
+) -> Option<(PathBuf, String)> {
     let content = fs::read_to_string(info_path).ok()?;
     let mut raw_path = None;
     let mut del_date = String::new();
@@ -136,8 +338,8 @@ fn parse_trashinfo(info_path: &Path) -> Option<(PathBuf, String)> {
         {
             return None;
         }
-        if let Some(home) = dirs::home_dir() {
-            home.join(rel)
+        if let Some(base) = relative_base {
+            base.join(rel)
         } else {
             rel.to_path_buf()
         }
@@ -330,20 +532,28 @@ pub fn trash_item_with_id(path: &Path) -> Result<Option<TrashEntryId>, String> {
         Ok(id) => Ok(Some(id)),
         Err(_) => {
             let orig = canonical_original_path(path)?;
-            let before_names: HashSet<String> = list_trash_items_in(&root)
+            let before_roots = discover_trash_roots();
+            let before_paths: HashSet<PathBuf> = list_trash_items_in_roots(&before_roots)
                 .into_iter()
-                .map(|i| i.trash_name)
+                .map(|i| i.trashed_path)
                 .collect();
             fs_ops::trash_item(path)?;
 
-            let new_matches: Vec<TrashItem> = list_trash_items_in(&root)
+            // Re-discover roots in case `trash::delete` just created `<mount>/.Trash-$UID`.
+            let after_roots = discover_trash_roots();
+            let new_matches: Vec<(PathBuf, TrashItem)> = after_roots
                 .into_iter()
-                .filter(|i| !before_names.contains(&i.trash_name) && i.original_path == orig)
+                .flat_map(|r| {
+                    list_trash_items_in(&r)
+                        .into_iter()
+                        .map(move |item| (r.clone(), item))
+                })
+                .filter(|(_, i)| !before_paths.contains(&i.trashed_path) && i.original_path == orig)
                 .collect();
             if new_matches.len() == 1 {
-                let item = &new_matches[0];
+                let (matched_root, item) = &new_matches[0];
                 let id = entry_id_from_disk(
-                    &root,
+                    matched_root,
                     item.trash_name.clone(),
                     item.original_path.clone(),
                     item.deletion_date.clone(),
@@ -365,13 +575,15 @@ pub fn restore_trash_entry(id: &TrashEntryId) -> Result<PathBuf, String> {
         .trash_root
         .join("info")
         .join(format!("{}.trashinfo", id.trash_name));
+    let rel_base = relative_base_for_trash_root(&id.trash_root);
 
-    let (parsed_orig, parsed_date) = parse_trashinfo(&info_path).ok_or_else(|| {
-        format!(
-            "Cannot restore {}: missing or invalid Trash metadata (.trashinfo)",
-            id.trash_name
-        )
-    })?;
+    let (parsed_orig, parsed_date) =
+        parse_trashinfo_with_base(&info_path, rel_base.as_deref()).ok_or_else(|| {
+            format!(
+                "Cannot restore {}: missing or invalid Trash metadata (.trashinfo)",
+                id.trash_name
+            )
+        })?;
     if parsed_orig != id.original_path || parsed_date != id.deletion_date {
         return Err(format!(
             "Refused to restore {}: Trash metadata no longer matches the recorded deletion",
@@ -412,14 +624,13 @@ pub fn restore_trash_entry(id: &TrashEntryId) -> Result<PathBuf, String> {
     restore_trash_item(&item)
 }
 
-/// Restores a trashed entry matched by `original_path` inside `trash_root`, explicitly
-/// declining restoration if multiple versions share the newest deletion timestamp
-/// (e.g., two versions of the same path trashed within a second) or lack timestamps.
-pub fn restore_by_original_path_in(
-    trash_root: &Path,
+/// Restores a trashed entry matched by `original_path` across all provided Trash roots,
+/// explicitly declining restoration if multiple versions share the newest deletion timestamp.
+pub fn restore_by_original_path_in_roots(
+    roots: &[PathBuf],
     original_path: &Path,
 ) -> Result<PathBuf, String> {
-    let matches: Vec<TrashItem> = list_trash_items_in(trash_root)
+    let matches: Vec<TrashItem> = list_trash_items_in_roots(roots)
         .into_iter()
         .filter(|ti| ti.original_path == original_path)
         .collect();
@@ -452,8 +663,8 @@ pub fn restore_by_original_path_in(
 }
 
 /// Restores a trashed record using its exact [`TrashEntryId`] when available, or falls
-/// back to unambiguous original-path lookup (declining if multiple versions share the
-/// newest deletion timestamp).
+/// back to unambiguous original-path lookup across home + per-volume Trash roots
+/// (declining if multiple versions share the newest deletion timestamp).
 pub fn restore_trashed_record(
     id: Option<&TrashEntryId>,
     original_path: &Path,
@@ -461,8 +672,11 @@ pub fn restore_trashed_record(
     if let Some(entry_id) = id {
         return restore_trash_entry(entry_id);
     }
-    let root = trash_root_dir().ok_or_else(|| "Cannot locate Trash directory".to_owned())?;
-    restore_by_original_path_in(&root, original_path)
+    let roots = discover_trash_roots();
+    if roots.is_empty() {
+        return Err("Cannot locate Trash directory".to_owned());
+    }
+    restore_by_original_path_in_roots(&roots, original_path)
 }
 
 /// Restores a trashed item to its original path (recreating parent dirs and avoiding overwrites).
@@ -501,12 +715,33 @@ pub fn delete_trash_item_permanently(item: &TrashItem) -> Result<(), String> {
     Ok(())
 }
 
-/// Empties the user's FreeDesktop Trash directory.
+/// Empties the user's FreeDesktop Trash directory and all discovered per-volume Trash roots.
 pub fn empty_trash() -> Result<usize, String> {
-    let Some(root) = trash_root_dir() else {
+    let roots = discover_trash_roots();
+    if roots.is_empty() {
         return Err("Cannot locate Trash directory".to_owned());
-    };
-    empty_trash_in(&root)
+    }
+    empty_trash_in_roots(&roots)
+}
+
+/// Empties all specified Trash roots, aggregating removed counts and any partial errors.
+pub fn empty_trash_in_roots(roots: &[PathBuf]) -> Result<usize, String> {
+    let mut total_removed = 0usize;
+    let mut errors = Vec::new();
+    for root in roots {
+        match empty_trash_in(root) {
+            Ok(n) => total_removed = total_removed.saturating_add(n),
+            Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() {
+        Ok(total_removed)
+    } else {
+        Err(format!(
+            "Emptied {total_removed} item(s), with errors: {}",
+            errors.join(" | ")
+        ))
+    }
 }
 
 pub fn empty_trash_in(trash_root: &Path) -> Result<usize, String> {
@@ -563,6 +798,17 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn parse_trashinfo(info_path: &Path) -> Option<(PathBuf, String)> {
+        parse_trashinfo_with_base(info_path, dirs::home_dir().as_deref())
+    }
+
+    fn restore_by_original_path_in(
+        trash_root: &Path,
+        original_path: &Path,
+    ) -> Result<PathBuf, String> {
+        restore_by_original_path_in_roots(&[trash_root.to_path_buf()], original_path)
+    }
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -861,6 +1107,99 @@ mod tests {
         );
 
         fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn per_volume_trash_discovery_aggregation_relative_path_and_empty() {
+        let base = temp_dir("per-volume-trash");
+        let uid = unsafe { libc::geteuid() };
+
+        // Home trash
+        let home_trash = base.join("home_trash");
+        fs::create_dir_all(home_trash.join("files")).unwrap();
+        fs::create_dir_all(home_trash.join("info")).unwrap();
+        let home_orig = base.join("home_doc.txt");
+        fs::write(home_trash.join("files/home_doc.txt"), b"from-home").unwrap();
+        fs::write(
+            home_trash.join("info/home_doc.txt.trashinfo"),
+            format!(
+                "[Trash Info]\nPath={}\nDeletionDate=2026-12-30T10:00:00\n",
+                percent_encode_path(&home_orig)
+            ),
+        )
+        .unwrap();
+
+        // External volume 1 with `.Trash-$UID` and relative Path= per FreeDesktop spec
+        let vol1 = base.join("vol1");
+        let vol1_trash = vol1.join(format!(".Trash-{uid}"));
+        fs::create_dir_all(vol1_trash.join("files")).unwrap();
+        fs::create_dir_all(vol1_trash.join("info")).unwrap();
+        fs::write(vol1_trash.join("files/usb_note.txt"), b"from-usb").unwrap();
+        fs::write(
+            vol1_trash.join("info/usb_note.txt.trashinfo"),
+            "[Trash Info]\nPath=docs/usb_note.txt\nDeletionDate=2026-12-31T12:00:00\n",
+        )
+        .unwrap();
+
+        // External volume 2 with sticky-bit `.Trash/$UID`
+        let vol2 = base.join("vol2");
+        let vol2_shared = vol2.join(".Trash");
+        let vol2_trash = vol2_shared.join(uid.to_string());
+        fs::create_dir_all(vol2_trash.join("files")).unwrap();
+        fs::create_dir_all(vol2_trash.join("info")).unwrap();
+        fs::set_permissions(&vol2_shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        fs::write(vol2_trash.join("files/shared.log"), b"shared-trash").unwrap();
+        fs::write(
+            vol2_trash.join("info/shared.log.trashinfo"),
+            "[Trash Info]\nPath=logs/shared.log\nDeletionDate=2026-12-29T08:00:00\n",
+        )
+        .unwrap();
+
+        // Synthetic /proc/mounts with virtual FS, GVFS, real volumes, and duplicate bind mount
+        let fake_mounts = format!(
+            "proc /proc proc rw 0 0\n\
+             tmpfs /tmp tmpfs rw 0 0\n\
+             gvfsd-fuse /run/user/{uid}/gvfs fuse.gvfsd-fuse rw 0 0\n\
+             /dev/sdb1 {} ext4 rw 0 0\n\
+             /dev/sdb1 {} ext4 rw 0 0\n\
+             /dev/sdc1 {} ext4 rw 0 0\n",
+            vol1.display(),
+            vol1.display(),
+            vol2.display(),
+        );
+        let discovered =
+            discover_volume_trash_roots_from_mounts(&fake_mounts, uid, Some(&home_trash));
+        assert_eq!(discovered.len(), 3, "expected home + vol1 + vol2 deduped: {discovered:?}");
+        assert!(discovered.contains(&home_trash));
+        assert!(discovered.contains(&vol1_trash));
+        assert!(discovered.contains(&vol2_trash));
+
+        // Aggregate list & count across all 3 roots
+        assert_eq!(trash_item_count_in_roots(&discovered), 3);
+        let items = list_trash_items_in_roots(&discovered);
+        assert_eq!(items.len(), 3);
+        // Newest first: usb_note.txt (Dec 31) -> home_doc.txt (Dec 30) -> shared.log (Dec 29)
+        assert_eq!(items[0].trash_name, "usb_note.txt");
+        // Relative Path= in per-volume .Trash-$UID resolves against volume mount point, NOT $HOME!
+        assert_eq!(items[0].original_path, vol1.join("docs/usb_note.txt"));
+        assert_eq!(items[1].trash_name, "home_doc.txt");
+        assert_eq!(items[2].trash_name, "shared.log");
+        assert_eq!(items[2].original_path, vol2.join("logs/shared.log"));
+
+        // Restore by original path across roots restores the per-volume item to vol1/docs/usb_note.txt
+        let restored =
+            restore_by_original_path_in_roots(&discovered, &vol1.join("docs/usb_note.txt"))
+                .unwrap();
+        assert_eq!(restored, vol1.join("docs/usb_note.txt"));
+        assert_eq!(fs::read(&restored).unwrap(), b"from-usb");
+        assert_eq!(trash_item_count_in_roots(&discovered), 2);
+
+        // Empty trash across all roots removes remaining 2 items from both home and vol2
+        let emptied = empty_trash_in_roots(&discovered).unwrap();
+        assert_eq!(emptied, 2);
+        assert_eq!(trash_item_count_in_roots(&discovered), 0);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

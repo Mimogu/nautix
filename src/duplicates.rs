@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -29,6 +30,7 @@ pub struct DuplicateScanResult {
 }
 
 struct ScanJob {
+    generation: u64,
     root: PathBuf,
     include_hidden: bool,
     cancel: Arc<AtomicBool>,
@@ -36,7 +38,8 @@ struct ScanJob {
 
 pub struct DuplicateWorker {
     req_tx: Option<Sender<ScanJob>>,
-    res_rx: Receiver<DuplicateScanResult>,
+    res_rx: Receiver<(u64, DuplicateScanResult)>,
+    latest_gen: Arc<AtomicU64>,
     active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -54,7 +57,9 @@ impl Drop for DuplicateWorker {
 impl DuplicateWorker {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<ScanJob>();
-        let (res_tx, res_rx) = mpsc::channel::<DuplicateScanResult>();
+        let (res_tx, res_rx) = mpsc::channel::<(u64, DuplicateScanResult)>();
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let worker_gen = Arc::clone(&latest_gen);
         let active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
         let handle = thread::Builder::new()
@@ -64,9 +69,16 @@ impl DuplicateWorker {
                     while let Ok(newer) = req_rx.try_recv() {
                         job = newer;
                     }
+                    if worker_gen.load(Ordering::SeqCst) != job.generation {
+                        continue;
+                    }
                     let result =
                         scan_duplicates_sync(&job.root, job.include_hidden, &job.cancel);
-                    if res_tx.send(result).is_err() {
+                    // Discard stale results if a newer scan superseded this generation.
+                    if worker_gen.load(Ordering::SeqCst) != job.generation {
+                        continue;
+                    }
+                    if res_tx.send((job.generation, result)).is_err() {
                         break;
                     }
                     repaint_ctx.request_repaint();
@@ -77,12 +89,14 @@ impl DuplicateWorker {
         Self {
             req_tx: Some(req_tx),
             res_rx,
+            latest_gen,
             active_cancel,
             handle: Some(handle),
         }
     }
 
     pub fn scan(&self, root: PathBuf, include_hidden: bool) {
+        let generation = self.latest_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.cancel();
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.active_cancel.lock() {
@@ -90,6 +104,7 @@ impl DuplicateWorker {
         }
         if let Some(tx) = &self.req_tx {
             let _ = tx.send(ScanJob {
+                generation,
                 root,
                 include_hidden,
                 cancel,
@@ -106,23 +121,45 @@ impl DuplicateWorker {
     }
 
     pub fn poll(&self) -> Option<DuplicateScanResult> {
+        let current = self.latest_gen.load(Ordering::SeqCst);
         let mut latest = None;
-        while let Ok(res) = self.res_rx.try_recv() {
-            latest = Some(res);
+        while let Ok((generation, res)) = self.res_rx.try_recv() {
+            if generation == current {
+                latest = Some(res);
+            }
         }
         latest
     }
 }
 
+fn is_pseudo_fs_path(path: &Path) -> bool {
+    path == Path::new("/proc")
+        || path.starts_with("/proc/")
+        || path == Path::new("/sys")
+        || path.starts_with("/sys/")
+        || path == Path::new("/dev")
+        || path.starts_with("/dev/")
+}
+
 /// 3-stage duplicate file finder:
-/// 1. Group regular non-empty files by exact byte size (skipping symlinks).
+/// 1. Group regular non-empty files by exact byte size (skipping symlinks and GVFS/pseudo-FS).
 /// 2. For size buckets with >= 2 files, compute a fast first-4KiB + last-4KiB fingerprint.
-/// 3. Confirm exact duplicates using full SHA-256 (`fs_ops::sha256_file`).
+/// 3. Confirm exact duplicates using cancellable full SHA-256 (`checksum::sha256_file_with_cancel`).
 pub fn scan_duplicates_sync(
     root: &Path,
     include_hidden: bool,
     cancel: &AtomicBool,
 ) -> DuplicateScanResult {
+    if fs_ops::is_gvfs_path(root) || is_pseudo_fs_path(root) {
+        return DuplicateScanResult {
+            root: root.to_path_buf(),
+            scanned_files: 0,
+            groups: Vec::new(),
+            reclaimable_bytes: 0,
+            cancelled: false,
+        };
+    }
+
     let mut size_buckets: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     let mut seen_file_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut seen_dir_inodes: HashSet<(u64, u64)> = HashSet::new();
@@ -144,6 +181,9 @@ pub fn scan_duplicates_sync(
                 cancelled: true,
             };
         }
+        if fs_ops::is_gvfs_path(&dir) || is_pseudo_fs_path(&dir) {
+            continue;
+        }
 
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -159,13 +199,16 @@ pub fn scan_duplicates_sync(
                 };
             }
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            let Some(name_bytes) = path.file_name().map(|n| n.as_bytes()) else {
                 continue;
             };
-            if name == ".git" {
+            if name_bytes == b".git" {
                 continue;
             }
-            if !include_hidden && name.starts_with('.') {
+            if !include_hidden && name_bytes.starts_with(b".") {
+                continue;
+            }
+            if fs_ops::is_gvfs_path(&path) || is_pseudo_fs_path(&path) {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -240,8 +283,20 @@ pub fn scan_duplicates_sync(
                         cancelled: true,
                     };
                 }
-                if let Ok(hash) = fs_ops::sha256_file(&p) {
-                    full_buckets.entry(hash).or_default().push(p);
+                match crate::checksum::sha256_file_with_cancel(&p, cancel) {
+                    Ok(hash) => {
+                        full_buckets.entry(hash).or_default().push(p);
+                    }
+                    Err(_) if cancel.load(Ordering::Relaxed) => {
+                        return DuplicateScanResult {
+                            root: root.to_path_buf(),
+                            scanned_files,
+                            groups: Vec::new(),
+                            reclaimable_bytes: 0,
+                            cancelled: true,
+                        };
+                    }
+                    Err(_) => {}
                 }
             }
             for (sha256, mut dup_paths) in full_buckets {
@@ -281,25 +336,40 @@ pub fn scan_duplicates_sync(
     }
 }
 
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
 fn partial_fingerprint(path: &Path, size: u64) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let mut buf = Vec::with_capacity(PARTIAL_CHUNK_BYTES * 2);
 
     let mut head = [0u8; PARTIAL_CHUNK_BYTES];
-    let head_read = file.read(&mut head).ok()?;
+    let head_read = read_exact_or_eof(&mut file, &mut head).ok()?;
     buf.extend_from_slice(&head[..head_read]);
 
     if size > PARTIAL_CHUNK_BYTES as u64 {
         let tail_start = size.saturating_sub(PARTIAL_CHUNK_BYTES as u64);
-        if file.seek(SeekFrom::Start(tail_start)).is_ok() {
-            let mut tail = [0u8; PARTIAL_CHUNK_BYTES];
-            if let Ok(tail_read) = file.read(&mut tail) {
-                buf.extend_from_slice(&tail[..tail_read]);
-            }
-        }
+        file.seek(SeekFrom::Start(tail_start)).ok()?;
+        let mut tail = [0u8; PARTIAL_CHUNK_BYTES];
+        let tail_read = read_exact_or_eof(&mut file, &mut tail).ok()?;
+        buf.extend_from_slice(&tail[..tail_read]);
     }
 
-    Some(fs_ops::sha256_bytes(&buf))
+    Some(crate::checksum::sha256_bytes(&buf))
 }
 
 #[cfg(test)]
@@ -406,5 +476,84 @@ mod tests {
         assert_eq!(res.scanned_files, 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_exact_or_eof_handles_short_reads_and_eintr() {
+        struct ShortEintrReader {
+            data: Vec<u8>,
+            pos: usize,
+            step: usize,
+        }
+
+        impl Read for ShortEintrReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.step += 1;
+                if self.step % 2 == 1 {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = (self.data.len() - self.pos).min(3).min(buf.len());
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        let payload: Vec<u8> = (0..17u8).collect();
+        let mut r = ShortEintrReader {
+            data: payload.clone(),
+            pos: 0,
+            step: 0,
+        };
+        let mut out = [0u8; 32];
+        let n = read_exact_or_eof(&mut r, &mut out).unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(&out[..n], payload.as_slice());
+    }
+
+    #[test]
+    fn finds_non_utf8_duplicates_and_worker_discards_stale_generations() {
+        use std::ffi::OsStr;
+
+        let dir1 = unique_temp_dir("gen1");
+        let dir2 = unique_temp_dir("gen2");
+
+        let p1 = dir1.join(OsStr::from_bytes(b"dup_\xff_a.bin"));
+        let p2 = dir1.join(OsStr::from_bytes(b"dup_\xfe_b.bin"));
+        fs::write(&p1, vec![0x55u8; 8192]).unwrap();
+        fs::write(&p2, vec![0x55u8; 8192]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let res = scan_duplicates_sync(&dir1, false, &cancel);
+        assert_eq!(res.groups.len(), 1);
+        assert_eq!(res.groups[0].paths.len(), 2);
+
+        // Worker generation filtering: rapid second scan supersedes first scan so only dir2 arrives.
+        fs::write(dir2.join("x.bin"), vec![0x33u8; 4096]).unwrap();
+        fs::write(dir2.join("y.bin"), vec![0x33u8; 4096]).unwrap();
+
+        let worker = DuplicateWorker::spawn(egui::Context::default());
+        worker.scan(dir1.clone(), false);
+        worker.scan(dir2.clone(), false);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut final_res = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(r) = worker.poll() {
+                final_res = Some(r);
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let got = final_res.expect("worker must deliver latest generation result");
+        assert_eq!(got.root, dir2);
+        assert!(!got.cancelled);
+        assert_eq!(got.groups.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

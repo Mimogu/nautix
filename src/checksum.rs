@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -41,6 +42,16 @@ fn open_regular_file(path: &Path) -> Result<File, String> {
     File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))
 }
 
+fn read_retry_eintr(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match file.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Computes MD5, SHA-1, SHA-256, and SHA-512 in a single buffered streaming pass.
 pub fn compute_all_hashes(path: &Path) -> Result<MultiHash, String> {
     let mut file = open_regular_file(path)?;
@@ -51,8 +62,7 @@ pub fn compute_all_hashes(path: &Path) -> Result<MultiHash, String> {
 
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file
-            .read(&mut buf)
+        let n = read_retry_eintr(&mut file, &mut buf)
             .map_err(|e| format!("Read error on {}: {e}", path.display()))?;
         if n == 0 {
             break;
@@ -79,13 +89,27 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     hasher.finalize_hex()
 }
 
-/// Computes the lowercase hex SHA-256 digest of a file using streaming I/O.
-pub fn sha256_file_io(path: &Path) -> io::Result<String> {
+/// Computes the lowercase hex SHA-256 digest of a regular file using chunked streaming I/O,
+/// checking `cancel` between chunks and retrying `EINTR`.
+pub fn sha256_file_with_cancel(path: &Path, cancel: &AtomicBool) -> io::Result<String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Refusing to hash non-regular file: {}", path.display()),
+        ));
+    }
     let mut file = File::open(path)?;
     let mut sha256 = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let n = read_retry_eintr(&mut file, &mut buf)?;
         if n == 0 {
             break;
         }
@@ -94,13 +118,47 @@ pub fn sha256_file_io(path: &Path) -> io::Result<String> {
     Ok(sha256.finalize_hex())
 }
 
-fn compute_sha256_only(path: &Path) -> Result<String, String> {
+/// Computes the lowercase hex MD5 digest of a regular file using chunked streaming I/O,
+/// checking `cancel` between chunks and retrying `EINTR`.
+pub fn md5_file_with_cancel(path: &Path, cancel: &AtomicBool) -> io::Result<String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Refusing to hash non-regular file: {}", path.display()),
+        ));
+    }
+    let mut file = File::open(path)?;
+    let mut md5_ctx = md5::Context::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let n = read_retry_eintr(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        md5_ctx.consume(&buf[..n]);
+    }
+    Ok(format!("{:x}", md5_ctx.finalize()))
+}
+
+fn compute_sha256_with_cancel(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Checksum calculation cancelled".to_owned());
+    }
     let mut file = open_regular_file(path)?;
     let mut sha256 = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file
-            .read(&mut buf)
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Checksum calculation cancelled".to_owned());
+        }
+        let n = read_retry_eintr(&mut file, &mut buf)
             .map_err(|e| format!("Read error on {}: {e}", path.display()))?;
         if n == 0 {
             break;
@@ -110,27 +168,117 @@ fn compute_sha256_only(path: &Path) -> Result<String, String> {
     Ok(sha256.finalize_hex())
 }
 
-/// Writes GNU-compatible `<hex>  <filename>\n` lines for all regular files in `paths`.
-pub fn write_sha256sum_file(paths: &[PathBuf], dest_file: &Path) -> Result<usize, String> {
-    let mut lines = Vec::new();
-    for p in paths {
-        let Ok(meta) = fs::metadata(p) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
+fn needs_gnu_escape(name: &str) -> bool {
+    name.bytes().any(|b| matches!(b, b'\\' | b'\n' | b'\r'))
+}
+
+fn escape_gnu_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for ch in name.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
         }
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.contains('\n') || name.contains('\r') {
+    }
+    out
+}
+
+fn unescape_gnu_filename(escaped: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    return Err(format!(
+                        "Malformed escape sequence '\\{other}' in checksum line"
+                    ));
+                }
+                None => {
+                    return Err("Trailing backslash in escaped checksum line".to_owned());
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+/// Writes GNU-compatible `<hex>  <filename>\n` (or `\<hex>  <escaped>\n`) lines for all regular
+/// files in `paths`, preserving subdirectory-relative paths when targets live under
+/// `dest_file.parent()`.
+pub fn write_sha256sum_file(paths: &[PathBuf], dest_file: &Path) -> Result<usize, String> {
+    write_sha256sum_file_with_cancel(paths, dest_file, &AtomicBool::new(false))
+}
+
+/// Cancellable variant of [`write_sha256sum_file`].
+pub fn write_sha256sum_file_with_cancel(
+    paths: &[PathBuf],
+    dest_file: &Path,
+    cancel: &AtomicBool,
+) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Err("No regular files selected to hash".to_owned());
+    }
+
+    let dest_dir = dest_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_dest_dir = fs::canonicalize(dest_dir).ok();
+
+    let mut lines = Vec::with_capacity(paths.len());
+    for p in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Checksum generation cancelled".to_owned());
+        }
+        let meta =
+            fs::metadata(p).map_err(|e| format!("Cannot inspect {}: {e}", p.display()))?;
+        if !meta.is_file() {
             return Err(format!(
-                "Cannot write checksum entry for filename containing newline: {name:?}"
+                "Refusing to hash non-regular file: {}",
+                p.display()
             ));
         }
-        let hash = compute_sha256_only(p)?;
-        lines.push(format!("{hash}  {name}\n"));
+
+        let rel_path: PathBuf = if let Ok(r) = p.strip_prefix(dest_dir)
+            && !r.as_os_str().is_empty()
+        {
+            r.to_path_buf()
+        } else if let (Some(cd), Ok(cp)) = (&canon_dest_dir, fs::canonicalize(p))
+            && let Ok(r) = cp.strip_prefix(cd)
+            && !r.as_os_str().is_empty()
+        {
+            r.to_path_buf()
+        } else {
+            let fname = p
+                .file_name()
+                .ok_or_else(|| format!("Path has no filename: {}", p.display()))?;
+            PathBuf::from(fname)
+        };
+
+        let Some(name) = rel_path.to_str() else {
+            return Err(format!(
+                "Cannot write non-UTF-8 path to checksum manifest: {}",
+                p.display()
+            ));
+        };
+
+        let hash = compute_sha256_with_cancel(p, cancel)?;
+        if needs_gnu_escape(name) {
+            let escaped = escape_gnu_filename(name);
+            lines.push(format!("\\{hash}  {escaped}\n"));
+        } else {
+            lines.push(format!("{hash}  {name}\n"));
+        }
     }
+
     if lines.is_empty() {
         return Err("No regular files selected to hash".to_owned());
     }
@@ -159,8 +307,16 @@ fn resolve_manifest_base_dir(sum_file: &Path) -> Result<(&Path, PathBuf), String
 }
 
 /// Parses and verifies a GNU `sha256sum` manifest, safely rejecting any path traversal (`..` or
-/// absolute paths) outside `sum_file.parent()`.
+/// absolute paths) outside `sum_file.parent()` and reporting malformed lines as failed entries.
 pub fn verify_sha256sum_file(sum_file: &Path) -> Result<Vec<VerifyEntry>, String> {
+    verify_sha256sum_file_with_cancel(sum_file, &AtomicBool::new(false))
+}
+
+/// Cancellable variant of [`verify_sha256sum_file`].
+pub fn verify_sha256sum_file_with_cancel(
+    sum_file: &Path,
+    cancel: &AtomicBool,
+) -> Result<Vec<VerifyEntry>, String> {
     let (base_dir, canon_base) = resolve_manifest_base_dir(sum_file)?;
     let manifest_meta = fs::metadata(sum_file)
         .map_err(|e| format!("Cannot inspect {}: {e}", sum_file.display()))?;
@@ -193,12 +349,25 @@ pub fn verify_sha256sum_file(sum_file: &Path) -> Result<Vec<VerifyEntry>, String
 
     let mut results = Vec::new();
     for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Checksum verification cancelled".to_owned());
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
-        let Some((expected, filename)) = parse_sha256_line(line) else {
-            continue;
+        let (expected, filename) = match parse_sha256_line(line) {
+            Ok(parsed) => parsed,
+            Err(parse_err) => {
+                results.push(VerifyEntry {
+                    filename: line.to_owned(),
+                    expected: String::new(),
+                    actual: None,
+                    ok: false,
+                    error: Some(parse_err),
+                });
+                continue;
+            }
         };
 
         if !is_safe_relative_path(Path::new(&filename)) {
@@ -225,7 +394,7 @@ pub fn verify_sha256sum_file(sum_file: &Path) -> Result<Vec<VerifyEntry>, String
                     });
                     continue;
                 }
-                match compute_sha256_only(&canon_target) {
+                match compute_sha256_with_cancel(&canon_target, cancel) {
                     Ok(actual) => {
                         let ok = actual.eq_ignore_ascii_case(&expected);
                         results.push(VerifyEntry {
@@ -241,6 +410,9 @@ pub fn verify_sha256sum_file(sum_file: &Path) -> Result<Vec<VerifyEntry>, String
                         });
                     }
                     Err(e) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err("Checksum verification cancelled".to_owned());
+                        }
                         results.push(VerifyEntry {
                             filename,
                             expected,
@@ -266,18 +438,51 @@ pub fn verify_sha256sum_file(sum_file: &Path) -> Result<Vec<VerifyEntry>, String
     Ok(results)
 }
 
-fn parse_sha256_line(line: &str) -> Option<(String, String)> {
-    let mut parts = line.splitn(2, char::is_whitespace);
-    let hex = parts.next()?.trim();
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+/// Strict GNU `sha256sum` line parser:
+/// - `<64-hex>  <filename>` (text mode)
+/// - `<64-hex> *<filename>` (binary mode)
+/// - `\<64-hex>  <escaped-filename>` or `\<64-hex> *<escaped-filename>` (GNU escaped mode)
+///
+/// Preserves leading/trailing spaces and literal leading `*` in filenames.
+fn parse_sha256_line(line: &str) -> Result<(String, String), String> {
+    let (escaped, rest) = if let Some(after_bs) = line.strip_prefix('\\') {
+        (true, after_bs)
+    } else {
+        (false, line)
+    };
+
+    if rest.len() < 66 || !rest.is_char_boundary(64) || !rest.is_char_boundary(66) {
+        return Err("Malformed checksum line: expected 64-hex digest and separator".to_owned());
     }
-    let rest = parts.next()?.trim_start();
-    let filename = rest.strip_prefix('*').unwrap_or(rest).trim();
+
+    let hex = &rest[..64];
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Malformed checksum line: invalid SHA-256 hex digest".to_owned());
+    }
+
+    let sep = &rest.as_bytes()[64..66];
+    if sep != b"  " && sep != b" *" {
+        return Err(
+            "Malformed checksum line: expected GNU separator ('  ' or ' *')".to_owned(),
+        );
+    }
+
+    let raw_name = &rest[66..];
+    if raw_name.is_empty() {
+        return Err("Malformed checksum line: missing filename".to_owned());
+    }
+
+    let filename = if escaped {
+        unescape_gnu_filename(raw_name)?
+    } else {
+        raw_name.to_owned()
+    };
+
     if filename.is_empty() {
-        return None;
+        return Err("Malformed checksum line: empty filename".to_owned());
     }
-    Some((hex.to_ascii_lowercase(), filename.to_owned()))
+
+    Ok((hex.to_ascii_lowercase(), filename))
 }
 
 fn is_safe_relative_path(path: &Path) -> bool {
@@ -808,7 +1013,7 @@ mod tests {
         let outside = unique_temp_dir("outside");
         let secret = outside.join("secret.txt");
         fs::write(&secret, b"top-secret").unwrap();
-        let secret_hash = compute_sha256_only(&secret).unwrap();
+        let secret_hash = compute_sha256_with_cancel(&secret, &AtomicBool::new(false)).unwrap();
 
         let escape_link = dir.join("escape.txt");
         std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
@@ -820,10 +1025,16 @@ mod tests {
         assert!(!verified[0].ok);
         assert!(verified[0].error.as_deref().unwrap().contains("symlink"));
 
-        // Reject newline in filename when writing manifest.
+        // GNU-escaped newline in filename round-trips cleanly.
         let nl_file = dir.join("bad\nname.txt");
         fs::write(&nl_file, b"abc").unwrap();
-        assert!(write_sha256sum_file(&[nl_file], &dir.join("out.sha256")).is_err());
+        let nl_sum = dir.join("out.sha256");
+        assert_eq!(write_sha256sum_file(&[nl_file], &nl_sum).unwrap(), 1);
+        let nl_raw = fs::read_to_string(&nl_sum).unwrap();
+        assert!(nl_raw.starts_with('\\'), "newline filename must use GNU escape: {nl_raw:?}");
+        let nl_verified = verify_sha256sum_file(&nl_sum).unwrap();
+        assert_eq!(nl_verified.len(), 1);
+        assert!(nl_verified[0].ok, "escaped newline filename must verify: {nl_verified:?}");
 
         // Reject FIFO (non-regular file) immediately without blocking.
         let fifo = dir.join("pipe.fifo");
@@ -833,11 +1044,89 @@ mod tests {
             .is_ok_and(|s| s.success())
         {
             assert!(compute_all_hashes(&fifo).is_err());
-            assert!(compute_sha256_only(&fifo).is_err());
+            assert!(compute_sha256_with_cancel(&fifo, &AtomicBool::new(false)).is_err());
+            assert!(sha256_file_with_cancel(&fifo, &AtomicBool::new(false)).is_err());
             assert!(verify_sha256sum_file(&fifo).is_err());
+            assert!(write_sha256sum_file(&[fifo], &dir.join("fifo.sha256")).is_err());
         }
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn strict_verify_reports_malformed_lines_and_preserves_spaces_stars_and_escapes() {
+        let dir = unique_temp_dir("strict");
+        let sub = dir.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+
+        let lead_space = dir.join(" leading.txt");
+        let trail_space = dir.join("trailing.txt ");
+        let star_name = dir.join("*starred.txt");
+        let backslash_name = dir.join(r"back\slash.txt");
+        let sub_file = sub.join("child.txt");
+
+        fs::write(&lead_space, b"lead").unwrap();
+        fs::write(&trail_space, b"trail").unwrap();
+        fs::write(&star_name, b"star").unwrap();
+        fs::write(&backslash_name, b"bs").unwrap();
+        fs::write(&sub_file, b"child").unwrap();
+
+        let sum_file = dir.join("SHA256SUMS");
+        let written = write_sha256sum_file(
+            &[
+                lead_space.clone(),
+                trail_space.clone(),
+                star_name.clone(),
+                backslash_name.clone(),
+                sub_file.clone(),
+            ],
+            &sum_file,
+        )
+        .unwrap();
+        assert_eq!(written, 5);
+
+        let manifest_text = fs::read_to_string(&sum_file).unwrap();
+        assert!(
+            manifest_text.contains("nested/child.txt"),
+            "subdir relative path must be preserved: {manifest_text}"
+        );
+        assert!(
+            manifest_text.contains(r"back\\slash.txt"),
+            "backslash must be GNU-escaped: {manifest_text}"
+        );
+
+        let verified = verify_sha256sum_file(&sum_file).unwrap();
+        assert_eq!(verified.len(), 5);
+        assert!(
+            verified.iter().all(|e| e.ok),
+            "all special filenames must verify cleanly: {verified:?}"
+        );
+
+        // Also test binary-mode '*' prefix with '*starred.txt' and malformed lines.
+        let star_hash = compute_sha256_with_cancel(&star_name, &AtomicBool::new(false)).unwrap();
+        let mixed = format!(
+            "# comment line\n\n{star_hash} **starred.txt\nnot_a_valid_line_at_all\n{star_hash} single_space_bad.txt\n\\{star_hash}  bad\\qescape.txt\n"
+        );
+        let mixed_sum = dir.join("MIXED.sha256");
+        fs::write(&mixed_sum, mixed).unwrap();
+
+        let mixed_res = verify_sha256sum_file(&mixed_sum).unwrap();
+        assert_eq!(mixed_res.len(), 4, "malformed lines must not be silently skipped: {mixed_res:?}");
+        assert!(mixed_res[0].ok && mixed_res[0].filename == "*starred.txt");
+        assert!(!mixed_res[1].ok && mixed_res[1].error.is_some());
+        assert!(!mixed_res[2].ok && mixed_res[2].error.is_some());
+        assert!(!mixed_res[3].ok && mixed_res[3].error.is_some());
+
+        // Unreadable / missing target in write_sha256sum_file must error instead of silently skipping.
+        let missing = dir.join("does_not_exist.txt");
+        assert!(write_sha256sum_file(&[lead_space.clone(), missing], &dir.join("err.sha256")).is_err());
+
+        // Cancellable sha256_file_with_cancel stops immediately when cancelled.
+        let cancel = AtomicBool::new(true);
+        let err = sha256_file_with_cancel(&lead_space, &cancel).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

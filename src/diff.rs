@@ -71,29 +71,45 @@ struct BoundedFileRead {
     truncated_by_bytes: bool,
 }
 
-/// Computes a fast line-by-line side-by-side diff between `left` and `right` using
-/// `DEFAULT_MAX_DIFF_BYTES` as the per-file read cap and `max_lines` as the per-file line cap.
-pub fn compute_file_diff(
-    left: &Path,
-    right: &Path,
-    max_lines: usize,
-) -> Result<DiffSummary, String> {
-    compute_file_diff_with_limits(left, right, max_lines, DEFAULT_MAX_DIFF_BYTES)
+/// Configuration options for [`compute_file_diff_with_options`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffOptions {
+    pub max_lines: usize,
+    pub max_bytes: usize,
+    /// When `true`, banner sizes use SI decimal units (`KB`/`MB`); otherwise IEC (`KiB`/`MiB`).
+    pub size_decimal: bool,
+    /// When `true`, refuses to read GVFS FUSE mount paths directly.
+    pub block_gvfs: bool,
 }
 
-/// Computes a bounded line-by-line side-by-side diff between `left` and `right`.
-///
-/// Inspects file metadata first and streams at most `max_bytes` / `max_lines` per file so
-/// multi-gigabyte files never freeze the UI or exhaust memory. Binary files (NUL bytes or
-/// invalid UTF-8) are reported gracefully via `DiffSummary::left_is_binary` / `right_is_binary`.
-pub fn compute_file_diff_with_limits(
+impl Default for DiffOptions {
+    fn default() -> Self {
+        Self {
+            max_lines: 2000,
+            max_bytes: DEFAULT_MAX_DIFF_BYTES,
+            size_decimal: false,
+            block_gvfs: true,
+        }
+    }
+}
+
+/// Computes a bounded line-by-line side-by-side diff using explicit [`DiffOptions`]
+/// (including `size_decimal` formatting and optional GVFS protection).
+pub fn compute_file_diff_with_options(
     left: &Path,
     right: &Path,
-    max_lines: usize,
-    max_bytes: usize,
+    opts: DiffOptions,
 ) -> Result<DiffSummary, String> {
-    let left_read = read_bounded_text_lines(left, max_lines, max_bytes)?;
-    let right_read = read_bounded_text_lines(right, max_lines, max_bytes)?;
+    if opts.block_gvfs
+        && (crate::fs_ops::is_gvfs_path(left) || crate::fs_ops::is_gvfs_path(right))
+    {
+        return Err(
+            "Cannot diff files directly on a GVFS remote mount; copy locally first".to_owned(),
+        );
+    }
+
+    let left_read = read_bounded_text_lines(left, opts.max_lines, opts.max_bytes)?;
+    let right_read = read_bounded_text_lines(right, opts.max_lines, opts.max_bytes)?;
 
     if left_read.is_binary || right_read.is_binary {
         let side_desc = match (left_read.is_binary, right_read.is_binary) {
@@ -104,8 +120,8 @@ pub fn compute_file_diff_with_limits(
         };
         let reason = format!(
             "{side_desc} ({} vs {}) — text diff skipped",
-            crate::fs_ops::format_size(left_read.total_bytes),
-            crate::fs_ops::format_size(right_read.total_bytes),
+            crate::fs_ops::format_size_with_format(left_read.total_bytes, opts.size_decimal),
+            crate::fs_ops::format_size_with_format(right_read.total_bytes, opts.size_decimal),
         );
         return Ok(DiffSummary {
             left_path: left.to_path_buf(),
@@ -134,11 +150,11 @@ pub fn compute_file_diff_with_limits(
         if truncated_by_bytes {
             reasons.push(format!(
                 "{} read cap",
-                crate::fs_ops::format_size(max_bytes as u64)
+                crate::fs_ops::format_size_with_format(opts.max_bytes as u64, opts.size_decimal)
             ));
         }
         if truncated_by_lines {
-            reasons.push(format!("{max_lines}-line limit"));
+            reasons.push(format!("{}-line limit", opts.max_lines));
         }
         Some(format!("Truncated at {}", reasons.join(" and ")))
     } else {
@@ -230,9 +246,11 @@ fn read_bounded_text_lines(
     while sniff_taken < sniff_limit {
         let mut chunk = [0u8; 4096];
         let to_read = (sniff_limit - sniff_taken).min(chunk.len());
-        let n = reader
-            .read(&mut chunk[..to_read])
-            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        let n = match reader.read(&mut chunk[..to_read]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed to read {}: {e}", path.display())),
+        };
         if n == 0 {
             break;
         }
@@ -240,7 +258,7 @@ fn read_bounded_text_lines(
         sniff_taken += n;
     }
 
-    let more_after_sniff = total_bytes > sniff_buf.len() as u64;
+    let more_after_sniff = sniff_buf.len() == sniff_limit;
     if is_binary_chunk(&sniff_buf, more_after_sniff) {
         return Ok(BoundedFileRead {
             lines: Vec::new(),
@@ -543,7 +561,15 @@ mod tests {
         fs::write(&a, "line 1\nline 2\nline 3\n").unwrap();
         fs::write(&b, "line 1\nline 2\nline 3\n").unwrap();
 
-        let summary = compute_file_diff(&a, &b, 2000).expect("diff should succeed");
+        let summary = compute_file_diff_with_options(
+            &a,
+            &b,
+            DiffOptions {
+                max_lines: 2000,
+                ..DiffOptions::default()
+            },
+        )
+        .expect("diff should succeed");
         assert_eq!(summary.added, 0);
         assert_eq!(summary.removed, 0);
         assert_eq!(summary.unchanged, 3);
@@ -572,7 +598,15 @@ mod tests {
         )
         .unwrap();
 
-        let summary = compute_file_diff(&a, &b, 2000).expect("diff should succeed");
+        let summary = compute_file_diff_with_options(
+            &a,
+            &b,
+            DiffOptions {
+                max_lines: 2000,
+                ..DiffOptions::default()
+            },
+        )
+        .expect("diff should succeed");
         assert_eq!(summary.unchanged, 3);
         assert_eq!(summary.removed, 1);
         assert_eq!(summary.added, 2);
@@ -605,7 +639,15 @@ mod tests {
         fs::write(&non_utf8, [0xFF, 0xFE, 0xFD, 0x80, 0x81, b'\n']).unwrap();
         fs::write(&text, "plain text\n").unwrap();
 
-        let left_bin = compute_file_diff(&nul_bin, &text, 2000).expect("binary diff returns summary");
+        let left_bin = compute_file_diff_with_options(
+            &nul_bin,
+            &text,
+            DiffOptions {
+                max_lines: 2000,
+                ..DiffOptions::default()
+            },
+        )
+        .expect("binary diff returns summary");
         assert!(left_bin.is_binary());
         assert!(left_bin.left_is_binary);
         assert!(!left_bin.right_is_binary);
@@ -618,13 +660,29 @@ mod tests {
                 .is_some_and(|s| s.to_lowercase().contains("binary"))
         );
 
-        let right_bin = compute_file_diff(&text, &non_utf8, 2000).expect("non-utf8 returns summary");
+        let right_bin = compute_file_diff_with_options(
+            &text,
+            &non_utf8,
+            DiffOptions {
+                max_lines: 2000,
+                ..DiffOptions::default()
+            },
+        )
+        .expect("non-utf8 returns summary");
         assert!(right_bin.is_binary());
         assert!(!right_bin.left_is_binary);
         assert!(right_bin.right_is_binary);
         assert!(right_bin.rows.is_empty());
 
-        let both_bin = compute_file_diff(&nul_bin, &non_utf8, 2000).expect("both binary returns summary");
+        let both_bin = compute_file_diff_with_options(
+            &nul_bin,
+            &non_utf8,
+            DiffOptions {
+                max_lines: 2000,
+                ..DiffOptions::default()
+            },
+        )
+        .expect("both binary returns summary");
         assert!(both_bin.left_is_binary && both_bin.right_is_binary);
         assert!(
             both_bin
@@ -646,7 +704,15 @@ mod tests {
         fs::write(&a, content_a).unwrap();
         fs::write(&b, content_b).unwrap();
 
-        let summary = compute_file_diff(&a, &b, 25).expect("diff should succeed");
+        let summary = compute_file_diff_with_options(
+            &a,
+            &b,
+            DiffOptions {
+                max_lines: 25,
+                ..DiffOptions::default()
+            },
+        )
+        .expect("diff should succeed");
         assert!(summary.truncated);
         assert!(summary.truncated_by_lines);
         assert!(!summary.truncated_by_bytes);
@@ -663,8 +729,16 @@ mod tests {
         fs::write(&huge_b, format!("changed header\n{big_payload}")).unwrap();
 
         // Tiny byte cap (1000 bytes) must truncate by bytes without flagging valid UTF-8 as binary.
-        let byte_capped =
-            compute_file_diff_with_limits(&huge_a, &huge_b, 5000, 1000).expect("byte-capped diff");
+        let byte_capped = compute_file_diff_with_options(
+            &huge_a,
+            &huge_b,
+            DiffOptions {
+                max_lines: 5000,
+                max_bytes: 1000,
+                ..DiffOptions::default()
+            },
+        )
+        .expect("byte-capped diff");
         assert!(!byte_capped.is_binary());
         assert!(byte_capped.truncated);
         assert!(byte_capped.truncated_by_bytes);
@@ -692,9 +766,88 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success())
         {
-            let err = compute_file_diff(&fifo, &regular, 100).unwrap_err();
+            let err = compute_file_diff_with_options(
+                &fifo,
+                &regular,
+                DiffOptions {
+                    max_lines: 100,
+                    ..DiffOptions::default()
+                },
+            )
+            .unwrap_err();
             assert!(err.contains("non-regular"), "unexpected error: {err}");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn more_after_sniff_tolerates_utf8_straddling_8k_and_supports_decimal_and_gvfs_guard() {
+        let dir = unique_temp_dir("sniff-utf8");
+        let a = dir.join("straddle_a.txt");
+        let b = dir.join("straddle_b.txt");
+
+        // Place a 3-byte UTF-8 character ('日' = E6 97 A5) straddling byte index 8192.
+        let mut payload = vec![b'a'; BINARY_SNIFF_BYTES - 1];
+        payload.extend_from_slice("日\nsecond line\n".as_bytes());
+        fs::write(&a, &payload).unwrap();
+        let mut payload_b = payload.clone();
+        payload_b.extend_from_slice(b"third line\n");
+        fs::write(&b, &payload_b).unwrap();
+
+        let summary = compute_file_diff_with_options(
+            &a,
+            &b,
+            DiffOptions {
+                max_lines: 2000,
+                ..DiffOptions::default()
+            },
+        )
+        .expect("straddling UTF-8 must diff cleanly");
+        assert!(!summary.is_binary(), "valid UTF-8 straddling 8 KiB must not be flagged binary");
+        assert_eq!(summary.added, 1);
+
+        // Directly verify that `more_after_sniff` uses `sniff_buf.len() == sniff_limit` logic:
+        // a buffer ending with incomplete UTF-8 at exact sniff limit is tolerated, while a shorter
+        // buffer (true EOF) is rejected as binary.
+        let partial_at_limit = &payload[..BINARY_SNIFF_BYTES];
+        assert!(!is_binary_chunk(partial_at_limit, partial_at_limit.len() == BINARY_SNIFF_BYTES));
+        assert!(is_binary_chunk(partial_at_limit, false));
+
+        // Decimal size formatting option formats binary/truncation banner in KB instead of KiB.
+        let bin = dir.join("bin.dat");
+        fs::write(&bin, vec![0u8; 2048]).unwrap();
+        let dec_bin = compute_file_diff_with_options(
+            &bin,
+            &a,
+            DiffOptions {
+                size_decimal: true,
+                ..DiffOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(dec_bin.is_binary());
+        assert!(
+            dec_bin
+                .truncation_reason
+                .as_deref()
+                .is_some_and(|s| s.contains("KB")),
+            "expected decimal KB unit in banner: {:?}",
+            dec_bin.truncation_reason
+        );
+
+        // GVFS guard blocks remote FUSE paths cleanly.
+        let gvfs = Path::new("/run/user/1000/gvfs/sftp:host=example/file.txt");
+        let gvfs_err = compute_file_diff_with_options(
+            gvfs,
+            &a,
+            DiffOptions {
+                max_lines: 100,
+                ..DiffOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(gvfs_err.contains("GVFS"), "unexpected GVFS error: {gvfs_err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,16 +1,18 @@
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use image::ImageFormat;
 use image::imageops::FilterType;
-
-use crate::fs_ops;
+use image::{DynamicImage, ImageFormat};
 
 const MAX_IMAGE_DIM: u32 = 16_384;
 const MAX_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+static IMG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -84,6 +86,7 @@ pub struct BatchImageReport {
 }
 
 struct ImageJob {
+    generation: u64,
     paths: Vec<PathBuf>,
     cfg: BatchImageConfig,
     cancel: Arc<AtomicBool>,
@@ -91,7 +94,8 @@ struct ImageJob {
 
 pub struct ImageToolsWorker {
     req_tx: Option<Sender<ImageJob>>,
-    res_rx: Receiver<BatchImageReport>,
+    res_rx: Receiver<(u64, BatchImageReport)>,
+    latest_gen: Arc<AtomicU64>,
     active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -109,16 +113,30 @@ impl Drop for ImageToolsWorker {
 impl ImageToolsWorker {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<ImageJob>();
-        let (res_tx, res_rx) = mpsc::channel::<BatchImageReport>();
+        let (res_tx, res_rx) = mpsc::channel::<(u64, BatchImageReport)>();
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let worker_gen = Arc::clone(&latest_gen);
         let active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
         let handle = thread::Builder::new()
             .name("rust-fm-image-tools".to_owned())
             .spawn(move || {
-                while let Ok(job) = req_rx.recv() {
+                while let Ok(mut job) = req_rx.recv() {
+                    // Coalesce bursty runs and process only the latest batch request.
+                    while let Ok(newer) = req_rx.try_recv() {
+                        job = newer;
+                    }
+                    if worker_gen.load(Ordering::SeqCst) != job.generation
+                        || job.cancel.load(Ordering::Relaxed)
+                    {
+                        continue;
+                    }
                     let report =
                         process_images_with_cancel(&job.paths, &job.cfg, &job.cancel);
-                    if res_tx.send(report).is_err() {
+                    if worker_gen.load(Ordering::SeqCst) != job.generation {
+                        continue;
+                    }
+                    if res_tx.send((job.generation, report)).is_err() {
                         break;
                     }
                     repaint_ctx.request_repaint();
@@ -129,19 +147,26 @@ impl ImageToolsWorker {
         Self {
             req_tx: Some(req_tx),
             res_rx,
+            latest_gen,
             active_cancel,
             handle: Some(handle),
         }
     }
 
     pub fn run(&self, paths: Vec<PathBuf>, cfg: BatchImageConfig) {
+        let generation = self.latest_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.cancel();
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.active_cancel.lock() {
             *guard = Some(Arc::clone(&cancel));
         }
         if let Some(tx) = &self.req_tx {
-            let _ = tx.send(ImageJob { paths, cfg, cancel });
+            let _ = tx.send(ImageJob {
+                generation,
+                paths,
+                cfg,
+                cancel,
+            });
         }
     }
 
@@ -154,19 +179,15 @@ impl ImageToolsWorker {
     }
 
     pub fn poll(&self) -> Option<BatchImageReport> {
+        let current = self.latest_gen.load(Ordering::SeqCst);
         let mut latest = None;
-        while let Ok(r) = self.res_rx.try_recv() {
-            latest = Some(r);
+        while let Ok((generation, r)) = self.res_rx.try_recv() {
+            if generation == current {
+                latest = Some(r);
+            }
         }
         latest
     }
-}
-
-/// Processes a batch of images synchronously (format conversion, aspect-preserving downscale,
-/// and 90°/180°/270° rotation). Never overwrites existing files.
-#[cfg(test)]
-pub fn process_images_sync(paths: &[PathBuf], cfg: &BatchImageConfig) -> BatchImageReport {
-    process_images_with_cancel(paths, cfg, &AtomicBool::new(false))
 }
 
 fn process_images_with_cancel(
@@ -182,10 +203,14 @@ fn process_images_with_cancel(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        match process_single_image(src, cfg) {
-            Ok(dest) => {
+        match process_single_image(src, cfg, cancel) {
+            Ok(Some(dest)) => {
                 succeeded += 1;
                 outputs.push(dest);
+            }
+            Ok(None) => {
+                // Cancelled mid-image cleanly without leaving partial output.
+                break;
             }
             Err(err) => {
                 failed.push((src.clone(), err));
@@ -200,8 +225,16 @@ fn process_images_with_cancel(
     }
 }
 
-fn process_single_image(src: &Path, cfg: &BatchImageConfig) -> Result<PathBuf, String> {
-    let meta = std::fs::metadata(src).map_err(|e| format!("Cannot inspect image: {e}"))?;
+fn process_single_image(
+    src: &Path,
+    cfg: &BatchImageConfig,
+    cancel: &AtomicBool,
+) -> Result<Option<PathBuf>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+
+    let meta = fs::metadata(src).map_err(|e| format!("Cannot inspect image: {e}"))?;
     if !meta.is_file() {
         return Err("Cannot process non-regular file".to_owned());
     }
@@ -209,11 +242,10 @@ fn process_single_image(src: &Path, cfg: &BatchImageConfig) -> Result<PathBuf, S
     let parent_dir = src
         .parent()
         .ok_or_else(|| "Image has no parent directory".to_owned())?;
-    let stem = src
+    let stem_os = src
         .file_stem()
-        .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("image");
+        .unwrap_or_else(|| OsStr::new("image"));
 
     let mut reader = image::ImageReader::open(src)
         .map_err(|e| format!("Cannot open image: {e}"))?
@@ -225,9 +257,17 @@ fn process_single_image(src: &Path, cfg: &BatchImageConfig) -> Result<PathBuf, S
     limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
     reader.limits(limits);
 
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+
     let mut img = reader
         .decode()
         .map_err(|e| format!("Cannot decode image: {e}"))?;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
 
     img = match cfg.rotate {
         RotateOp::None => img,
@@ -239,6 +279,9 @@ fn process_single_image(src: &Path, cfg: &BatchImageConfig) -> Result<PathBuf, S
     let max_w = cfg.max_width.filter(|&w| w > 0);
     let max_h = cfg.max_height.filter(|&h| h > 0);
     if max_w.is_some() || max_h.is_some() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let limit_w = max_w.unwrap_or(u32::MAX);
         let limit_h = max_h.unwrap_or(u32::MAX);
         if img.width() > limit_w || img.height() > limit_h {
@@ -246,23 +289,149 @@ fn process_single_image(src: &Path, cfg: &BatchImageConfig) -> Result<PathBuf, S
         }
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+
     let (target_fmt, ext) = resolve_output_format(src, cfg.format);
+    let normalized = normalize_for_format(img, target_fmt)?;
+
     let clean_suffix: String = cfg
         .suffix
         .trim()
         .chars()
         .filter(|c| !matches!(c, '/' | '\\' | '\0'))
         .collect();
-    let file_name = format!("{stem}{clean_suffix}.{ext}");
-    let dest = fs_ops::unique_destination(parent_dir, &file_name);
+    let mut stem_with_suffix = OsString::from(stem_os);
+    stem_with_suffix.push(&clean_suffix);
 
-    if target_fmt == ImageFormat::Jpeg {
-        let rgb = image::DynamicImage::ImageRgb8(img.to_rgb8());
-        rgb.save_with_format(&dest, ImageFormat::Jpeg)
-            .map_err(|e| format!("Failed to save JPEG: {e}"))?;
-    } else {
-        img.save_with_format(&dest, target_fmt)
-            .map_err(|e| format!("Failed to save image: {e}"))?;
+    let dest = save_image_atomic(parent_dir, &stem_with_suffix, ext, &normalized, target_fmt)?;
+    Ok(Some(dest))
+}
+
+fn flatten_to_rgb8_on_white(img: &DynamicImage) -> image::RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = image::RgbImage::new(w, h);
+    for (dst_px, src_px) in out.pixels_mut().zip(rgba.pixels()) {
+        let [r, g, b, a] = src_px.0;
+        let alpha = u16::from(a);
+        let inv = 255u16 - alpha;
+        let blend = |c: u8| -> u8 { ((u16::from(c) * alpha + 255 * inv + 127) / 255) as u8 };
+        *dst_px = image::Rgb([blend(r), blend(g), blend(b)]);
+    }
+    out
+}
+
+fn normalize_for_format(img: DynamicImage, fmt: ImageFormat) -> Result<DynamicImage, String> {
+    match fmt {
+        ImageFormat::Jpeg => Ok(DynamicImage::ImageRgb8(flatten_to_rgb8_on_white(&img))),
+        ImageFormat::WebP => {
+            if img.color().has_alpha() {
+                Ok(DynamicImage::ImageRgba8(img.to_rgba8()))
+            } else {
+                Ok(DynamicImage::ImageRgb8(img.to_rgb8()))
+            }
+        }
+        ImageFormat::Bmp => {
+            if matches!(img, DynamicImage::ImageLuma8(_)) {
+                Ok(img)
+            } else if img.color().has_alpha() {
+                Ok(DynamicImage::ImageRgba8(img.to_rgba8()))
+            } else {
+                Ok(DynamicImage::ImageRgb8(img.to_rgb8()))
+            }
+        }
+        ImageFormat::Gif => Ok(DynamicImage::ImageRgba8(img.to_rgba8())),
+        ImageFormat::Ico => {
+            if img.width() > 256 || img.height() > 256 {
+                return Err(format!(
+                    "ICO format supports dimensions up to 256×256 (got {}×{})",
+                    img.width(),
+                    img.height()
+                ));
+            }
+            Ok(DynamicImage::ImageRgba8(img.to_rgba8()))
+        }
+        ImageFormat::Png => match img {
+            DynamicImage::ImageRgb32F(_) => Ok(DynamicImage::ImageRgb16(img.to_rgb16())),
+            DynamicImage::ImageRgba32F(_) => Ok(DynamicImage::ImageRgba16(img.to_rgba16())),
+            other => Ok(other),
+        },
+        _ => Ok(img),
+    }
+}
+
+fn unique_destination_os(parent_dir: &Path, stem_with_suffix: &OsStr, ext: &str) -> PathBuf {
+    let build_name = |copy_suffix: Option<&str>| -> OsString {
+        let mut name = OsString::from(stem_with_suffix);
+        if let Some(cs) = copy_suffix {
+            name.push(cs);
+        }
+        name.push(".");
+        name.push(ext);
+        name
+    };
+
+    let candidate = parent_dir.join(build_name(None));
+    if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
+        return candidate;
+    }
+
+    for n in 1u32..10_000 {
+        let suffix = if n == 1 {
+            " (copy)".to_owned()
+        } else {
+            format!(" (copy {n})")
+        };
+        let next = parent_dir.join(build_name(Some(&suffix)));
+        if !next.exists() && fs::symlink_metadata(&next).is_err() {
+            return next;
+        }
+    }
+
+    let mut fallback = build_name(None);
+    fallback.push(".copy");
+    parent_dir.join(fallback)
+}
+
+fn save_image_atomic(
+    parent_dir: &Path,
+    stem_with_suffix: &OsStr,
+    ext: &str,
+    img: &DynamicImage,
+    fmt: ImageFormat,
+) -> Result<PathBuf, String> {
+    let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent_dir.join(format!(".rust-fm-img.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed to create temporary output file: {e}"))?;
+        let mut writer = BufWriter::new(file);
+        img.write_to(&mut writer, fmt)
+            .map_err(|e| format!("Failed to encode image: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to flush encoded image: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let dest = unique_destination_os(parent_dir, stem_with_suffix, ext);
+    if let Err(e) = fs::rename(&tmp_path, &dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to finalize saved image: {e}"));
     }
 
     Ok(dest)
@@ -283,6 +452,8 @@ fn resolve_output_format(src: &Path, fmt: OutputFormat) -> (ImageFormat, &'stati
                 Some("jpg" | "jpeg") => (ImageFormat::Jpeg, "jpg"),
                 Some("webp") => (ImageFormat::WebP, "webp"),
                 Some("bmp") => (ImageFormat::Bmp, "bmp"),
+                Some("gif") => (ImageFormat::Gif, "gif"),
+                Some("ico") => (ImageFormat::Ico, "ico"),
                 _ => (ImageFormat::Png, "png"),
             }
         }
@@ -293,6 +464,10 @@ fn resolve_output_format(src: &Path, fmt: OutputFormat) -> (ImageFormat, &'stati
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn process_images_sync(paths: &[PathBuf], cfg: &BatchImageConfig) -> BatchImageReport {
+        process_images_with_cancel(paths, cfg, &AtomicBool::new(false))
+    }
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -442,6 +617,133 @@ mod tests {
             assert_eq!(rep.failed.len(), 1);
             assert!(rep.failed[0].1.contains("non-regular"));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_grayscale_and_16bit_for_webp_and_bmp_and_composites_jpeg_on_white() {
+        let dir = unique_temp_dir("color-norm");
+
+        // Grayscale L8, Grayscale+Alpha La8, and 16-bit L16 / Rgba16 PNG inputs.
+        let gray_l8 = dir.join("gray_l8.png");
+        image::GrayImage::from_pixel(16, 16, image::Luma([128]))
+            .save_with_format(&gray_l8, ImageFormat::Png)
+            .unwrap();
+
+        let gray_la8 = dir.join("gray_la8.png");
+        image::GrayAlphaImage::from_pixel(16, 16, image::LumaA([200, 128]))
+            .save_with_format(&gray_la8, ImageFormat::Png)
+            .unwrap();
+
+        let img_16 = dir.join("rgb16.png");
+        image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_pixel(
+            16,
+            16,
+            image::Rgb([40_000, 20_000, 10_000]),
+        )
+        .save_with_format(&img_16, ImageFormat::Png)
+        .unwrap();
+
+        for fmt in [OutputFormat::WebP, OutputFormat::Bmp] {
+            let cfg = BatchImageConfig {
+                format: fmt,
+                max_width: None,
+                max_height: None,
+                rotate: RotateOp::None,
+                suffix: "_conv".to_owned(),
+            };
+            let rep = process_images_sync(
+                &[gray_l8.clone(), gray_la8.clone(), img_16.clone()],
+                &cfg,
+            );
+            assert_eq!(rep.succeeded, 3, "expected all 3 to convert to {fmt:?}: {:?}", rep.failed);
+            assert!(rep.failed.is_empty());
+            for out in &rep.outputs {
+                assert!(fs::metadata(out).unwrap().len() > 0);
+                let dec = image::open(out).expect("converted output must decode");
+                assert_eq!((dec.width(), dec.height()), (16, 16));
+            }
+        }
+
+        // Transparent RGBA -> JPEG must composite over white (not black).
+        let transparent = dir.join("trans.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 0]))
+            .save_with_format(&transparent, ImageFormat::Png)
+            .unwrap();
+        let jpg_cfg = BatchImageConfig {
+            format: OutputFormat::Jpeg,
+            max_width: None,
+            max_height: None,
+            rotate: RotateOp::None,
+            suffix: "_jpg".to_owned(),
+        };
+        let rep_jpg = process_images_sync(std::slice::from_ref(&transparent), &jpg_cfg);
+        assert_eq!(rep_jpg.succeeded, 1);
+        let decoded_jpg = image::open(&rep_jpg.outputs[0]).unwrap().to_rgb8();
+        let px = decoded_jpg.get_pixel(8, 8).0;
+        assert!(
+            px[0] >= 250 && px[1] >= 250 && px[2] >= 250,
+            "transparent pixel saved to JPEG must composite over white, got {px:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_original_preserves_gif_ico_non_utf8_stem_and_atomic_save_leaves_no_zero_byte_file() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = unique_temp_dir("gif-ico-atomic");
+
+        // .gif KeepOriginal stays .gif
+        let src_gif = dir.join("anim.gif");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 200, 30, 255]))
+            .save_with_format(&src_gif, ImageFormat::Gif)
+            .unwrap();
+        let keep_cfg = BatchImageConfig {
+            format: OutputFormat::KeepOriginal,
+            max_width: None,
+            max_height: None,
+            rotate: RotateOp::None,
+            suffix: "_out".to_owned(),
+        };
+        let r_gif = process_images_sync(std::slice::from_ref(&src_gif), &keep_cfg);
+        assert_eq!(r_gif.succeeded, 1, "gif KeepOriginal failed: {:?}", r_gif.failed);
+        assert_eq!(r_gif.outputs[0].extension().and_then(|e| e.to_str()), Some("gif"));
+
+        // .ico KeepOriginal stays .ico when <= 256x256
+        let src_ico = dir.join("icon.ico");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([200, 50, 50, 255]))
+            .save_with_format(&src_ico, ImageFormat::Ico)
+            .unwrap();
+        let r_ico = process_images_sync(std::slice::from_ref(&src_ico), &keep_cfg);
+        assert_eq!(r_ico.succeeded, 1, "ico KeepOriginal failed: {:?}", r_ico.failed);
+        assert_eq!(r_ico.outputs[0].extension().and_then(|e| e.to_str()), Some("ico"));
+
+        // Oversized image saved to ICO errors cleanly and leaves NO 0-byte dest or temp file.
+        let big_ico_src = dir.join("too_big.ico");
+        image::RgbaImage::from_pixel(300, 300, image::Rgba([1, 2, 3, 255]))
+            .save_with_format(&big_ico_src, ImageFormat::Png)
+            .unwrap();
+        let r_big = process_images_sync(std::slice::from_ref(&big_ico_src), &keep_cfg);
+        assert_eq!(r_big.succeeded, 0);
+        assert_eq!(r_big.failed.len(), 1);
+        assert!(!dir.join("too_big_out.ico").exists(), "failed encode must not leave 0-byte dest");
+        let stray_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".rust-fm-img."))
+            .collect();
+        assert!(stray_tmps.is_empty(), "failed encode must not leave stray temp files: {stray_tmps:?}");
+
+        // Non-UTF-8 stem preserved in output filename.
+        let raw_src = dir.join(OsStr::from_bytes(b"img_\xff_stem.png"));
+        write_sample_rgba_png(&raw_src, 16, 16);
+        let r_raw = process_images_sync(std::slice::from_ref(&raw_src), &keep_cfg);
+        assert_eq!(r_raw.succeeded, 1);
+        let expected_name = OsStr::from_bytes(b"img_\xff_stem_out.png");
+        assert_eq!(r_raw.outputs[0].file_name(), Some(expected_name));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

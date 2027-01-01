@@ -1,4 +1,10 @@
-use std::fs;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+#[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,7 +27,13 @@ pub fn list_templates_in(dir: &Path) -> Vec<FileTemplate> {
 
     let mut templates = Vec::new();
     for entry in read_dir.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let raw_name = entry.file_name();
+        #[cfg(unix)]
+        if raw_name.as_bytes().starts_with(b".") {
+            continue;
+        }
+        let name = raw_name.to_string_lossy().into_owned();
+        #[cfg(not(unix))]
         if name.starts_with('.') {
             continue;
         }
@@ -59,6 +71,160 @@ pub fn list_templates() -> Vec<FileTemplate> {
         .unwrap_or_default()
 }
 
+const MAX_UNIQUE_COPY_ATTEMPTS: u32 = 10_000;
+
+#[cfg(unix)]
+fn split_stem_and_ext_bytes(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
+    const COMPOUND_EXTS: &[&[u8]] = &[
+        b".tar.gz",
+        b".tar.xz",
+        b".tar.zst",
+        b".tar.bz2",
+        b".tar.lz4",
+    ];
+    for compound in COMPOUND_EXTS {
+        if bytes.len() > compound.len() {
+            let split_at = bytes.len() - compound.len();
+            let (stem, tail) = bytes.split_at(split_at);
+            if !stem.is_empty() && tail.eq_ignore_ascii_case(compound) {
+                return (stem, Some(&tail[1..]));
+            }
+        }
+    }
+
+    if let Some(dot_idx) = bytes.iter().rposition(|&b| b == b'.')
+        && dot_idx > 0
+        && dot_idx + 1 < bytes.len()
+    {
+        return (&bytes[..dot_idx], Some(&bytes[dot_idx + 1..]));
+    }
+    (bytes, None)
+}
+
+fn candidate_copy_name(file_name: &OsStr, attempt: u32) -> OsString {
+    if attempt == 0 {
+        return file_name.to_os_string();
+    }
+    let suffix = if attempt == 1 {
+        " (copy)".to_owned()
+    } else {
+        format!(" (copy {attempt})")
+    };
+
+    #[cfg(unix)]
+    {
+        let bytes = file_name.as_bytes();
+        let (stem, ext) = split_stem_and_ext_bytes(bytes);
+        let mut out = Vec::with_capacity(bytes.len() + suffix.len() + 2);
+        match ext {
+            Some(e) if !stem.is_empty() => {
+                out.extend_from_slice(stem);
+                out.extend_from_slice(suffix.as_bytes());
+                out.push(b'.');
+                out.extend_from_slice(e);
+            }
+            _ => {
+                out.extend_from_slice(bytes);
+                out.extend_from_slice(suffix.as_bytes());
+            }
+        }
+        OsString::from_vec(out)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let name_str = file_name.to_string_lossy();
+        let (stem, ext) = crate::fs_ops::split_stem_and_ext(&name_str);
+        let new_name = match ext {
+            Some(e) if !stem.is_empty() => format!("{stem}{suffix}.{e}"),
+            _ => format!("{name_str}{suffix}"),
+        };
+        OsString::from(new_name)
+    }
+}
+
+fn validate_single_filename(file_name: &OsStr) -> Result<(), String> {
+    if file_name.is_empty() || file_name == OsStr::new(".") || file_name == OsStr::new("..") {
+        return Err(format!("Invalid filename: {:?}", file_name));
+    }
+    #[cfg(unix)]
+    if file_name
+        .as_bytes()
+        .iter()
+        .any(|&b| b == b'/' || b == 0)
+    {
+        return Err(format!("Invalid filename: {:?}", file_name));
+    }
+    Ok(())
+}
+
+/// Atomically copies `src_path` into a newly created (`O_CREAT | O_EXCL`) unique file in `dest_dir`.
+/// Never overwrites existing files or follows symlinks at the destination path, and ensures the
+/// created file is user-writable (`(src_mode & 0o777) | 0o600`, masked by process umask).
+fn atomic_copy_unique(
+    src_path: &Path,
+    dest_dir: &Path,
+    file_name: &OsStr,
+    action_label: &str,
+) -> Result<PathBuf, String> {
+    validate_single_filename(file_name)?;
+    let mut src = File::open(src_path).map_err(|e| {
+        format!(
+            "Failed to open source file {}: {e}",
+            src_path.display()
+        )
+    })?;
+    let src_meta = src.metadata().map_err(|e| {
+        format!(
+            "Failed to inspect source file {}: {e}",
+            src_path.display()
+        )
+    })?;
+    if !src_meta.is_file() {
+        return Err(format!("Source is not a regular file: {}", src_path.display()));
+    }
+
+    #[cfg(unix)]
+    let target_mode = (src_meta.permissions().mode() & 0o777) | 0o600;
+
+    for attempt in 0..MAX_UNIQUE_COPY_ATTEMPTS {
+        let candidate_name = candidate_copy_name(file_name, attempt);
+        let dest = dest_dir.join(&candidate_name);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(target_mode);
+
+        match opts.open(&dest) {
+            Ok(mut dst) => {
+                if let Err(e) = io::copy(&mut src, &mut dst) {
+                    drop(dst);
+                    let _ = fs::remove_file(&dest);
+                    return Err(format!(
+                        "Failed to {action_label} '{}': {e}",
+                        file_name.to_string_lossy()
+                    ));
+                }
+                return Ok(dest);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to {action_label} '{}': {e}",
+                    file_name.to_string_lossy()
+                ));
+            }
+        }
+    }
+
+    Err(format!(
+        "Failed to {action_label} '{}': too many existing copies in {}",
+        file_name.to_string_lossy(),
+        dest_dir.display()
+    ))
+}
+
 /// Copies `template` into `dest_dir` using a unique filename so existing files are never overwritten.
 pub fn create_from_template(template: &FileTemplate, dest_dir: &Path) -> Result<PathBuf, String> {
     if !template.path.is_file() {
@@ -74,14 +240,19 @@ pub fn create_from_template(template: &FileTemplate, dest_dir: &Path) -> Result<
         ));
     }
 
-    let dest = crate::fs_ops::unique_destination(dest_dir, &template.name);
-    fs::copy(&template.path, &dest).map_err(|e| {
-        format!(
-            "Failed to create file from template '{}': {e}",
-            template.name
-        )
-    })?;
-    Ok(dest)
+    // Preserve exact non-UTF-8 filename bytes from `template.path` when `template.name` is its
+    // display representation, while still honoring custom names in synthetic `FileTemplate` values.
+    let target_name: &OsStr = match template.path.file_name() {
+        Some(raw) if raw.to_string_lossy() == template.name => raw,
+        _ => OsStr::new(&template.name),
+    };
+
+    atomic_copy_unique(
+        &template.path,
+        dest_dir,
+        target_name,
+        "create file from template",
+    )
 }
 
 /// Saves `src_file` into `templates_root` (creating `templates_root` if missing) without overwriting existing templates.
@@ -91,7 +262,6 @@ pub fn save_as_template(src_file: &Path, templates_root: &Path) -> Result<PathBu
     }
     let file_name = src_file
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
         .ok_or_else(|| format!("Invalid source filename: {}", src_file.display()))?;
 
@@ -102,10 +272,7 @@ pub fn save_as_template(src_file: &Path, templates_root: &Path) -> Result<PathBu
         )
     })?;
 
-    let dest = crate::fs_ops::unique_destination(templates_root, &file_name);
-    fs::copy(src_file, &dest)
-        .map_err(|e| format!("Failed to save template '{}': {e}", file_name))?;
-    Ok(dest)
+    atomic_copy_unique(src_file, templates_root, file_name, "save template")
 }
 
 #[cfg(test)]
@@ -181,6 +348,84 @@ mod tests {
         assert_ne!(saved2, saved1);
         assert_eq!(fs::read_to_string(&saved1).unwrap(), "v1");
         assert_eq!(fs::read_to_string(&saved2).unwrap(), "v2");
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_from_template_uses_o_excl_avoids_symlinks_and_makes_readonly_template_writable() {
+        let work = unique_temp_dir("atomic_perms");
+        let tpl_dir = work.join("tpls");
+        let dest_dir = work.join("dest");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let tpl_file = tpl_dir.join("Note.md");
+        fs::write(&tpl_file, "readonly body").unwrap();
+        fs::set_permissions(&tpl_file, fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Pre-populate destination with a symlink to a victim file AND a dangling symlink at `(copy)`.
+        let victim = work.join("victim.txt");
+        fs::write(&victim, "DO NOT OVERWRITE").unwrap();
+        std::os::unix::fs::symlink(&victim, dest_dir.join("Note.md")).unwrap();
+        std::os::unix::fs::symlink(
+            work.join("nonexistent_target"),
+            dest_dir.join("Note (copy).md"),
+        )
+        .unwrap();
+
+        let tpl = &list_templates_in(&tpl_dir)[0];
+        let created = create_from_template(tpl, &dest_dir).expect("atomic create");
+        assert_eq!(created, dest_dir.join("Note (copy 2).md"));
+        assert_eq!(fs::read_to_string(&created).unwrap(), "readonly body");
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "DO NOT OVERWRITE",
+            "symlink target must never be overwritten"
+        );
+        assert!(
+            !work.join("nonexistent_target").exists(),
+            "dangling symlink target must never be created"
+        );
+
+        let mode = fs::metadata(&created).unwrap().permissions().mode();
+        assert_ne!(
+            mode & 0o200,
+            0,
+            "file created from 0444 template must be user-writable, got {:o}",
+            mode & 0o777
+        );
+        fs::write(&created, "user edit works").expect("created file must be editable");
+
+        let _ = fs::set_permissions(&tpl_file, fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn templates_preserve_non_utf8_filenames() {
+        let work = unique_temp_dir("non_utf8");
+        let src_dir = work.join("src");
+        let tpl_dir = work.join("tpls");
+        let dest_dir = work.join("dest");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let raw_name = OsString::from_vec(b"draft_\xff_v1.txt".to_vec());
+        let src_path = src_dir.join(&raw_name);
+        fs::write(&src_path, "raw bytes payload").unwrap();
+
+        let saved = save_as_template(&src_path, &tpl_dir).expect("save non-utf8 template");
+        assert_eq!(saved.file_name(), Some(raw_name.as_os_str()));
+
+        let listed = list_templates_in(&tpl_dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, saved);
+
+        let created = create_from_template(&listed[0], &dest_dir).expect("create non-utf8 file");
+        assert_eq!(created.file_name(), Some(raw_name.as_os_str()));
+        assert_eq!(fs::read_to_string(&created).unwrap(), "raw bytes payload");
 
         let _ = fs::remove_dir_all(&work);
     }

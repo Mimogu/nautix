@@ -1,28 +1,28 @@
-# Controls audit · 31 Dec 2026
+# Controls audit · 01 Jan 2027
 
-This is a source inventory, not a claim that all bindings work on live Wayland. `src/shortcuts.rs` defines 29 configurable actions. Also inspect `src/app.rs::handle_shortcuts` before adding a chord: several common commands are handled separately. The two lists are not interchangeable.
+This is a source inventory, not a claim that all bindings work on live Wayland. `src/shortcuts.rs` defines 37 configurable actions (including Dolphin `F4` embedded terminal, `Shift+F4` external terminal, `F7` Folders Tree, `Ctrl+Shift+Y` Sync Other Pane, `Shift+F5`/`Shift+F6` Copy/Move to Other Pane, `Ctrl+Shift+S` Unselect Pattern, and `Ctrl+Alt+V` Adjust View Display Style). Also inspect `src/app.rs::handle_shortcuts` before adding a chord: several common commands are handled separately. The two lists are not interchangeable.
 
 | Area | Defaults in the configurable registry |
 |---|---|
 | Windows and tabs | Ctrl+T new tab · Ctrl+W close · Ctrl+Shift+T reopen · Ctrl+Alt+P pin · Ctrl+Shift+W new window |
 | Create and change | Ctrl+N new folder · Ctrl+Alt+N new file · Ctrl+Shift+D duplicate · F2 rename · Delete Trash · Shift+Delete permanent delete |
-| Inspect | Alt+Enter properties · Space Quick Look · Ctrl+P preview · Ctrl+U disk usage |
-| Navigation | F3 split · Ctrl+H hidden · Ctrl+B sidebar · F5 refresh · Ctrl+J connect |
-| Find | Ctrl+F filter · Ctrl+Shift+F search · Ctrl+Shift+U duplicate finder |
-| Tools | Ctrl+Shift+P palette · Ctrl+backtick command drawer · F4 terminal |
+| Inspect & Views | Alt+Enter properties · Space Selection Mode · Shift+Space Quick Look · Ctrl+P / F11 preview · Ctrl+U disk usage · Ctrl+Alt+V Adjust View Display Style |
+| Navigation & Panes | F3 split (close active pane) · Ctrl+Shift+Y sync other pane · Shift+F5/F6 copy/move to other pane · Ctrl+H hidden · Ctrl+B sidebar · F7 folders tree · F5 refresh · Ctrl+J connect |
+| Find & Select | Ctrl+F filter · Ctrl+Shift+F faceted search · Ctrl+Shift+S unselect pattern · Ctrl+Shift+U duplicate finder |
+| Tools | Ctrl+Shift+P palette · Ctrl+backtick command drawer · F4 embedded terminal · Shift+F4 external terminal |
 | Configuration | Ctrl+, settings · F1 shortcut help · Ctrl+Shift+L theme |
 
 **Keyboard test recipe:** Verify every action from a file pane, then with rename, search, a modal and the shortcut recorder focused. Capture a non-default chord, cancel with Escape, assign, restart, try old and new chords, reset just that action, then reset all. Compare the effective label in menus, tooltips and help with the shortcut that actually fires. Check collisions with both rebinding targets and fixed commands (copy, cut, paste, undo, redo, select all). A single input should never perform two unrelated actions.
 
-**Status update (31 Dec 2026):** `KEY-01`, `KEY-03`, and `KEY-04` plus recorder isolation, MDI `Escape`, dynamic labels, location bar autocomplete (`ArrowUp`/`ArrowDown`/`Tab`/`Enter`/`Escape` with `set_focus_lock_filter`), and Command Palette coverage are verified in headless tests (`234 passed, 0 failed`):
+**Status update (01 Jan 2027):** `KEY-01`, `KEY-03`, and `KEY-04` plus recorder isolation, MDI `Escape`, dynamic labels, location bar autocomplete (`ArrowUp`/`ArrowDown`/`Tab`/`Enter`/`Escape` with `set_focus_lock_filter`), and Command Palette coverage are verified in headless tests:
 - `handle_shortcuts` is gated on `rebinding_action.is_none()` (pressing `Delete` while recording never trashes files) and clears recorder state on Settings close or tab switch.
-- Global `CommandDrawer` toggle reads `shortcut_store.chord(ShortcutAction::CommandDrawer)`, `PinCurrentTab` routes through `toggle_pin_tab`, Quick Look guards `ArrowLeft`/`ArrowRight`, fixed shortcuts enforce `!ctrl`/`!alt`/`!shift`, and all 16 MDI floating windows close on consumed `Escape` (cancelling `DuplicateFinder`/`ImageTools` workers).
-- Toolbar tooltips, overflow menu, tab bar, Dolphin/Thunar context menus, F1 Help (including `NewWindow`, duplicate Quick Look row removed), Settings checkboxes, and Command Palette (all 29 rebindable actions exposed with `in_trash` guards) read dynamic chords from `ShortcutStore`.
+- Global `CommandDrawer` toggle reads `shortcut_store.chord(ShortcutAction::CommandDrawer)`, `PinCurrentTab` routes through `toggle_pin_tab`, Quick Look guards `ArrowLeft`/`ArrowRight`, fixed shortcuts enforce `!ctrl`/`!alt`/`!shift`, and all 17 MDI floating windows close on consumed `Escape` (cancelling `DuplicateFinder`/`ImageTools` workers; skipped while the embedded PTY terminal is focused).
+- Toolbar tooltips, overflow menu, tab bar, Dolphin/Thunar context menus, F1 Help, Settings checkboxes, and Command Palette (all 37 rebindable actions exposed with `in_trash` guards) read dynamic chords from `ShortcutStore`.
 - `ShortcutStore::load_from` validates conflicts while preserving saved swaps. Live Wayland pointer/keyboard checks remain open.
 
 ## Settings checklist
 
-`src/fs_ops.rs` defines 73 preference fields (removed dead `show_bookmarks_sidebar` and redundant `grid_mode`/`thumb_size` struct fields while preserving backward-compatible INI load migration and derived save keys), including session state. `src/app.rs` lists eight Material 3 card-based tabs with `theme::m3_switch` toggle rows. In a temporary profile, test each tab by pointer and keyboard; change a value, inspect its live effect, restart, then restore defaults and compare with the original profile. Track persisted state outside `FmPrefs` separately.
+`src/fs_ops.rs` defines 86 preference fields (removed dead `show_bookmarks_sidebar` and redundant `grid_mode`/`thumb_size` struct fields while preserving backward-compatible INI load migration and derived save keys; added `confirm_dnd_action`, `show_folders_panel`, `show_hidden_places`, and `show_col_{ext,owner,group,link_target,created,rating,comment,tags}`), including session state. `src/app.rs` lists eight Material 3 card-based tabs with `theme::m3_switch` toggle rows. In a temporary profile, test each tab by pointer and keyboard; change a value, inspect its live effect, restart, then restore defaults and compare with the original profile. Track persisted state outside `FmPrefs` separately.
 
 | Tab | First round-trip to check |
 |---|---|
@@ -63,6 +63,8 @@ Every field in `FmPrefs`, grouped by source default. These are not necessarily t
 | true, true, false | `dirs_first`, `natural_sort`, `case_sensitive_sort` | Mixed case, accented names, dotfiles and numbered files. |
 | none, binary, iso | `group_by`, `size_format`, `date_format` | Group headings match sort order; properties agree with list. |
 | true | `show_col_type`, `show_col_size`, `show_col_modified`, `show_col_perms` | Responsive hiding must not rewrite explicit visibility choices. |
+| true, false, false | `confirm_dnd_action`, `show_folders_panel`, `show_hidden_places` | DnD popup menu (`Shift`/`Ctrl`/`Ctrl+Shift` bypass), `F7` folders tree, hidden places visibility. |
+| false | `show_col_ext`, `show_col_owner`, `show_col_group`, `show_col_link_target`, `show_col_created`, `show_col_rating`, `show_col_comment`, `show_col_tags` | Toggle via Details View right-click column header picker or Settings → Views & Sorting. |
 | true | `thumbs_enabled`, `thumbs_images`, `thumbs_videos`, `thumbs_audio`, `thumbs_pdfs`, `thumbs_svgs`, `folder_previews` | Check global switch over per-type choices (including embedded audio covers) and cached previews. |
 | 25, 64 | `max_thumb_image_mb`, `max_text_preview_kb` | Check just below/at/above limits and truncated multibyte text. |
 | auto, empty | `custom_terminal`, `hidden_toolbar_items` | Missing terminal; toolbar recovery and independent reset. |
@@ -78,7 +80,8 @@ Serialization uses repeated entries `bookmark`, `session_tab`, `recent` and `hid
 | Double-click whitespace | `app.rs:7359–7375` | Parent only if enabled; not when finishing a drag or editing. |
 | Folder → PLACES heading | `app.rs::pin_dropped_places` | Pins all valid unique dropped folders in order without moving and reports ignored duplicates/non-folders (`DND-01`, verified headless; verify live Wayland DnD). |
 | Place row → place row | `app.rs:5353–5372,6329+` | Reorder, reopen app and verify order. No filesystem move. |
-| Files → place row / pane header / folder row | `app.rs:5373–5383,6430–6434,7030–7036` | Internal drop: Ctrl copies, otherwise moves. Verify exact destination and feedback before release. |
+| Files → folder / crumb / place / tree / drive / split / tab | `app.rs::handle_internal_drop` | Internal drop: `Shift` moves, `Ctrl` copies, `Ctrl+Shift` symlinks; no modifier opens Dolphin `Move Here / Copy Here / Link Here / Cancel` popup when `confirm_dnd_action=true`. |
+| Details View column header right-click | `app.rs::render_file_list` | Checkbox toggles for all 12 optional columns (`Ext`, `Type`, `Size`, `Modified`, `Created`, `Owner`, `Group`, `Perms`, `Link Target`, `Rating`, `Tags`, `Comment`) + `Reset Column Widths`. |
 | Location / breadcrumb bar | `app.rs::render_toolbar`, `fs_ops::list_location_suggestions` | Click any breadcrumb segment to navigate; click empty space or edit icon to pre-select path text; typing surfaces up to 8 (`>= 5`) live directory suggestions with `ArrowUp`/`ArrowDown`+`Enter`, `Tab` completion, click-through guard, and `Escape` revert (verified headless + Xvfb PNG). |
 | Hover `+` / `✓` selection badge | `app.rs` Grid / List / Compact | Hover item (`rect_contains_pointer`), click `+` to multi-select without clearing selection or opening; click `✓` to deselect (verified headless + Xvfb PNG across all 3 views). |
 | Right-click context menus | `app.rs::render_entry_context_menu`, `render_app_ui`, `render_sidebar` | Compact Material 3 (`246–280px`) rows with 100% crisp vector icons (Entry, Empty-Space, and Sidebar including `Open`, `Create Symlink…`, and Drive `Disk Info…`), aligned submenus, and dynamic shortcuts (verified headless + Xvfb PNG; verify corner placement on Wayland). |

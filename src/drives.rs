@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::fs_ops;
 
 const HOTPLUG_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const SPACE_REFRESH_INTERVAL: Duration = Duration::from_secs(12);
 const USB_FOLLOWUP_RESCAN_DELAY: Duration = Duration::from_millis(800);
 const MAX_MOUNT_BLOCKERS: usize = 8;
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
@@ -56,7 +57,6 @@ pub struct DriveEntry {
 impl DriveEntry {
     /// Returns `true` when GVFS reports this portable device as mounted (nested `Mount(...)`),
     /// even though no FUSE directory is currently visible under `$XDG_RUNTIME_DIR/gvfs`.
-    #[allow(dead_code)] // Phase 2B hook for src/app.rs
     pub fn is_gvfs_mounted_without_fuse(&self) -> bool {
         self.is_portable_device
             && self.mount_point.is_none()
@@ -65,16 +65,76 @@ impl DriveEntry {
 
     /// Returns `true` when the drive can be unmounted from the UI (either has a mount point
     /// or is mounted in GVFS without a visible FUSE folder).
-    #[allow(dead_code)] // Phase 2B hook for src/app.rs
     pub fn can_unmount(&self) -> bool {
         !self.is_root
             && self.object_path.is_some()
             && (self.mount_point.is_some() || self.is_gvfs_mounted_without_fuse())
     }
+
+    /// Returns accurate `statvfs` disk space info (separating `free_bytes` and `reserved_bytes`
+    /// from `used_bytes`) for mounted local drives, falling back to cached `disk_space`.
+    pub fn disk_space_info(&self) -> Option<fs_ops::DiskSpaceInfo> {
+        if let Some(mp) = self.mount_point.as_deref()
+            && !self.is_portable_device
+            && !fs_ops::is_gvfs_path(mp)
+            && let Some(info) = fs_ops::disk_space_info_for_path(mp)
+        {
+            return Some(info);
+        }
+        self.disk_space.map(|ds| {
+            fs_ops::DiskSpaceInfo::from_counts(ds.total_bytes, ds.available_bytes, ds.available_bytes)
+        })
+    }
+
+    /// Refreshes `disk_space` and inode counters via a single cheap `statvfs(2)` call for
+    /// mounted local (non-GVFS, non-portable) drives. Returns `true` if any value changed.
+    pub fn refresh_space_from_statvfs(&mut self) -> bool {
+        let Some(mp) = self.mount_point.as_deref() else {
+            return false;
+        };
+        if self.is_portable_device || fs_ops::is_gvfs_path(mp) {
+            return false;
+        }
+        let Some((space_info, inodes_total, inodes_free)) = fs_ops::statvfs_space_and_inodes(mp) else {
+            return false;
+        };
+        let new_space = Some(space_info.to_disk_space());
+        let new_inodes_total = (inodes_total > 0).then_some(inodes_total);
+        let new_inodes_free = (inodes_total > 0).then_some(inodes_free);
+
+        let changed = self.disk_space != new_space
+            || self.inodes_total != new_inodes_total
+            || self.inodes_free != new_inodes_free;
+        if changed {
+            self.disk_space = new_space;
+            self.inodes_total = new_inodes_total;
+            self.inodes_free = new_inodes_free;
+            if self.size == 0 && space_info.total_bytes > 0 {
+                self.size = space_info.total_bytes;
+            }
+        }
+        changed
+    }
+}
+
+/// Formats a fallback volume label honoring binary (`GiB`) vs decimal (`GB`) size format.
+pub fn format_volume_size_label(size: u64, decimal: bool) -> String {
+    format!("{} Volume", fs_ops::format_size_with_format(size, decimal))
+}
+
+fn refresh_drives_space(drives: &mut [DriveEntry]) -> bool {
+    let mut any_changed = false;
+    for drive in drives.iter_mut() {
+        if drive.refresh_space_from_statvfs() {
+            any_changed = true;
+        }
+    }
+    any_changed
 }
 
 pub enum DriveCommand {
     Refresh,
+    RefreshSpace,
     Mount {
         object_path: String,
     },
@@ -121,7 +181,6 @@ pub struct DriveWorker {
     tx: Sender<DriveCommand>,
     rx: Receiver<DriveEvent>,
     in_flight_objs: Arc<Mutex<HashMap<String, usize>>>,
-    #[allow(dead_code)] // Phase 2B hook read by drain_completed_object_paths
     completed_objs: Arc<Mutex<Vec<String>>>,
 }
 
@@ -165,9 +224,9 @@ impl DriveWorker {
                 let mut udisks = pollster::block_on(connect_udisks());
 
                 // Initial drive scan.
-                let mut last_usb_fp = usb_snapshot_fingerprint();
-                let mut last_fp = storage_fingerprint();
+                let (mut last_usb_fp, mut last_fp) = storage_fingerprints();
                 let mut pending_usb_rescan: Option<Instant> = None;
+                let mut last_space_refresh = Instant::now();
                 let (initial, udisks_failed) = scan_drives_checked(udisks.as_ref());
                 if udisks_failed {
                     udisks = None;
@@ -191,15 +250,20 @@ impl DriveWorker {
                                     if udisks.is_none() {
                                         udisks = pollster::block_on(connect_udisks());
                                     }
-                                    last_usb_fp = usb_snapshot_fingerprint();
-                                    last_fp = storage_fingerprint();
+                                    (last_usb_fp, last_fp) = storage_fingerprints();
                                     pending_usb_rescan = None;
+                                    last_space_refresh = Instant::now();
                                     let (list, failed) = scan_drives_checked(udisks.as_ref());
                                     if failed {
                                         udisks = None;
                                     }
                                     last_drives = list.clone();
                                     let _ = ev_tx.send(DriveEvent::Updated(list));
+                                }
+                                DriveCommand::RefreshSpace => {
+                                    let _ = refresh_drives_space(&mut last_drives);
+                                    last_space_refresh = Instant::now();
+                                    let _ = ev_tx.send(DriveEvent::Updated(last_drives.clone()));
                                 }
                                 DriveCommand::Mount { object_path } => {
                                     if is_gvfs_portable_uri(&object_path) {
@@ -507,8 +571,7 @@ impl DriveWorker {
                         Err(RecvTimeoutError::Timeout) => {
                             let now = Instant::now();
                             let followup_due = pending_usb_rescan.is_some_and(|d| now >= d);
-                            let usb_fp = usb_snapshot_fingerprint();
-                            let fp = storage_fingerprint();
+                            let (usb_fp, fp) = storage_fingerprints();
                             let usb_changed = usb_fp != last_usb_fp;
                             if usb_changed {
                                 last_usb_fp = usb_fp;
@@ -524,6 +587,7 @@ impl DriveWorker {
                                     udisks = pollster::block_on(connect_udisks());
                                 }
                                 last_fp = fp;
+                                last_space_refresh = now;
                                 let (list, failed) = scan_drives_checked(udisks.as_ref());
                                 if failed {
                                     udisks = None;
@@ -531,6 +595,14 @@ impl DriveWorker {
                                 last_drives = list.clone();
                                 let _ = ev_tx.send(DriveEvent::Updated(list));
                                 repaint_ctx.request_repaint();
+                            } else if now.saturating_duration_since(last_space_refresh)
+                                >= SPACE_REFRESH_INTERVAL
+                            {
+                                last_space_refresh = now;
+                                if refresh_drives_space(&mut last_drives) {
+                                    let _ = ev_tx.send(DriveEvent::Updated(last_drives.clone()));
+                                    repaint_ctx.request_repaint();
+                                }
                             }
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -556,6 +628,12 @@ impl DriveWorker {
 
     pub fn refresh(&self) {
         let _ = self.tx.send(DriveCommand::Refresh);
+    }
+
+    /// Triggers an immediate cheap `statvfs` space/inode refresh for mounted local drives
+    /// without running a full UDisks2/GVFS rescan (e.g. after transfers or Empty Trash).
+    pub fn refresh_space(&self) {
+        let _ = self.tx.send(DriveCommand::RefreshSpace);
     }
 
     pub fn mount(&self, object_path: String) {
@@ -606,21 +684,12 @@ impl DriveWorker {
     /// Returns object paths whose queued mount/unmount/power-off command has finished
     /// since the last call, enabling per-drive busy-state clearing without clearing
     /// unrelated in-flight drives.
-    #[allow(dead_code)] // Phase 2B hook for src/app.rs
     pub fn drain_completed_object_paths(&self) -> Vec<String> {
         if let Ok(mut done) = self.completed_objs.lock() {
             std::mem::take(&mut *done)
         } else {
             Vec::new()
         }
-    }
-
-    /// Returns `true` while one or more commands for `object_path` are still queued or running.
-    #[allow(dead_code)] // Phase 2B hook for src/app.rs
-    pub fn is_object_in_flight(&self, object_path: &str) -> bool {
-        self.in_flight_objs
-            .lock()
-            .is_ok_and(|map| map.get(object_path).copied().unwrap_or(0) > 0)
     }
 }
 
@@ -826,29 +895,51 @@ fn kill_unreaped_process_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-fn read_pipe_capped<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < max_bytes {
-                    let take = (max_bytes - buf.len()).min(n);
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+fn set_fd_nonblocking(fd: libc::c_int) {
+    // SAFETY: `fd` is a valid open pipe file descriptor owned by this function.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
     }
-    buf
 }
 
+/// Drains currently available bytes from a non-blocking pipe fd into `buf` (capped at `max_bytes`).
+/// Returns `true` if EOF or unrecoverable error was reached (caller should close/stop polling fd).
+fn drain_nonblocking_fd(fd: libc::c_int, buf: &mut Vec<u8>, max_bytes: usize) -> bool {
+    let mut chunk = [0u8; 4096];
+    loop {
+        // SAFETY: `fd` is a valid open non-blocking pipe fd and `chunk` is valid writable memory.
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast::<libc::c_void>(), chunk.len()) };
+        if n > 0 {
+            let count = n as usize;
+            if buf.len() < max_bytes {
+                let take = (max_bytes - buf.len()).min(count);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        } else if n == 0 {
+            return true;
+        } else {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => return false,
+                _ => return true,
+            }
+        }
+    }
+}
+
+/// Runs `cmd` in its own process group with a hard wall-clock timeout using `libc::poll`
+/// on non-blocking stdout/stderr pipes — spawns zero helper threads and never leaks
+/// blocked reader threads on timeout or detached grandchildren.
 fn run_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
+    use std::os::fd::AsRawFd;
+
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -858,45 +949,82 @@ fn run_command_with_timeout(
         .map_err(|e| format!("Failed to spawn command: {e}"))?;
     let pid = child.id() as libc::pid_t;
 
-    let out_pipe = child.stdout.take();
-    let err_pipe = child.stderr.take();
-    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
-    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    if let Some(ref p) = out_pipe {
+        set_fd_nonblocking(p.as_raw_fd());
+    }
+    if let Some(ref p) = err_pipe {
+        set_fd_nonblocking(p.as_raw_fd());
+    }
 
-    let _ = thread::Builder::new()
-        .name("rust-fm-cmd-stdout".to_owned())
-        .spawn(move || {
-            let buf = out_pipe
-                .map(|p| read_pipe_capped(p, MAX_CMD_OUTPUT_BYTES))
-                .unwrap_or_default();
-            let _ = out_tx.send(buf);
-        });
-    let _ = thread::Builder::new()
-        .name("rust-fm-cmd-stderr".to_owned())
-        .spawn(move || {
-            let buf = err_pipe
-                .map(|p| read_pipe_capped(p, MAX_CMD_OUTPUT_BYTES))
-                .unwrap_or_default();
-            let _ = err_tx.send(buf);
-        });
-
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let deadline = Instant::now() + timeout;
+
+    let poll_pipes_once = |out_pipe: &mut Option<std::process::ChildStdout>,
+                           err_pipe: &mut Option<std::process::ChildStderr>,
+                           stdout: &mut Vec<u8>,
+                           stderr: &mut Vec<u8>,
+                           wait_ms: i32| {
+        let mut fds = [
+            libc::pollfd {
+                fd: out_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: err_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        if fds[0].fd < 0 && fds[1].fd < 0 {
+            if wait_ms > 0 {
+                thread::sleep(Duration::from_millis(wait_ms as u64));
+            }
+            return;
+        }
+        // SAFETY: `fds` is a valid 2-element `pollfd` array.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
+        if rc <= 0 {
+            return;
+        }
+        if fds[0].fd >= 0 && fds[0].revents != 0 {
+            let eof = drain_nonblocking_fd(fds[0].fd, stdout, MAX_CMD_OUTPUT_BYTES);
+            if eof || (fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                out_pipe.take();
+            }
+        }
+        if fds[1].fd >= 0 && fds[1].revents != 0 {
+            let eof = drain_nonblocking_fd(fds[1].fd, stderr, MAX_CMD_OUTPUT_BYTES);
+            if eof || (fds[1].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                err_pipe.take();
+            }
+        }
+    };
+
     loop {
         match child_exited_unreaped(pid) {
             Ok(true) => break,
             Ok(false) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(out_pipe);
+                    drop(err_pipe);
                     kill_unreaped_process_group(&mut child);
-                    let _ = out_rx.recv_timeout(Duration::from_millis(50));
-                    let _ = err_rx.recv_timeout(Duration::from_millis(50));
                     return Err("Operation timed out".to_owned());
                 }
-                thread::sleep(Duration::from_millis(20));
+                let rem_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .min(20) as i32;
+                poll_pipes_once(&mut out_pipe, &mut err_pipe, &mut stdout, &mut stderr, rem_ms);
             }
             Err(e) => {
+                drop(out_pipe);
+                drop(err_pipe);
                 kill_unreaped_process_group(&mut child);
-                let _ = out_rx.recv_timeout(Duration::from_millis(50));
-                let _ = err_rx.recv_timeout(Duration::from_millis(50));
                 return Err(format!("Failed waiting on command: {e}"));
             }
         }
@@ -908,9 +1036,33 @@ fn run_command_with_timeout(
         .map_err(|e| format!("Failed reaping command: {e}"))?;
 
     // Bounded pipe drain: if a detached grandchild inherited stdout/stderr without closing
-    // them, do not hang forever waiting on EOF.
-    let stdout = out_rx.recv_timeout(PIPE_DRAIN_TIMEOUT).unwrap_or_default();
-    let stderr = err_rx.recv_timeout(PIPE_DRAIN_TIMEOUT).unwrap_or_default();
+    // them, drain what is readable up to PIPE_DRAIN_TIMEOUT and close the fds cleanly.
+    let drain_deadline = Instant::now() + PIPE_DRAIN_TIMEOUT;
+    while out_pipe.is_some() || err_pipe.is_some() {
+        if let Some(ref p) = out_pipe
+            && drain_nonblocking_fd(p.as_raw_fd(), &mut stdout, MAX_CMD_OUTPUT_BYTES)
+        {
+            out_pipe.take();
+        }
+        if let Some(ref p) = err_pipe
+            && drain_nonblocking_fd(p.as_raw_fd(), &mut stderr, MAX_CMD_OUTPUT_BYTES)
+        {
+            err_pipe.take();
+        }
+        if out_pipe.is_none() && err_pipe.is_none() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= drain_deadline {
+            break;
+        }
+        let rem_ms = drain_deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(25) as i32;
+        poll_pipes_once(&mut out_pipe, &mut err_pipe, &mut stdout, &mut stderr, rem_ms);
+    }
+
     Ok(std::process::Output {
         status,
         stdout,
@@ -955,6 +1107,17 @@ fn split_authority_host_port(authority: &str) -> (String, Option<String>) {
 }
 
 fn percent_encode_uri_host(raw: &str) -> String {
+    // Preserve bracketed GVFS USB/IPv6 host literals like `[usb:001,016]` verbatim so
+    // fallback MTP/GPhoto2 URIs remain valid for `gio mount`.
+    if raw.starts_with('[') && raw.ends_with(']') && raw.len() > 2 {
+        let inner = &raw[1..raw.len() - 1];
+        if inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b',' | b'.' | b'-' | b'_'))
+        {
+            return raw.to_owned();
+        }
+    }
     let mut out = String::with_capacity(raw.len());
     for &b in raw.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -1200,13 +1363,8 @@ fn release_idle_kde_kmtp(busctl_bin: &OsStr) -> bool {
     )
 }
 
-/// Scans `/proc/<pid>/fd` for processes holding an open file descriptor to `usb_device`
+/// Scans `<proc_root>/<pid>/fd` for processes holding an open file descriptor to `usb_device`
 /// (e.g. `/dev/bus/usb/001/016` or matching `001,016`).
-#[allow(dead_code)] // Phase 2B diagnostic hook
-pub fn find_usb_device_holders(usb_device: &str) -> Vec<UsbDeviceHolder> {
-    find_usb_device_holders_in(Path::new("/proc"), usb_device, false)
-}
-
 pub fn find_usb_device_holders_in(
     proc_root: &Path,
     usb_device: &str,
@@ -1224,10 +1382,11 @@ pub fn find_usb_device_holders_in(
     };
 
     let mut seen_pids = HashSet::new();
-    let mut holders = Vec::new();
+    let mut active_holders = Vec::new();
+    let mut passive_holders = Vec::new();
 
     for entry in proc_entries.flatten() {
-        if holders.len() >= MAX_MOUNT_BLOCKERS {
+        if active_holders.len() >= MAX_MOUNT_BLOCKERS {
             break;
         }
         let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
@@ -1290,12 +1449,29 @@ pub fn find_usb_device_holders_in(
             cmdline,
             device_path,
         };
-        if !holder.is_transient_gvfs_daemon() {
-            holders.push(holder);
+        if holder.is_transient_gvfs_daemon() {
+            continue;
+        }
+        // Keep passive USB scanners (e.g. Wine `winedevice.exe`) in a secondary bucket
+        // so they can never crowd out real active holders before `MAX_MOUNT_BLOCKERS`.
+        if holder.is_passive_usb_scanner() {
+            if passive_holders.len() < MAX_MOUNT_BLOCKERS {
+                passive_holders.push(holder);
+            }
+        } else {
+            active_holders.push(holder);
         }
     }
 
-    holders.sort_by_key(|h| h.pid);
+    active_holders.sort_by_key(|h| h.pid);
+    passive_holders.sort_by_key(|h| h.pid);
+    let mut holders = active_holders;
+    for p in passive_holders {
+        if holders.len() >= MAX_MOUNT_BLOCKERS {
+            break;
+        }
+        holders.push(p);
+    }
     holders
 }
 
@@ -1836,11 +2012,6 @@ fn scan_gvfs_portable_devices() -> Vec<DriveEntry> {
     scan_gvfs_portable_devices_with(OsStr::new("gio"), gvfs_dir.as_deref())
 }
 
-#[allow(dead_code)] // Backwards-compatible public helper
-pub fn translate_portable_mount_error(label: &str, raw: &str) -> String {
-    translate_portable_mount_error_with_context(label, "", raw, &[], None, None)
-}
-
 pub fn translate_portable_mount_error_with_context(
     label: &str,
     uri: &str,
@@ -1952,13 +2123,6 @@ fn fallback_label_for_uri(uri: &str) -> String {
     uri_scheme_and_authority(uri)
         .map(|(_, a)| crate::trash_ops::percent_decode(&a).replace('_', " "))
         .unwrap_or_else(|| uri.to_owned())
-}
-
-/// Public helper allowing other modules (e.g. Connect to Server `mtp://` handoff)
-/// to mount a portable GVFS URI using the hardened mobile mounting path.
-#[allow(dead_code)] // Phase 2B hook for src/app.rs & src/remote.rs
-pub fn mount_portable_uri(uri: &str) -> Result<(PathBuf, String), String> {
-    mount_gvfs_portable(uri, None)
 }
 
 fn mount_gvfs_portable(
@@ -2213,7 +2377,16 @@ fn unmount_gvfs_portable_with(
     if force {
         cmd.arg("-f");
     }
-    cmd.args(["--", uri]);
+    cmd.arg("--");
+    // Prefer the resolved FUSE mount_point when present on disk so multi-device/ambiguous
+    // portable URIs always unmount the exact mounted instance; fall back to URI for no-fuse mounts.
+    if let Some(ref mp) = mount_point
+        && mp.is_dir()
+    {
+        cmd.arg(mp);
+    } else {
+        cmd.arg(uri);
+    }
 
     let output = match run_command_with_timeout(cmd, UMOUNT_CMD_TIMEOUT) {
         Ok(out) => out,
@@ -2395,6 +2568,30 @@ fn sort_drives(drives: &mut [DriveEntry]) {
     });
 }
 
+/// Selects the best mount point for multi-mount-point filesystems (e.g. Btrfs subvolumes or
+/// bind mounts): prefers `"/"`, otherwise picks the first non-skipped user mount point, and
+/// falls back to the first mount point only if every mount point is skipped.
+fn select_preferred_mount_point(
+    device: &str,
+    size: u64,
+    fs_type: &str,
+    mount_points: Vec<PathBuf>,
+) -> Option<PathBuf> {
+    if mount_points.is_empty() {
+        return None;
+    }
+    if let Some(root) = mount_points.iter().find(|p| p.as_os_str() == "/") {
+        return Some(root.clone());
+    }
+    if let Some(visible) = mount_points
+        .iter()
+        .find(|p| !should_skip_partition(device, size, fs_type, Some(p.as_path())))
+    {
+        return Some(visible.clone());
+    }
+    mount_points.into_iter().next()
+}
+
 async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, String> {
     let conn = &udisks.conn;
     let objects = udisks
@@ -2445,8 +2642,14 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
             .unwrap_or_default();
         let fs_type = block.id_type().await.unwrap_or_default();
 
-        let mount_points = fs_proxy.mount_points().await.unwrap_or_default();
-        let mount_point = mount_points.into_iter().next().and_then(cbytes_to_path);
+        let mount_points: Vec<PathBuf> = fs_proxy
+            .mount_points()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(cbytes_to_path)
+            .collect();
+        let mount_point = select_preferred_mount_point(&device, size, &fs_type, mount_points);
 
         if should_skip_partition(&device, size, &fs_type, mount_point.as_deref()) {
             continue;
@@ -2508,7 +2711,7 @@ async fn enumerate_udisks(udisks: &UDisksHandle) -> Result<Vec<DriveEntry>, Stri
         {
             name.to_string_lossy().into_owned()
         } else if size > 0 {
-            format!("{} Volume", fs_ops::format_size(size))
+            format_volume_size_label(size, false)
         } else {
             device.clone()
         };
@@ -2591,13 +2794,17 @@ pub fn find_mount_blockers(mount_point: &Path) -> Vec<String> {
 }
 
 fn find_mount_blockers_with_self(mount_point: &Path, include_self: bool) -> Vec<String> {
+    find_mount_blockers_in(Path::new("/proc"), mount_point, include_self)
+}
+
+fn find_mount_blockers_in(proc_root: &Path, mount_point: &Path, include_self: bool) -> Vec<String> {
     if mount_point.as_os_str().is_empty() {
         return Vec::new();
     }
     let canon_mp = std::fs::canonicalize(mount_point).unwrap_or_else(|_| mount_point.to_path_buf());
     let my_pid = std::process::id();
 
-    let Ok(proc_entries) = std::fs::read_dir("/proc") else {
+    let Ok(proc_entries) = std::fs::read_dir(proc_root) else {
         return Vec::new();
     };
 
@@ -2634,6 +2841,21 @@ fn find_mount_blockers_with_self(mount_point: &Path, include_self: bool) -> Vec<
                 blockers.push(desc);
                 if blockers.len() >= MAX_MOUNT_BLOCKERS {
                     break;
+                }
+            }
+        }
+
+        // Check /proc/<pid>/exe (running binary located on the mounted filesystem)
+        if let Ok(exe) = std::fs::read_link(pid_dir.join("exe")) {
+            let exe_raw = exe.to_string_lossy();
+            let exe_clean = Path::new(exe_raw.strip_suffix(" (deleted)").unwrap_or(&exe_raw));
+            if exe_clean.starts_with(&canon_mp) || exe_clean.starts_with(mount_point) {
+                let desc = format!("{comm} (PID {pid}) — running executable");
+                if seen.insert(desc.clone()) {
+                    blockers.push(desc);
+                    if blockers.len() >= MAX_MOUNT_BLOCKERS {
+                        break;
+                    }
                 }
             }
         }
@@ -3184,47 +3406,31 @@ fn usb_snapshot_bytes() -> Vec<u8> {
     names.join("\n").into_bytes()
 }
 
-fn usb_snapshot_fingerprint() -> u64 {
+fn storage_fingerprints() -> (u64, u64) {
     let usb = usb_snapshot_bytes();
-    storage_fingerprint_from_slices(&[&usb])
-}
-
-fn usb_and_gvfs_snapshot_bytes() -> Vec<u8> {
-    let mut names = Vec::new();
-    if let Ok(buses) = std::fs::read_dir("/dev/bus/usb") {
-        for bus in buses.flatten() {
-            let bus_name = bus.file_name().to_string_lossy().into_owned();
-            if let Ok(devs) = std::fs::read_dir(bus.path()) {
-                for dev in devs.flatten() {
-                    names.push(format!(
-                        "usb:{bus_name}/{}",
-                        dev.file_name().to_string_lossy()
-                    ));
-                }
-            }
-        }
-    }
+    let usb_fp = storage_fingerprint_from_slices(&[&usb]);
+    let mut gvfs_names = Vec::new();
     if let Some(gvfs_dir) = gvfs_runtime_dir()
         && let Ok(rd) = std::fs::read_dir(gvfs_dir)
     {
         for entry in rd.flatten() {
-            names.push(format!("gvfs:{}", entry.file_name().to_string_lossy()));
+            gvfs_names.push(format!("gvfs:{}", entry.file_name().to_string_lossy()));
         }
     }
-    names.sort();
-    names.join("\n").into_bytes()
+    gvfs_names.sort();
+    let gvfs = gvfs_names.join("\n").into_bytes();
+    let mounts = std::fs::read("/proc/mounts").unwrap_or_default();
+    let partitions = std::fs::read("/proc/partitions").unwrap_or_default();
+    let full_fp = storage_fingerprint_from_slices(&[&mounts, &partitions, &usb, &gvfs]);
+    (usb_fp, full_fp)
+}
+
+fn usb_snapshot_fingerprint() -> u64 {
+    storage_fingerprints().0
 }
 
 fn storage_fingerprint() -> u64 {
-    let mounts = std::fs::read("/proc/mounts").unwrap_or_default();
-    let partitions = std::fs::read("/proc/partitions").unwrap_or_default();
-    let usb_gvfs = usb_and_gvfs_snapshot_bytes();
-    storage_fingerprint_from_slices(&[&mounts, &partitions, &usb_gvfs])
-}
-
-#[cfg(test)]
-fn storage_fingerprint_from_bytes(mounts: &[u8], partitions: &[u8]) -> u64 {
-    storage_fingerprint_from_slices(&[mounts, partitions])
+    storage_fingerprints().1
 }
 
 fn storage_fingerprint_from_slices(slices: &[&[u8]]) -> u64 {
@@ -3361,19 +3567,19 @@ mod tests {
         let mounts_a = b"/dev/sda2 / ext4 rw,relatime 0 0\n";
         let parts_a = b"major minor #blocks name\n 8 0 488386584 sda\n";
 
-        let fp1 = storage_fingerprint_from_bytes(mounts_a, parts_a);
-        let fp2 = storage_fingerprint_from_bytes(mounts_a, parts_a);
+        let fp1 = storage_fingerprint_from_slices(&[mounts_a, parts_a]);
+        let fp2 = storage_fingerprint_from_slices(&[mounts_a, parts_a]);
         assert_eq!(fp1, fp2, "identical inputs must yield identical fingerprints");
 
         let mounts_b = b"/dev/sda2 / ext4 rw,relatime 0 0\n/dev/sdb1 /run/media/usb vfat rw 0 0\n";
-        let fp_mounts_changed = storage_fingerprint_from_bytes(mounts_b, parts_a);
+        let fp_mounts_changed = storage_fingerprint_from_slices(&[mounts_b, parts_a]);
         assert_ne!(
             fp1, fp_mounts_changed,
             "mount table change must alter fingerprint"
         );
 
         let parts_b = b"major minor #blocks name\n 8 0 488386584 sda\n 8 16 15633408 sdb\n";
-        let fp_parts_changed = storage_fingerprint_from_bytes(mounts_a, parts_b);
+        let fp_parts_changed = storage_fingerprint_from_slices(&[mounts_a, parts_b]);
         assert_ne!(
             fp1, fp_parts_changed,
             "partition table change must alter fingerprint"
@@ -3381,8 +3587,8 @@ mod tests {
 
         // Domain separation: moving bytes across the mounts/partitions boundary must differ.
         assert_ne!(
-            storage_fingerprint_from_bytes(b"ab", b"c"),
-            storage_fingerprint_from_bytes(b"a", b"bc")
+            storage_fingerprint_from_slices(&[b"ab", b"c"]),
+            storage_fingerprint_from_slices(&[b"a", b"bc"])
         );
     }
 
@@ -3623,9 +3829,13 @@ Volume(2): iPhone 15
         assert_eq!(mounted[0].mount_point.as_deref(), Some(mtp_dir.as_path()));
 
         // 3. Friendly locked-phone MTP error message.
-        let msg = translate_portable_mount_error(
+        let msg = translate_portable_mount_error_with_context(
             "SAMSUNG Android",
+            "",
             "gio: mtp://SAMSUNG_SAMSUNG_Android_RFCW90AAAAP/: Unable to open MTP device '001,011'",
+            &[],
+            None,
+            None,
         );
         assert!(msg.contains("unlock your phone"));
         assert!(msg.contains("File Transfer (MTP)"));
@@ -4078,9 +4288,38 @@ Volume(1): iPhone
         }
 
         let logged = std::fs::read_to_string(&arg_log).unwrap();
+        let expected_mp_arg = format!("mount -u -f -- {}", mp.display());
         assert!(
-            logged.contains("mount -u -f -- mtp://Pixel_8/"),
-            "ForceUnmount must pass `-f` to gio mount: {logged}"
+            logged.contains(&expected_mp_arg),
+            "ForceUnmount must pass `-f` and prefer mount_point to gio mount: {logged}"
+        );
+
+        // When mount_point is None (e.g. no-fuse GVFS mount), unmount falls back to URI.
+        let cached_no_mp = DriveEntry {
+            object_path: Some("mtp://Pixel_8/".to_owned()),
+            gvfs_uri: Some("mtp://Pixel_8/".to_owned()),
+            label: "Pixel 8".to_owned(),
+            mount_point: None,
+            is_portable_device: true,
+            ..DriveEntry::default()
+        };
+        match unmount_gvfs_portable_with(
+            fake_gio_busy.as_os_str(),
+            "mtp://Pixel_8/",
+            true,
+            Some(&cached_no_mp),
+            None,
+        ) {
+            UnmountOutcome::Ok(label) => assert_eq!(label, "Pixel 8"),
+            other => panic!(
+                "expected Ok on no-fuse fallback unmount, got {:?}",
+                matches!(other, UnmountOutcome::Busy { .. })
+            ),
+        }
+        let logged_after = std::fs::read_to_string(&arg_log).unwrap();
+        assert!(
+            logged_after.contains("mount -u -f -- mtp://Pixel_8/"),
+            "No-mount-point fallback must pass URI to gio mount: {logged_after}"
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -4103,7 +4342,7 @@ Volume(1): iPhone
 
     #[test]
     fn find_usb_device_holders_ignores_nonexistent_device_cleanly() {
-        let holders = find_usb_device_holders("/dev/bus/usb/999/999");
+        let holders = find_usb_device_holders_in(Path::new("/proc"), "/dev/bus/usb/999/999", false);
         assert!(holders.is_empty());
     }
 
@@ -4262,7 +4501,14 @@ Volume(1): SAMSUNG Android
         };
         worker.mount("mtp://DeadChannel/".to_owned());
         assert!(
-            !worker.is_object_in_flight("mtp://DeadChannel/"),
+            worker
+                .in_flight_objs
+                .lock()
+                .unwrap()
+                .get("mtp://DeadChannel/")
+                .copied()
+                .unwrap_or(0)
+                == 0,
             "failed tx.send must clean up in_flight_objs"
         );
     }
@@ -4434,5 +4680,133 @@ Volume(1): SAMSUNG Android
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn select_preferred_mount_point_handles_btrfs_subvolumes_and_bind_mounts() {
+        // Btrfs with /var/log, /home, and / -> must pick "/" (never drop disk or duplicate root!)
+        let chosen = select_preferred_mount_point(
+            "/dev/nvme0n1p2",
+            512_000_000_000,
+            "btrfs",
+            vec![
+                PathBuf::from("/var/log"),
+                PathBuf::from("/home"),
+                PathBuf::from("/"),
+            ],
+        );
+        assert_eq!(chosen, Some(PathBuf::from("/")));
+
+        // Non-root volume with a skipped mount followed by a user mount -> picks visible mount.
+        let chosen2 = select_preferred_mount_point(
+            "/dev/sdb1",
+            128_000_000_000,
+            "btrfs",
+            vec![
+                PathBuf::from("/var/lib/containers"),
+                PathBuf::from("/run/media/user/Data"),
+            ],
+        );
+        assert_eq!(chosen2, Some(PathBuf::from("/run/media/user/Data")));
+
+        // All-skipped mount points -> returns first so should_skip_partition filters it.
+        let chosen3 = select_preferred_mount_point(
+            "/dev/nvme0n1p1",
+            512_000_000,
+            "vfat",
+            vec![PathBuf::from("/boot/efi"), PathBuf::from("/efi")],
+        );
+        assert_eq!(chosen3, Some(PathBuf::from("/boot/efi")));
+    }
+
+    #[test]
+    fn percent_encode_uri_host_preserves_bracketed_usb_literal() {
+        assert_eq!(percent_encode_uri_host("[usb:001,016]"), "[usb:001,016]");
+        assert_eq!(percent_encode_uri_host("My Phone"), "My%20Phone");
+        assert_eq!(percent_encode_uri_host("SAMSUNG_Android"), "SAMSUNG_Android");
+    }
+
+    #[test]
+    fn passive_winedevice_never_crowds_out_real_usb_holders_and_exe_blocker_detected() {
+        let root = unique_test_dir("blockers-wine-exe");
+        let fake_proc = root.join("proc");
+        std::fs::create_dir_all(&fake_proc).unwrap();
+
+        // Populate MAX_MOUNT_BLOCKERS + 4 passive winedevice.exe PIDs plus 1 real kiod6 PID.
+        for i in 0..(MAX_MOUNT_BLOCKERS + 4) {
+            let pid_dir = fake_proc.join(format!("{}", 10000 + i));
+            std::fs::create_dir_all(pid_dir.join("fd")).unwrap();
+            std::fs::write(pid_dir.join("comm"), "winedevice.exe\n").unwrap();
+            std::fs::write(
+                pid_dir.join("cmdline"),
+                b"C:\\windows\\system32\\winedevice.exe\0",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("/dev/bus/usb/001/016", pid_dir.join("fd/5")).unwrap();
+        }
+        let real_pid_dir = fake_proc.join("99999");
+        std::fs::create_dir_all(real_pid_dir.join("fd")).unwrap();
+        std::fs::write(real_pid_dir.join("comm"), "kiod6\n").unwrap();
+        std::fs::write(real_pid_dir.join("cmdline"), b"/usr/lib/kf6/kiod6\0").unwrap();
+        std::os::unix::fs::symlink("/dev/bus/usb/001/016", real_pid_dir.join("fd/9")).unwrap();
+
+        let holders = find_usb_device_holders_in(&fake_proc, "/dev/bus/usb/001/016", true);
+        assert!(
+            holders.iter().any(|h| h.comm == "kiod6" && h.pid == 99999),
+            "passive winedevice.exe must never crowd out real USB holder kiod6: {holders:?}"
+        );
+        assert_eq!(
+            holders[0].comm, "kiod6",
+            "active holder should sort ahead of passive scanners"
+        );
+
+        // Verify /proc/<pid>/exe detection in find_mount_blockers_in
+        let fake_mount = root.join("mnt_usb");
+        std::fs::create_dir_all(&fake_mount).unwrap();
+        let exe_pid_dir = fake_proc.join("55555");
+        std::fs::create_dir_all(&exe_pid_dir).unwrap();
+        std::fs::write(exe_pid_dir.join("comm"), "appimage\n").unwrap();
+        std::os::unix::fs::symlink(fake_mount.join("run.AppImage"), exe_pid_dir.join("exe"))
+            .unwrap();
+
+        let blockers = find_mount_blockers_in(&fake_proc, &fake_mount, true);
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b.contains("appimage (PID 55555)") && b.contains("running executable")),
+            "expected /proc/<pid>/exe blocker, got: {blockers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drive_entry_statvfs_refresh_and_decimal_volume_label() {
+        assert_eq!(format_volume_size_label(1_000_000_000, true), "1.0 GB Volume");
+        assert_eq!(format_volume_size_label(1_000_000_000, false), "953.7 MiB Volume");
+
+        let mut local = DriveEntry {
+            label: "Root (/)".to_owned(),
+            mount_point: Some(PathBuf::from("/")),
+            is_root: true,
+            ..DriveEntry::default()
+        };
+        assert!(local.refresh_space_from_statvfs());
+        assert!(local.disk_space.is_some());
+        let info = local.disk_space_info().expect("local mount should have DiskSpaceInfo");
+        assert_eq!(info.used_bytes(), info.total_bytes.saturating_sub(info.free_bytes));
+        assert_eq!(
+            info.reserved_bytes(),
+            info.free_bytes.saturating_sub(info.available_bytes)
+        );
+
+        // Portable/GVFS drives must be skipped by cheap local statvfs refresh.
+        let mut portable = DriveEntry {
+            label: "Phone".to_owned(),
+            mount_point: Some(PathBuf::from("/run/user/1000/gvfs/mtp:host=phone")),
+            is_portable_device: true,
+            ..DriveEntry::default()
+        };
+        assert!(!portable.refresh_space_from_statvfs());
     }
 }

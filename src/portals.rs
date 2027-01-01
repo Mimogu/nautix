@@ -1,12 +1,22 @@
+use std::ffi::CString;
 use std::fs::{self, File};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Duration;
 
 use ashpd::desktop::open_uri::OpenFileRequest;
 
 use crate::fs_ops;
+
+const MAX_CONCURRENT_PORTAL_OPENS: usize = 8;
+const PORTAL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum PortalCommand {
     OpenFile { path: PathBuf, ask: bool },
@@ -23,33 +33,61 @@ pub struct PortalWorker {
     rx: Receiver<PortalStatus>,
 }
 
+struct ActiveSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl PortalWorker {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PortalCommand>();
         let (res_tx, res_rx) = mpsc::channel::<PortalStatus>();
+        let active_opens = Arc::new(AtomicUsize::new(0));
 
-        thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("rust-fm-portals".to_owned())
             .spawn(move || {
                 while let Ok(cmd) = cmd_rx.recv() {
-                    let res_tx = res_tx.clone();
-                    let repaint_ctx = repaint_ctx.clone();
-                    // Run each open request on its own lightweight worker thread so an open
-                    // "Open With" chooser dialog never blocks subsequent double-clicks.
-                    let _ = thread::Builder::new()
+                    // Enforce a hard concurrency cap so stalled D-Bus portals can never leak
+                    // unbounded threads or file descriptors.
+                    let prev = active_opens.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_CONCURRENT_PORTAL_OPENS {
+                        active_opens.fetch_sub(1, Ordering::AcqRel);
+                        let _ = res_tx.send(PortalStatus {
+                            message: "Too many pending open requests; please wait a moment"
+                                .to_owned(),
+                        });
+                        repaint_ctx.request_repaint();
+                        continue;
+                    }
+
+                    let guard = ActiveSlotGuard(Arc::clone(&active_opens));
+                    let open_tx = res_tx.clone();
+                    let open_ctx = repaint_ctx.clone();
+                    if thread::Builder::new()
                         .name("rust-fm-open".to_owned())
                         .spawn(move || {
+                            let _slot = guard;
                             let message = match cmd {
                                 PortalCommand::OpenFile { path, ask } => {
                                     open_file_via_portal(&path, ask)
                                 }
                             };
-                            let _ = res_tx.send(PortalStatus { message });
-                            repaint_ctx.request_repaint();
+                            let _ = open_tx.send(PortalStatus { message });
+                            open_ctx.request_repaint();
+                        })
+                        .is_err()
+                    {
+                        let _ = res_tx.send(PortalStatus {
+                            message: "Failed to start open worker thread".to_owned(),
                         });
+                        repaint_ctx.request_repaint();
+                    }
                 }
-            })
-            .expect("failed to spawn portal worker thread");
+            });
 
         Self {
             tx: cmd_tx,
@@ -61,12 +99,42 @@ impl PortalWorker {
         let _ = self.tx.send(PortalCommand::OpenFile { path, ask });
     }
 
-    pub fn poll(&self) -> Option<PortalStatus> {
-        let mut latest = None;
+    /// Drain all queued portal statuses without dropping earlier errors.
+    pub fn poll_all(&self) -> Vec<PortalStatus> {
+        let mut out = Vec::new();
         while let Ok(s) = self.rx.try_recv() {
-            latest = Some(s);
+            out.push(s);
         }
-        latest
+        out
+    }
+
+    /// Poll pending statuses while preserving all messages from the current batch
+    /// (joining multiple messages rather than silently discarding earlier errors).
+    pub fn poll(&self) -> Option<PortalStatus> {
+        let all = self.poll_all();
+        merge_portal_statuses(all)
+    }
+}
+
+fn merge_portal_statuses(statuses: Vec<PortalStatus>) -> Option<PortalStatus> {
+    if statuses.is_empty() {
+        return None;
+    }
+    if statuses.len() == 1 {
+        return statuses.into_iter().next();
+    }
+    let mut unique = Vec::with_capacity(statuses.len());
+    for s in statuses {
+        if !s.message.is_empty() && !unique.contains(&s.message) {
+            unique.push(s.message);
+        }
+    }
+    if unique.is_empty() {
+        None
+    } else {
+        Some(PortalStatus {
+            message: unique.join(" | "),
+        })
     }
 }
 
@@ -127,6 +195,48 @@ where
     format_open_outcome(name, outcome)
 }
 
+fn run_portal_open_request(file: File, ask: bool) -> PortalOpenOutcome {
+    let call = move || {
+        pollster::block_on(async {
+            let request = match OpenFileRequest::default().ask(ask).send_file(&file).await {
+                Ok(req) => req,
+                Err(e) => return classify_portal_error(&e, "Portal OpenURI failed"),
+            };
+            match request.response() {
+                Ok(()) => PortalOpenOutcome::Opened,
+                Err(e) => classify_portal_error(&e, "Portal OpenURI response error"),
+            }
+        })
+    };
+
+    if ask {
+        // Interactive "Open With" chooser can legitimately stay open while the user chooses.
+        return call();
+    }
+
+    // Non-interactive fallback open: bound wait time so a stalled D-Bus portal never hangs forever.
+    let (tx, rx) = mpsc::channel();
+    if thread::Builder::new()
+        .name("rust-fm-portal-open-req".to_owned())
+        .spawn(move || {
+            let _ = tx.send(call());
+        })
+        .is_err()
+    {
+        return PortalOpenOutcome::Failed("Failed to start portal request thread".to_owned());
+    }
+
+    match rx.recv_timeout(PORTAL_OPEN_TIMEOUT) {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            PortalOpenOutcome::Failed("Portal OpenURI timed out".to_owned())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            PortalOpenOutcome::Failed("Portal OpenURI request aborted".to_owned())
+        }
+    }
+}
+
 fn open_file_via_portal(path: &Path, ask: bool) -> String {
     let name = path
         .file_name()
@@ -135,7 +245,10 @@ fn open_file_via_portal(path: &Path, ask: bool) -> String {
 
     let meta = match fs::metadata(path) {
         Ok(m) => m,
-        Err(_) => return format!("Cannot open {name}: file does not exist"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return format!("Cannot open {name}: file does not exist");
+        }
+        Err(e) => return format!("Cannot open {name}: {e}"),
     };
     if !meta.is_file() {
         return format!("Cannot open {name}: not a regular file");
@@ -147,35 +260,60 @@ fn open_file_via_portal(path: &Path, ask: bool) -> String {
         || fs_ops::open_with_default_app(path),
         || match fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(path)
         {
             Err(e) => PortalOpenOutcome::Failed(format!("Cannot open {name}: {e}")),
-            Ok(file) => pollster::block_on(async {
-                let request = match OpenFileRequest::default().ask(ask).send_file(&file).await {
-                    Ok(req) => req,
-                    Err(e) => return classify_portal_error(&e, "Portal OpenURI failed"),
-                };
-                match request.response() {
-                    Ok(()) => PortalOpenOutcome::Opened,
-                    Err(e) => classify_portal_error(&e, "Portal OpenURI response error"),
-                }
-            }),
+            Ok(file) => run_portal_open_request(file, ask),
         },
     )
 }
 
-/// Fallback to `org.freedesktop.portal.Trash` if direct Freedesktop trash fails.
-pub fn trash_via_portal(path: &Path) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("Cannot inspect for portal trash: {e}"))?;
-    if !meta.is_file() && !meta.is_dir() {
+/// Open `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC` so symlinks are never followed
+/// (and broken symlinks or `000`-mode files/dirs can still be passed to `TrashFile`).
+fn open_path_nofollow(path: &Path) -> io::Result<File> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a valid, freshly opened file descriptor owned exclusively here.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Inspect and open `path` safely for `org.freedesktop.portal.Trash` without following symlinks.
+fn open_for_portal_trash(path: &Path) -> Result<File, String> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| format!("Cannot inspect for portal trash: {e}"))?;
+    let ft = meta.file_type();
+    if !ft.is_file() && !ft.is_dir() && !ft.is_symlink() {
         return Err("Cannot trash non-regular file via portal".to_owned());
     }
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| format!("Cannot open for portal trash: {e}"))?;
+
+    let file =
+        open_path_nofollow(path).map_err(|e| format!("Cannot open for portal trash: {e}"))?;
+
+    // Re-check via fstat on the opened O_PATH descriptor to defend against TOCTOU swaps.
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("Cannot verify opened path for portal trash: {e}"))?;
+    let fd_ft = fd_meta.file_type();
+    if !fd_ft.is_file() && !fd_ft.is_dir() && !fd_ft.is_symlink() {
+        return Err("Cannot trash non-regular file via portal".to_owned());
+    }
+
+    Ok(file)
+}
+
+/// Fallback to `org.freedesktop.portal.Trash` if direct Freedesktop trash fails.
+pub fn trash_via_portal(path: &Path) -> Result<(), String> {
+    let file = open_for_portal_trash(path)?;
     pollster::block_on(ashpd::desktop::trash::trash_file(&file))
         .map_err(|e| format!("Portal trash failed: {e}"))
 }
@@ -184,6 +322,21 @@ pub fn trash_via_portal(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use ashpd::desktop::ResponseError;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rust-fm-portal-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn classify_detects_user_cancellation() {
@@ -226,18 +379,30 @@ mod tests {
     }
 
     #[test]
-    fn open_file_checks_path_existence_first() {
+    fn open_file_checks_path_existence_and_surfaces_real_io_errors() {
         let missing = PathBuf::from("/var/tmp/pip-scratch/opencode/rust-fm-definitely-missing-file");
         let msg = open_file_via_portal(&missing, false);
         assert_eq!(
             msg,
             "Cannot open rust-fm-definitely-missing-file: file does not exist"
         );
+
+        // A symlink loop triggers ELOOP, which must NOT be misreported as "file does not exist".
+        let dir = unique_temp_dir("eloop");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        let loop_msg = open_file_via_portal(&a, false);
+        assert!(
+            loop_msg.starts_with("Cannot open a: ") && !loop_msg.contains("file does not exist"),
+            "expected real ELOOP error, got: {loop_msg}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn direct_open_runs_first_for_normal_open_and_falls_back_to_portal_on_error() {
-        // Normal open succeeds directly without touching portal
         let mut portal_called = false;
         let msg = open_file_with_strategy(
             "FATIMA KEITA.pdf",
@@ -251,7 +416,6 @@ mod tests {
         assert_eq!(msg, "Opened FATIMA KEITA.pdf");
         assert!(!portal_called);
 
-        // Normal open falls back to portal when direct launcher fails
         let mut portal_called = false;
         let msg = open_file_with_strategy(
             "FATIMA KEITA.pdf",
@@ -265,7 +429,6 @@ mod tests {
         assert_eq!(msg, "Opened FATIMA KEITA.pdf");
         assert!(portal_called);
 
-        // Normal open reports both errors when direct and portal both fail
         let msg = open_file_with_strategy(
             "FATIMA KEITA.pdf",
             false,
@@ -277,7 +440,6 @@ mod tests {
             "gio open failed; portal fallback failed: portal unavailable"
         );
 
-        // Open With (`ask = true`) invokes portal directly without running direct open
         let mut direct_called = false;
         let msg = open_file_with_strategy(
             "FATIMA KEITA.pdf",
@@ -293,18 +455,61 @@ mod tests {
     }
 
     #[test]
-    fn portal_open_and_trash_reject_fifo_without_blocking() {
-        use std::time::{SystemTime, UNIX_EPOCH};
+    fn open_for_portal_trash_uses_nofollow_for_symlinks_broken_links_and_mode_000() {
+        let dir = unique_temp_dir("nofollow");
+        let target = dir.join("precious.txt");
+        fs::write(&target, b"do not trash target").unwrap();
+        let link = dir.join("link-to-precious");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "rust-fm-portal-fifo-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let target_meta = fs::symlink_metadata(&target).unwrap();
+        let link_meta = fs::symlink_metadata(&link).unwrap();
+
+        // Opening the symlink must yield an O_PATH fd referring to the SYMLINK, never the target!
+        let link_fd = open_for_portal_trash(&link).expect("symlink should open via O_PATH|O_NOFOLLOW");
+        let fd_meta = link_fd.metadata().unwrap();
+        assert!(
+            fd_meta.file_type().is_symlink(),
+            "portal trash fd must refer to symlink itself, not followed target"
+        );
+        assert_eq!(fd_meta.ino(), link_meta.ino());
+        assert_ne!(fd_meta.ino(), target_meta.ino());
+
+        // Broken symlink must also open cleanly without ENOENT.
+        let broken = dir.join("broken-link");
+        std::os::unix::fs::symlink(dir.join("nonexistent-target"), &broken).unwrap();
+        let broken_fd = open_for_portal_trash(&broken).expect("broken symlink should open");
+        assert!(broken_fd.metadata().unwrap().file_type().is_symlink());
+
+        // Mode 000 unreadable file must also open via O_PATH without EACCES.
+        let unreadable = dir.join("mode000.txt");
+        fs::write(&unreadable, b"secret").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable_fd = open_for_portal_trash(&unreadable).expect("000 file should open via O_PATH");
+        assert!(unreadable_fd.metadata().unwrap().is_file());
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_portal_statuses_preserves_earlier_errors() {
+        let merged = merge_portal_statuses(vec![
+            PortalStatus {
+                message: "Cannot open bad.txt: Permission denied".to_owned(),
+            },
+            PortalStatus {
+                message: "Opened ok.txt".to_owned(),
+            },
+        ])
+        .expect("should merge statuses");
+        assert!(merged.message.contains("Permission denied"));
+        assert!(merged.message.contains("Opened ok.txt"));
+    }
+
+    #[test]
+    fn portal_open_and_trash_reject_fifo_without_blocking() {
+        let dir = unique_temp_dir("fifo");
         let fifo = dir.join("pipe.fifo");
         if std::process::Command::new("mkfifo")
             .arg(&fifo)

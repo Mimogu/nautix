@@ -519,10 +519,19 @@ pub fn install_fonts_with_choice(ctx: &egui::Context, sans_id: &str, mono_id: &s
             .insert(0, "ui_mono".to_owned());
     }
 
-    // Optional Nerd Font / Unicode symbol fallback for crisp glyphs
+    // Optional Nerd Font / Unicode symbol fallback for crisp glyphs (Arch, Debian/Ubuntu, Fedora)
     let symbol_candidates = [
         "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf",
+        "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
         "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/google-noto-vf/NotoSansSymbols[wght].ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
     ];
     for path in symbol_candidates {
         if let Ok(bytes) = std::fs::read(path) {
@@ -557,7 +566,11 @@ pub fn apply_theme(ctx: &egui::Context, id: ThemeId) {
 }
 
 pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
-    let scale = font_scale.clamp(0.85, 1.35);
+    let scale = if font_scale.is_finite() {
+        font_scale.clamp(0.85, 1.35)
+    } else {
+        1.0
+    };
     let p = palette(id);
     let mut visuals = if p.is_light {
         egui::Visuals::light()
@@ -792,9 +805,8 @@ pub fn m3_switch(ui: &mut egui::Ui, on: &mut bool, pal: &Palette) -> egui::Respo
 /// Allocated as a single atomic unbreakable pill so `ui.horizontal_wrapped` wraps whole chips
 /// cleanly to the next line without ever splitting characters vertically.
 pub fn m3_chip(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color32) {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), egui::FontId::proportional(11.5), fg);
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
     let desired = egui::vec2(galley.size().x + 16.0, (galley.size().y + 5.0).max(20.0));
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -1040,13 +1052,24 @@ pub fn paint_duration_badge(painter: &egui::Painter, img_rect: egui::Rect, durat
     if text.is_empty() {
         return;
     }
+    let margin = 5.0;
+    let max_pill_w = (img_rect.width() - margin * 2.0).max(0.0);
+    let max_pill_h = (img_rect.height() - margin * 2.0).max(0.0);
+    if max_pill_w <= 2.0 || max_pill_h <= 2.0 {
+        return;
+    }
+
     let font_size = (img_rect.height() * 0.125).clamp(9.5, 11.5);
     let font = egui::FontId::monospace(font_size);
-    let char_w = font_size * 0.62;
-    let pill_w = (text.len() as f32 * char_w + 10.0).min(img_rect.width() * 0.65);
-    let pill_h = (font_size + 5.5).clamp(15.0, 19.0);
+    let galley = painter.layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE);
+    let pill_w = (galley.size().x + 10.0).min(max_pill_w).max(0.0);
+    let pill_h = (galley.size().y + 5.0).clamp(15.0, 20.0).min(max_pill_h).max(0.0);
+    if pill_w <= 2.0 || pill_h <= 2.0 {
+        return;
+    }
+
     let pill_rect = egui::Rect::from_min_size(
-        egui::pos2(img_rect.left() + 5.0, img_rect.bottom() - pill_h - 5.0),
+        egui::pos2(img_rect.left() + margin, img_rect.bottom() - pill_h - margin),
         egui::vec2(pill_w, pill_h),
     );
     painter.rect_filled(
@@ -1060,13 +1083,12 @@ pub fn paint_duration_badge(painter: &egui::Painter, img_rect: egui::Rect, durat
         egui::Stroke::new(0.75, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 56)),
         egui::StrokeKind::Inside,
     );
-    painter.text(
-        pill_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        font,
-        egui::Color32::WHITE,
+    let text_pos = egui::pos2(
+        (pill_rect.center().x - galley.size().x * 0.5).max(pill_rect.left() + 3.0),
+        pill_rect.center().y - galley.size().y * 0.5,
     );
+    let clipped = painter.with_clip_rect(pill_rect.intersect(painter.clip_rect()));
+    clipped.galley(text_pos, galley, egui::Color32::WHITE);
 }
 
 /// Paint a crisp Windows 11 Files / Material 3 hybrid breadcrumb & address bar container.
@@ -1332,6 +1354,54 @@ mod tests {
         let style_hi = ctx.style_of(egui::Theme::Dark);
         assert!((style_hi.text_styles[&egui::TextStyle::Body].size - 14.0 * 1.35).abs() < 0.01);
         assert!((style_hi.text_styles[&egui::TextStyle::Heading].size - 19.0 * 1.35).abs() < 0.01);
+
+        // Non-finite font scales (NaN / ±Infinity) must safely fall back to 1.0 instead of NaN.
+        for bad_scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            apply_theme_scaled(&ctx, ThemeId::Obsidian, bad_scale);
+            let style = ctx.style_of(egui::Theme::Dark);
+            let body = style.text_styles[&egui::TextStyle::Body].size;
+            assert!(body.is_finite(), "body font size must be finite for scale {bad_scale:?}");
+            assert!((body - 14.0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn m3_chip_respects_font_scale_and_duration_badge_handles_small_rects() {
+        let ctx = egui::Context::default();
+        let pal = palette(ThemeId::Obsidian);
+
+        apply_theme_scaled(&ctx, ThemeId::Obsidian, 0.85);
+        let mut small_h = 0.0f32;
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let before = ui.cursor().min.y;
+            m3_chip(ui, "Sample", pal.primary_container, pal.on_primary_container);
+            small_h = ui.min_rect().bottom() - before;
+        });
+        out1.textures_delta.clear();
+
+        apply_theme_scaled(&ctx, ThemeId::Obsidian, 1.35);
+        let mut large_h = 0.0f32;
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let before = ui.cursor().min.y;
+            m3_chip(ui, "Sample", pal.primary_container, pal.on_primary_container);
+            large_h = ui.min_rect().bottom() - before;
+
+            // Exercise paint_duration_badge across normal, narrow, and tiny/zero rects.
+            for rect in [
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(160.0, 120.0)),
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(48.0, 48.0)),
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(8.0, 8.0)),
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(0.0, 0.0)),
+            ] {
+                paint_duration_badge(ui.painter(), rect, "12:34:56");
+            }
+        });
+        out2.textures_delta.clear();
+
+        assert!(
+            large_h > small_h,
+            "m3_chip height must scale with font_scale (0.85 -> {small_h}, 1.35 -> {large_h})"
+        );
     }
 
     #[test]

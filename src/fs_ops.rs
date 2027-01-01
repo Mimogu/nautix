@@ -8,12 +8,85 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{LazyLock, mpsc};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 static RENAME_EXCHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Validates a single file/folder entry name (no path separators, no NUL, not `.`/`..`, <=255 bytes).
+pub fn validate_entry_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.trim().is_empty() {
+        return Err("Name cannot be empty");
+    }
+    if name == "." || name == ".." {
+        return Err("Name cannot be '.' or '..'");
+    }
+    if name.contains('/') {
+        return Err("Name cannot contain '/'");
+    }
+    if name.contains('\0') {
+        return Err("Name cannot contain NUL characters");
+    }
+    if name.len() > 255 {
+        return Err("Name exceeds maximum length (255 bytes)");
+    }
+    Ok(())
+}
+
+/// Applies modification time `mtime` to `path` without following symlinks (`utimensat` + `AT_SYMLINK_NOFOLLOW`).
+pub(crate) fn set_path_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Path contains interior NUL"))?;
+    let mtime_spec = system_time_to_timespec(mtime);
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        mtime_spec,
+    ];
+    // SAFETY: `c_path` is NUL-terminated and `times` points to a valid 2-element array.
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn system_time_to_timespec(t: SystemTime) -> libc::timespec {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(dur) => libc::timespec {
+            tv_sec: dur.as_secs() as libc::time_t,
+            tv_nsec: dur.subsec_nanos() as libc::c_long,
+        },
+        Err(err) => {
+            let dur = err.duration();
+            let secs = dur.as_secs() as i64;
+            let nanos = dur.subsec_nanos() as i64;
+            if nanos == 0 {
+                libc::timespec {
+                    tv_sec: (-secs) as libc::time_t,
+                    tv_nsec: 0,
+                }
+            } else {
+                libc::timespec {
+                    tv_sec: (-secs - 1) as libc::time_t,
+                    tv_nsec: (1_000_000_000 - nanos) as libc::c_long,
+                }
+            }
+        }
+    }
+}
 
 /// Returns `true` when an error from `set_permissions` or `sync_all` indicates a
 /// non-POSIX/FUSE/MTP/SMB/FAT filesystem limitation rather than a fatal I/O failure.
@@ -380,21 +453,104 @@ pub struct FileEntry {
     pub mode: u32,
 }
 
+/// Extra POSIX metadata loaded lazily for optional Details columns and Information panels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntryExtra {
+    pub uid: u32,
+    pub gid: u32,
+    pub owner: String,
+    pub group: String,
+    pub link_target: Option<PathBuf>,
+    pub created: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+}
+
+impl FileEntry {
+    /// Reads lazy extra metadata (`uid`, `gid`, cached owner/group names, symlink target,
+    /// `created`, and `accessed`) without following symbolic links.
+    pub fn extra_metadata(&self) -> Option<FileEntryExtra> {
+        let meta = fs::symlink_metadata(&self.path).ok()?;
+        let uid = meta.uid();
+        let gid = meta.gid();
+        let link_target = if meta.file_type().is_symlink() {
+            fs::read_link(&self.path).ok()
+        } else {
+            None
+        };
+        Some(FileEntryExtra {
+            uid,
+            gid,
+            owner: uid_to_name(uid),
+            group: gid_to_name(gid),
+            link_target,
+            created: meta.created().ok(),
+            accessed: meta.accessed().ok(),
+        })
+    }
+
+    /// Returns the file extension (empty string for directories or extensionless names).
+    pub fn extension_str(&self) -> &str {
+        if self.is_dir {
+            return "";
+        }
+        Path::new(&self.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortColumn {
     Name,
     Size,
     Modified,
     Type,
+    Extension,
+    Owner,
+    Group,
+    Created,
+    Rating,
 }
 
 impl SortColumn {
+    pub const ALL: [Self; 9] = [
+        Self::Name,
+        Self::Type,
+        Self::Extension,
+        Self::Size,
+        Self::Modified,
+        Self::Created,
+        Self::Owner,
+        Self::Group,
+        Self::Rating,
+    ];
+
     pub fn key(self) -> &'static str {
         match self {
             Self::Name => "name",
             Self::Size => "size",
             Self::Modified => "modified",
             Self::Type => "type",
+            Self::Extension => "extension",
+            Self::Owner => "owner",
+            Self::Group => "group",
+            Self::Created => "created",
+            Self::Rating => "rating",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Size => "Size",
+            Self::Modified => "Modified",
+            Self::Type => "Type",
+            Self::Extension => "Extension",
+            Self::Owner => "Owner",
+            Self::Group => "Group",
+            Self::Created => "Created",
+            Self::Rating => "Rating",
         }
     }
 
@@ -403,6 +559,11 @@ impl SortColumn {
             "size" => Self::Size,
             "modified" => Self::Modified,
             "type" => Self::Type,
+            "extension" | "ext" => Self::Extension,
+            "owner" => Self::Owner,
+            "group" => Self::Group,
+            "created" => Self::Created,
+            "rating" => Self::Rating,
             _ => Self::Name,
         }
     }
@@ -453,24 +614,6 @@ impl Default for SortOptions {
             case_sensitive: false,
         }
     }
-}
-
-#[cfg(test)]
-pub fn read_directory(
-    dir: &Path,
-    show_hidden: bool,
-    filter: &str,
-    sort_col: SortColumn,
-    sort_order: SortOrder,
-) -> Result<Vec<FileEntry>, String> {
-    read_directory_with_options(
-        dir,
-        show_hidden,
-        filter,
-        sort_col,
-        sort_order,
-        SortOptions::default(),
-    )
 }
 
 pub fn entry_from_path(path: &Path) -> Option<FileEntry> {
@@ -560,6 +703,13 @@ pub fn read_directory_with_options(
 }
 
 pub fn compare_natural_ci(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return compare_natural_ci_ascii(a, b);
+    }
+    compare_natural_ci_unicode(a, b)
+}
+
+fn compare_natural_ci_ascii(a: &str, b: &str) -> Ordering {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     let mut ia = 0;
@@ -607,6 +757,66 @@ pub fn compare_natural_ci(a: &str, b: &str) -> Ordering {
     (ab.len() - ia)
         .cmp(&(bb.len() - ib))
         .then_with(|| a.cmp(b))
+}
+
+fn compare_natural_ci_unicode(a: &str, b: &str) -> Ordering {
+    let a_low = a.to_lowercase();
+    let b_low = b.to_lowercase();
+    let mut ia = a_low.char_indices().peekable();
+    let mut ib = b_low.char_indices().peekable();
+
+    while let (Some(&(pa, ca)), Some(&(pb, cb))) = (ia.peek(), ib.peek()) {
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let mut a_end = pa + ca.len_utf8();
+            ia.next();
+            while let Some(&(p, c)) = ia.peek() {
+                if !c.is_ascii_digit() {
+                    break;
+                }
+                a_end = p + c.len_utf8();
+                ia.next();
+            }
+
+            let mut b_end = pb + cb.len_utf8();
+            ib.next();
+            while let Some(&(p, c)) = ib.peek() {
+                if !c.is_ascii_digit() {
+                    break;
+                }
+                b_end = p + c.len_utf8();
+                ib.next();
+            }
+
+            let a_run = &a_low.as_bytes()[pa..a_end];
+            let b_run = &b_low.as_bytes()[pb..b_end];
+            let a_lz = a_run.iter().take_while(|&&c| c == b'0').count();
+            let b_lz = b_run.iter().take_while(|&&c| c == b'0').count();
+            let a_sig = &a_run[a_lz..];
+            let b_sig = &b_run[b_lz..];
+
+            let ord = a_sig
+                .len()
+                .cmp(&b_sig.len())
+                .then_with(|| a_sig.cmp(b_sig))
+                .then_with(|| a_lz.cmp(&b_lz));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = ca.cmp(&cb);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ia.next();
+            ib.next();
+        }
+    }
+
+    match (ia.peek(), ib.peek()) {
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        _ => a.cmp(b),
+    }
 }
 
 pub fn compare_names(a: &str, b: &str, opts: SortOptions) -> Ordering {
@@ -726,6 +936,43 @@ pub fn sort_entries_full(
     opts: SortOptions,
     sort_hidden_last: bool,
 ) {
+    sort_entries_full_with_metadata(entries, col, order, opts, sort_hidden_last, None);
+}
+
+pub fn sort_entries_full_with_metadata(
+    entries: &mut [FileEntry],
+    col: SortColumn,
+    order: SortOrder,
+    opts: SortOptions,
+    sort_hidden_last: bool,
+    metadata_store: Option<&crate::metadata::MetadataStore>,
+) {
+    let extra_map: HashMap<PathBuf, FileEntryExtra> =
+        if matches!(col, SortColumn::Owner | SortColumn::Group | SortColumn::Created) {
+            entries
+                .iter()
+                .filter_map(|e| e.extra_metadata().map(|x| (e.path.clone(), x)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+    let rating_map: HashMap<PathBuf, u8> = if col == SortColumn::Rating {
+        let fallback_store;
+        let store = match metadata_store {
+            Some(s) => s,
+            None => {
+                fallback_store = crate::metadata::MetadataStore::default();
+                &fallback_store
+            }
+        };
+        entries
+            .iter()
+            .map(|e| (e.path.clone(), store.get_rating(&e.path)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
     entries.sort_by(|a, b| {
         if opts.dirs_first {
             match (a.is_dir, b.is_dir) {
@@ -765,6 +1012,30 @@ pub fn sort_entries_full(
                 compare_ascii_ci(ext_a, ext_b)
                     .then_with(|| compare_names(&a.name, &b.name, opts))
             }
+            SortColumn::Extension => compare_ascii_ci(a.extension_str(), b.extension_str())
+                .then_with(|| compare_names(&a.name, &b.name, opts)),
+            SortColumn::Owner => {
+                let oa = extra_map.get(&a.path).map(|x| x.owner.as_str()).unwrap_or("");
+                let ob = extra_map.get(&b.path).map(|x| x.owner.as_str()).unwrap_or("");
+                compare_ascii_ci(oa, ob).then_with(|| compare_names(&a.name, &b.name, opts))
+            }
+            SortColumn::Group => {
+                let ga = extra_map.get(&a.path).map(|x| x.group.as_str()).unwrap_or("");
+                let gb = extra_map.get(&b.path).map(|x| x.group.as_str()).unwrap_or("");
+                compare_ascii_ci(ga, gb).then_with(|| compare_names(&a.name, &b.name, opts))
+            }
+            SortColumn::Created => {
+                let ca = extra_map.get(&a.path).and_then(|x| x.created);
+                let cb = extra_map.get(&b.path).and_then(|x| x.created);
+                ca.cmp(&cb)
+                    .then_with(|| compare_names(&a.name, &b.name, opts))
+            }
+            SortColumn::Rating => {
+                let ra = rating_map.get(&a.path).copied().unwrap_or(0);
+                let rb = rating_map.get(&b.path).copied().unwrap_or(0);
+                ra.cmp(&rb)
+                    .then_with(|| compare_names(&a.name, &b.name, opts))
+            }
         };
 
         match order {
@@ -774,16 +1045,12 @@ pub fn sort_entries_full(
     });
 }
 
-pub fn format_size(bytes: u64) -> String {
-    format_size_with_format(bytes, false)
-}
-
 pub fn format_size_with_format(bytes: u64, decimal: bool) -> String {
     let base: f64 = if decimal { 1000.0 } else { 1024.0 };
-    let units: [&str; 5] = if decimal {
-        ["B", "KB", "MB", "GB", "TB"]
+    let units: [&str; 6] = if decimal {
+        ["B", "KB", "MB", "GB", "TB", "PB"]
     } else {
-        ["B", "KiB", "MiB", "GiB", "TiB"]
+        ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
     };
     if (bytes as f64) < base {
         return format!("{bytes} B");
@@ -791,6 +1058,11 @@ pub fn format_size_with_format(bytes: u64, decimal: bool) -> String {
     let mut val = bytes as f64;
     let mut idx = 0;
     while val >= base && idx < units.len() - 1 {
+        val /= base;
+        idx += 1;
+    }
+    // Promote unit if 1-decimal rounding reaches the next boundary (e.g. 1023.96 KiB -> 1.0 MiB).
+    while idx < units.len() - 1 && (val * 10.0).round() / 10.0 >= base {
         val /= base;
         idx += 1;
     }
@@ -918,7 +1190,14 @@ pub(crate) fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
     false
 }
 
+/// Recursively copies `src` to `dst` without overwriting any existing destination entry
+/// and without following a symlink at `dst`. Preserves permissions and modification timestamps.
 pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    // Fail closed if destination already exists (including broken symlinks or non-empty dirs).
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    }
+
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
         let link_target = fs::read_link(src)?;
@@ -934,11 +1213,18 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
             ));
         }
 
-        fs::create_dir_all(dst)?;
+        // Use `create_dir` (never `create_dir_all`) so we never silently merge into an existing dir.
+        fs::create_dir(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let child_dst = dst.join(entry.file_name());
             copy_recursive(&entry.path(), &child_dst)?;
+        }
+        if let Ok(mtime) = meta.modified()
+            && let Err(err) = set_path_mtime(dst, mtime)
+            && !is_nonfatal_fs_attr_error(&err)
+        {
+            return Err(err);
         }
         if let Err(err) = fs::set_permissions(dst, meta.permissions())
             && !is_nonfatal_fs_attr_error(&err)
@@ -947,7 +1233,32 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
         }
         Ok(())
     } else if meta.is_file() {
-        fs::copy(src, dst)?;
+        let mut reader = fs::File::open(src)?;
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)?;
+        let copy_res = (|| -> io::Result<()> {
+            io::copy(&mut reader, &mut writer)?;
+            if let Err(err) = writer.set_permissions(meta.permissions())
+                && !is_nonfatal_fs_attr_error(&err)
+            {
+                return Err(err);
+            }
+            if let Ok(mtime) = meta.modified()
+                && let Err(err) = writer.set_modified(mtime)
+                && !is_nonfatal_fs_attr_error(&err)
+            {
+                return Err(err);
+            }
+            writer.flush()?;
+            Ok(())
+        })();
+        if let Err(err) = copy_res {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err(err);
+        }
         Ok(())
     } else {
         Err(io::Error::new(
@@ -1131,7 +1442,48 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     rename_no_replace_with(src, dst, |s, d| renameat2_raw(s, d, libc::RENAME_NOREPLACE))
 }
 
-pub fn move_item(src: &Path, dst: &Path) -> io::Result<()> {
+/// Makes all non-symlink directories under `root` owner-writable/searchable (`u+rwx`)
+/// so read-only (`0o555`) directory trees can be cleaned up after cross-device moves.
+pub(crate) fn make_dir_tree_writable(root: &Path) {
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return;
+    }
+    let mut visited: HashSet<(u64, u64)> = HashSet::new();
+    visited.insert((root_meta.dev(), root_meta.ino()));
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(m) = fs::symlink_metadata(&dir)
+            && !m.file_type().is_symlink()
+            && m.is_dir()
+        {
+            let mode = m.permissions().mode();
+            if (mode & 0o700) != 0o700 {
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode((mode & 0o7777) | 0o700));
+            }
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if let Ok(cm) = fs::symlink_metadata(&p)
+                        && !cm.file_type().is_symlink()
+                        && cm.is_dir()
+                        && visited.insert((cm.dev(), cm.ino()))
+                    {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn move_item_with_rename(
+    src: &Path,
+    dst: &Path,
+    rename_fn: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     if src == dst {
         return Ok(());
     }
@@ -1141,15 +1493,29 @@ pub fn move_item(src: &Path, dst: &Path) -> io::Result<()> {
             "Cannot move a folder into itself",
         ));
     }
-    match rename_no_replace(src, dst) {
+    match rename_fn(src, dst) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(18) => {
-            // EXDEV: cross-device link; fall back to copy + remove.
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            // EXDEV: cross-device link; refuse overwrite before falling back to copy + remove.
+            if fs::symlink_metadata(dst).is_ok() {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+            }
             copy_recursive(src, dst)?;
-            delete_permanently(src)
+            match delete_permanently(src) {
+                Ok(()) => Ok(()),
+                Err(rm_err) if rm_err.kind() == io::ErrorKind::PermissionDenied => {
+                    make_dir_tree_writable(src);
+                    delete_permanently(src)
+                }
+                Err(rm_err) => Err(rm_err),
+            }
         }
         Err(e) => Err(e),
     }
+}
+
+pub fn move_item(src: &Path, dst: &Path) -> io::Result<()> {
+    move_item_with_rename(src, dst, rename_no_replace)
 }
 
 pub fn trash_item(path: &Path) -> Result<(), String> {
@@ -1172,30 +1538,15 @@ pub fn open_with_default_app(path: &Path) -> Result<(), String> {
     // Prefer `gio open` (used natively by Thunar/Nautilus): it invokes GLib's
     // desktop-entry launcher which handles Flatpak `--file-forwarding @@u %U @@`,
     // removable USB mounts (`/run/media/...`), and filenames with spaces.
-    if let Ok(output) = Command::new("gio")
-        .args(["open", "--"])
+    // Detach stdin/stdout/stderr so launched GUI apps inheriting pipes never block the UI thread.
+    let mut gio = Command::new("gio");
+    gio.args(["open", "--"])
         .arg(path)
         .stdin(Stdio::null())
-        .output()
-    {
-        if output.status.success() {
-            return Ok(());
-        }
-        let gio_err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let xdg_target = safe_dash_path(path);
-        let mut xdg = Command::new("xdg-open");
-        xdg.arg(&xdg_target)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if spawn_detached(&mut xdg).is_ok() {
-            return Ok(());
-        }
-        return Err(if gio_err.is_empty() {
-            format!("gio open exited with {}", output.status)
-        } else {
-            format!("gio open failed: {gio_err}")
-        });
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if spawn_detached(&mut gio).is_ok() {
+        return Ok(());
     }
 
     let xdg_target = safe_dash_path(path);
@@ -1204,7 +1555,7 @@ pub fn open_with_default_app(path: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    spawn_detached(&mut xdg).map_err(|e| format!("Failed to launch xdg-open: {e}"))?;
+    spawn_detached(&mut xdg).map_err(|e| format!("Failed to launch default application: {e}"))?;
     Ok(())
 }
 
@@ -1297,7 +1648,87 @@ pub fn duplicate_item(src: &Path) -> io::Result<PathBuf> {
     Ok(dst)
 }
 
+fn split_terminal_command(spec: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in spec.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+        } else if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => escaped = true,
+                _ => current.push(ch),
+            }
+        } else {
+            match ch {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '\\' => escaped = true,
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                _ => current.push(ch),
+            }
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+pub(crate) fn build_terminal_argv(spec: &str, dir: &Path) -> Option<(String, Vec<std::ffi::OsString>)> {
+    let tokens = split_terminal_command(spec);
+    let prog = tokens.first()?.clone();
+    let extra_args = &tokens[1..];
+    let base = Path::new(&prog)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(prog.as_str());
+
+    let mut argv: Vec<std::ffi::OsString> = extra_args.iter().map(Into::into).collect();
+    if base == "wezterm" {
+        let has_subcmd = extra_args.iter().any(|a| a == "start" || a == "ssh" || a == "connect");
+        if !has_subcmd {
+            argv.push("start".into());
+        }
+        if !extra_args.iter().any(|a| a == "--cwd" || a.starts_with("--cwd=")) {
+            argv.push("--cwd".into());
+            argv.push(dir.as_os_str().to_os_string());
+        }
+    } else if base == "konsole" {
+        if !extra_args.iter().any(|a| a == "--workdir" || a.starts_with("--workdir=")) {
+            argv.push("--workdir".into());
+            argv.push(dir.as_os_str().to_os_string());
+        }
+    } else if base == "gnome-terminal"
+        && !extra_args
+            .iter()
+            .any(|a| a == "--working-directory" || a.starts_with("--working-directory="))
+    {
+        argv.push(format!("--working-directory={}", dir.display()).into());
+    }
+    Some((prog, argv))
+}
+
 /// Launch the user's preferred terminal emulator in `dir` with an optional custom binary override.
+/// Supports full paths (e.g. `/usr/bin/wezterm`) and custom arguments (e.g. `kitty --single-instance`).
 pub fn open_terminal_in_with_override(dir: &Path, custom_term: &str) -> Result<String, String> {
     let mut candidates: Vec<String> = Vec::new();
     let custom = custom_term.trim();
@@ -1326,21 +1757,18 @@ pub fn open_terminal_in_with_override(dir: &Path, custom_term: &str) -> Result<S
         }
     }
 
-    for term in candidates {
-        let mut cmd = Command::new(&term);
-        cmd.current_dir(dir)
+    for spec in candidates {
+        let Some((prog, argv)) = build_terminal_argv(&spec, dir) else {
+            continue;
+        };
+        let mut cmd = Command::new(&prog);
+        cmd.args(&argv)
+            .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if term == "wezterm" {
-            cmd.args(["start", "--cwd"]).arg(dir);
-        } else if term == "konsole" {
-            cmd.arg("--workdir").arg(dir);
-        } else if term == "gnome-terminal" {
-            cmd.arg(format!("--working-directory={}", dir.display()));
-        }
         if spawn_detached(&mut cmd).is_ok() {
-            return Ok(term);
+            return Ok(spec);
         }
     }
     Err("No supported terminal emulator found in PATH".to_owned())
@@ -1350,48 +1778,277 @@ pub fn open_terminal_in_with_override(dir: &Path, custom_term: &str) -> Result<S
 pub struct FolderStats {
     pub files: usize,
     pub dirs: usize,
-    pub total_bytes: u64,
+    pub symlinks: usize,
+    pub apparent_bytes: u64,
+    pub size_on_disk: u64,
+    pub unreadable: usize,
+    pub skipped_mounts: usize,
+    pub partial: bool,
 }
 
-/// Compute recursive file/folder count and total bytes (bounded to avoid huge walks blocking UI).
-/// Skips GVFS/FUSE mount paths to avoid 150k-entry recursive stalls over MTP/SFTP/SMB.
-pub fn folder_stats(root: &Path, max_entries: usize) -> FolderStats {
-    if is_gvfs_path(root) {
-        return FolderStats::default();
-    }
-    let mut stats = FolderStats::default();
-    let mut stack = vec![root.to_path_buf()];
-    let mut visited = 0usize;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderStatsProgress {
+    pub stats: FolderStats,
+    pub finished: bool,
+}
 
-    while let Some(dir) = stack.pop() {
+#[derive(Clone, Copy, Debug)]
+pub struct WalkFolderOptions {
+    pub same_filesystem: bool,
+    pub max_entries: Option<usize>,
+    pub progress_interval: Duration,
+}
+
+impl Default for WalkFolderOptions {
+    fn default() -> Self {
+        Self {
+            same_filesystem: true,
+            max_entries: None,
+            progress_interval: Duration::from_millis(150),
+        }
+    }
+}
+
+fn is_virtual_root_dir(path: &Path) -> bool {
+    path == Path::new("/proc") || path == Path::new("/sys") || path == Path::new("/dev")
+}
+
+/// Accurate, streaming, cancellable recursive directory walk with:
+/// - hardlink deduplication via `(st_dev, st_ino)` when `nlink > 1` (matching `du`)
+/// - both `apparent_bytes` (`st_size`) and `size_on_disk` (`st_blocks * 512`)
+/// - same-filesystem `st_dev == root_dev` boundary by default + `/proc`/`/sys`/`/dev` skip
+/// - visited `(dev, ino)` directory cycle guard (protects against bind-mount loops)
+/// - GVFS/FUSE guard (`is_gvfs_path`)
+/// - cooperative cancellation checked every ~1,024 entries + throttled progress snapshots
+pub fn walk_folder_stats(
+    root: &Path,
+    cancel: &AtomicBool,
+    opts: WalkFolderOptions,
+    on_progress: impl FnMut(&FolderStatsProgress),
+) -> FolderStats {
+    walk_folder_stats_with_cancel(
+        root,
+        || cancel.load(AtomicOrdering::Relaxed),
+        opts,
+        on_progress,
+    )
+}
+
+fn walk_folder_stats_with_cancel(
+    root: &Path,
+    is_cancelled: impl Fn() -> bool,
+    opts: WalkFolderOptions,
+    mut on_progress: impl FnMut(&FolderStatsProgress),
+) -> FolderStats {
+    if is_gvfs_path(root) {
+        let stats = FolderStats::default();
+        on_progress(&FolderStatsProgress {
+            stats: stats.clone(),
+            finished: true,
+        });
+        return stats;
+    }
+
+    let mut stats = FolderStats::default();
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
+        stats.unreadable = 1;
+        on_progress(&FolderStatsProgress {
+            stats: stats.clone(),
+            finished: true,
+        });
+        return stats;
+    };
+
+    let root_dev = root_meta.dev();
+    if !root_meta.is_dir() {
+        if root_meta.file_type().is_symlink() {
+            stats.symlinks = 1;
+            stats.size_on_disk = root_meta.blocks().saturating_mul(512);
+        } else {
+            stats.files = 1;
+            stats.apparent_bytes = root_meta.len();
+            stats.size_on_disk = root_meta.blocks().saturating_mul(512);
+        }
+        on_progress(&FolderStatsProgress {
+            stats: stats.clone(),
+            finished: true,
+        });
+        return stats;
+    }
+
+    // Include root directory's own allocated blocks in `size_on_disk` (matching `du`).
+    stats.size_on_disk = root_meta.blocks().saturating_mul(512);
+
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+    visited_dirs.insert((root_meta.dev(), root_meta.ino()));
+    let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited_entries: usize = 0;
+    let mut check_counter: usize = 0;
+    let mut last_emit = Instant::now();
+
+    'walk: while let Some(dir) = stack.pop() {
+        if is_cancelled() {
+            stats.partial = true;
+            break;
+        }
         if is_gvfs_path(&dir) {
+            stats.skipped_mounts += 1;
             continue;
         }
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            visited += 1;
-            if visited > max_entries {
-                return stats;
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                stats.unreadable += 1;
+                continue;
             }
+        };
+
+        for entry_res in rd {
+            check_counter += 1;
+            if (check_counter & 1023) == 0 {
+                if is_cancelled() {
+                    stats.partial = true;
+                    break 'walk;
+                }
+                if last_emit.elapsed() >= opts.progress_interval {
+                    last_emit = Instant::now();
+                    on_progress(&FolderStatsProgress {
+                        stats: stats.clone(),
+                        finished: false,
+                    });
+                }
+            }
+
+            if let Some(limit) = opts.max_entries
+                && visited_entries >= limit
+            {
+                stats.partial = true;
+                break 'walk;
+            }
+            visited_entries += 1;
+
+            let Ok(entry) = entry_res else {
+                stats.unreadable += 1;
+                continue;
+            };
             let p = entry.path();
-            if is_gvfs_path(&p) {
+            if is_gvfs_path(&p) || is_virtual_root_dir(&p) {
+                stats.skipped_mounts += 1;
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&p) else {
+                stats.unreadable += 1;
                 continue;
             };
+
+            if opts.same_filesystem && meta.dev() != root_dev {
+                stats.skipped_mounts += 1;
+                continue;
+            }
+
             if meta.file_type().is_symlink() {
-                stats.files += 1;
+                stats.symlinks += 1;
+                let duplicate_hardlink =
+                    meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino()));
+                if !duplicate_hardlink {
+                    stats.size_on_disk = stats
+                        .size_on_disk
+                        .saturating_add(meta.blocks().saturating_mul(512));
+                }
             } else if meta.is_dir() {
+                if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
                 stats.dirs += 1;
+                stats.size_on_disk = stats
+                    .size_on_disk
+                    .saturating_add(meta.blocks().saturating_mul(512));
                 stack.push(p);
             } else {
                 stats.files += 1;
-                stats.total_bytes = stats.total_bytes.saturating_add(meta.len());
+                let duplicate_hardlink =
+                    meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino()));
+                if !duplicate_hardlink {
+                    let len = meta.len();
+                    stats.apparent_bytes = stats.apparent_bytes.saturating_add(len);
+                    stats.size_on_disk = stats
+                        .size_on_disk
+                        .saturating_add(meta.blocks().saturating_mul(512));
+                }
             }
         }
+
+        if last_emit.elapsed() >= opts.progress_interval {
+            last_emit = Instant::now();
+            on_progress(&FolderStatsProgress {
+                stats: stats.clone(),
+                finished: false,
+            });
+        }
     }
+
+    on_progress(&FolderStatsProgress {
+        stats: stats.clone(),
+        finished: true,
+    });
     stats
+}
+
+/// Handle to a background streaming `walk_folder_stats` job (e.g. for async Properties dialog).
+/// Automatically cancels the worker when dropped.
+pub struct FolderStatsJob {
+    cancel_flag: Arc<AtomicBool>,
+    rx: mpsc::Receiver<FolderStatsProgress>,
+    pub latest: Option<FolderStatsProgress>,
+}
+
+impl FolderStatsJob {
+    pub fn spawn(root: PathBuf, same_filesystem: bool, repaint_ctx: egui::Context) -> Self {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel_flag);
+        let (tx, rx) = mpsc::channel::<FolderStatsProgress>();
+
+        let _ = std::thread::Builder::new()
+            .name("rust-fm-folder-stats".to_owned())
+            .spawn(move || {
+                let opts = WalkFolderOptions {
+                    same_filesystem,
+                    max_entries: None,
+                    progress_interval: Duration::from_millis(150),
+                };
+                walk_folder_stats(&root, &worker_cancel, opts, |progress| {
+                    let _ = tx.send(progress.clone());
+                    repaint_ctx.request_repaint();
+                });
+            });
+
+        Self {
+            cancel_flag,
+            rx,
+            latest: None,
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancel_flag.store(true, AtomicOrdering::Relaxed);
+    }
+
+    /// Drains all queued updates and returns the most recent progress snapshot if any arrived.
+    pub fn poll(&mut self) -> Option<&FolderStatsProgress> {
+        let mut updated = false;
+        while let Ok(p) = self.rx.try_recv() {
+            self.latest = Some(p);
+            updated = true;
+        }
+        if updated { self.latest.as_ref() } else { None }
+    }
+}
+
+impl Drop for FolderStatsJob {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 /// Toggle the Unix executable bit (`0o111` masked to read bits) on `path`.
@@ -1425,87 +2082,6 @@ pub fn set_unix_mode(path: &Path, mode: u32) -> io::Result<()> {
         ));
     }
     fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
-}
-
-/// True if `path` has a recognized archive extension that can be extracted.
-pub fn is_extractable_archive(path: &Path) -> bool {
-    let lower = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    [".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tar", ".zip"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-}
-
-/// Extract a `.tar.*` or `.zip` archive into a non-colliding folder beside it.
-/// Pre-validates archive members to reject path traversal (`..`), absolute paths,
-/// and escaping symlinks/hardlinks, and cleans up partial output on failure.
-pub fn extract_archive(archive: &Path) -> Result<PathBuf, String> {
-    let parent = archive
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let fname = archive
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| "Invalid archive name".to_owned())?;
-
-    // Pre-validate all archive entries BEFORE creating target_dir or extracting anything.
-    crate::archives::validate_archive_for_extraction(archive)?;
-
-    let (stem, _) = split_stem_and_ext(&fname);
-    let target_dir = unique_destination(parent, stem);
-    fs::create_dir_all(&target_dir).map_err(|e| format!("Cannot create extract dir: {e}"))?;
-
-    let lower = fname.to_ascii_lowercase();
-    let out_res = if lower.ends_with(".zip") {
-        Command::new("unzip")
-            .arg("-q")
-            .arg("-d")
-            .arg(&target_dir)
-            .arg("--")
-            .arg(archive)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Failed to run unzip: {e}"))
-    } else {
-        let mut cmd = Command::new("tar");
-        cmd.args([
-            "--force-local",
-            "--no-same-owner",
-            "--no-same-permissions",
-        ]);
-        if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
-            cmd.args(["-I", "zstd"]);
-        }
-        cmd.arg("-xf")
-            .arg(archive)
-            .arg("-C")
-            .arg(&target_dir)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Failed to run tar: {e}"))
-    };
-
-    let out = match out_res {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&target_dir);
-            return Err(e);
-        }
-    };
-
-    if !out.status.success() {
-        let _ = fs::remove_dir_all(&target_dir);
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("Archive extraction failed ({})", out.status)
-        } else {
-            stderr
-        });
-    }
-    Ok(target_dir)
 }
 
 /// Bounded recursive filename search inside `root`.
@@ -1576,40 +2152,98 @@ pub fn search_recursive(
     results
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiskSpace {
     pub total_bytes: u64,
     pub available_bytes: u64,
 }
 
-impl DiskSpace {
-    pub fn used_bytes(self) -> u64 {
-        self.total_bytes.saturating_sub(self.available_bytes)
+/// Accurate `statvfs(2)` filesystem capacity model separating total free blocks (`f_bfree`)
+/// from unprivileged user-available blocks (`f_bavail`), so root-reserved blocks are NOT
+/// miscounted as used space (matching `df`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskSpaceInfo {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub available_bytes: u64,
+}
+
+impl DiskSpaceInfo {
+    pub fn from_counts(total_bytes: u64, free_bytes: u64, available_bytes: u64) -> Self {
+        Self {
+            total_bytes,
+            free_bytes,
+            available_bytes,
+        }
     }
 
-    pub fn used_ratio(self) -> f32 {
-        if self.total_bytes == 0 {
+    pub fn from_statvfs_raw(f_blocks: u64, f_bfree: u64, f_bavail: u64, frsize: u64) -> Self {
+        Self {
+            total_bytes: f_blocks.saturating_mul(frsize),
+            free_bytes: f_bfree.saturating_mul(frsize),
+            available_bytes: f_bavail.saturating_mul(frsize),
+        }
+    }
+
+    /// Blocks actually allocated (`total - free`, matching `df` Used).
+    pub fn used_bytes(self) -> u64 {
+        self.total_bytes.saturating_sub(self.free_bytes)
+    }
+
+    /// Blocks reserved for root/privileged processes (`free - available`).
+    pub fn reserved_bytes(self) -> u64 {
+        self.free_bytes.saturating_sub(self.available_bytes)
+    }
+
+    /// Ratio matching `df` Use% (`used / (used + available)`).
+    pub fn used_ratio_df(self) -> f32 {
+        let usable = self.used_bytes().saturating_add(self.available_bytes);
+        if usable == 0 {
             0.0
         } else {
-            (self.used_bytes() as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+            (self.used_bytes() as f64 / usable as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+
+    pub fn to_disk_space(self) -> DiskSpace {
+        DiskSpace {
+            total_bytes: self.total_bytes,
+            available_bytes: self.available_bytes,
         }
     }
 }
 
-/// Queries filesystem total and user-available disk space for `path` via `statvfs(2)`.
-pub fn disk_space_for_path(path: &Path) -> Option<DiskSpace> {
+/// Queries accurate `statvfs(2)` filesystem capacity (`total`, `free`, `available`, `used`, `reserved`).
+pub fn disk_space_info_for_path(path: &Path) -> Option<DiskSpaceInfo> {
     let stat = statvfs_for_path(path)?;
     let frsize = if stat.f_frsize > 0 {
         stat.f_frsize
     } else {
         stat.f_bsize
     };
-    let total_bytes = stat.f_blocks.saturating_mul(frsize);
-    let available_bytes = stat.f_bavail.saturating_mul(frsize);
-    Some(DiskSpace {
-        total_bytes,
-        available_bytes,
-    })
+    Some(DiskSpaceInfo::from_statvfs_raw(
+        stat.f_blocks,
+        stat.f_bfree,
+        stat.f_bavail,
+        frsize,
+    ))
+}
+
+/// Queries `statvfs(2)` filesystem capacity and inode counters in a single syscall.
+pub(crate) fn statvfs_space_and_inodes(path: &Path) -> Option<(DiskSpaceInfo, u64, u64)> {
+    let stat = statvfs_for_path(path)?;
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    let space = DiskSpaceInfo::from_statvfs_raw(stat.f_blocks, stat.f_bfree, stat.f_bavail, frsize);
+    Some((space, stat.f_files, stat.f_ffree))
+}
+
+/// Queries filesystem total and user-available disk space for `path` via `statvfs(2)`.
+pub fn disk_space_for_path(path: &Path) -> Option<DiskSpace> {
+    disk_space_info_for_path(path).map(DiskSpaceInfo::to_disk_space)
 }
 
 fn statvfs_for_path(path: &Path) -> Option<libc::statvfs> {
@@ -1626,11 +2260,27 @@ pub struct MountStorageInfo {
     pub fs_type: String,
     pub mount_options: String,
     pub total_bytes: u64,
+    pub free_bytes: u64,
     pub avail_bytes: u64,
     pub used_bytes: u64,
+    pub reserved_bytes: u64,
     pub inodes_total: u64,
     pub inodes_free: u64,
     pub read_only: bool,
+}
+
+impl MountStorageInfo {
+    pub fn disk_space_info(&self) -> DiskSpaceInfo {
+        DiskSpaceInfo {
+            total_bytes: self.total_bytes,
+            free_bytes: self.free_bytes,
+            available_bytes: self.avail_bytes,
+        }
+    }
+
+    pub fn used_ratio_df(&self) -> f32 {
+        self.disk_space_info().used_ratio_df()
+    }
 }
 
 fn parse_best_mount_entry(
@@ -1696,9 +2346,7 @@ pub fn inspect_mount_storage(path: &Path) -> Option<MountStorageInfo> {
     } else {
         stat.f_bsize
     };
-    let total_bytes = stat.f_blocks.saturating_mul(frsize);
-    let avail_bytes = stat.f_bavail.saturating_mul(frsize);
-    let used_bytes = total_bytes.saturating_sub(avail_bytes);
+    let space = DiskSpaceInfo::from_statvfs_raw(stat.f_blocks, stat.f_bfree, stat.f_bavail, frsize);
     let inodes_total = stat.f_files;
     let inodes_free = stat.f_ffree;
     let read_only =
@@ -1709,9 +2357,11 @@ pub fn inspect_mount_storage(path: &Path) -> Option<MountStorageInfo> {
         mount_point,
         fs_type,
         mount_options,
-        total_bytes,
-        avail_bytes,
-        used_bytes,
+        total_bytes: space.total_bytes,
+        free_bytes: space.free_bytes,
+        avail_bytes: space.available_bytes,
+        used_bytes: space.used_bytes(),
+        reserved_bytes: space.reserved_bytes(),
         inodes_total,
         inodes_free,
         read_only,
@@ -1801,6 +2451,39 @@ fn resolve_gid_name(gid: u32) -> String {
     }
 }
 
+static UID_NAME_CACHE: LazyLock<Mutex<HashMap<u32, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static GID_NAME_CACHE: LazyLock<Mutex<HashMap<u32, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Resolves a numeric UID to a username using a process-wide lookup cache.
+pub fn uid_to_name(uid: u32) -> String {
+    if let Ok(cache) = UID_NAME_CACHE.lock()
+        && let Some(name) = cache.get(&uid)
+    {
+        return name.clone();
+    }
+    let resolved = resolve_uid_name(uid);
+    if let Ok(mut cache) = UID_NAME_CACHE.lock() {
+        cache.insert(uid, resolved.clone());
+    }
+    resolved
+}
+
+/// Resolves a numeric GID to a group name using a process-wide lookup cache.
+pub fn gid_to_name(gid: u32) -> String {
+    if let Ok(cache) = GID_NAME_CACHE.lock()
+        && let Some(name) = cache.get(&gid)
+    {
+        return name.clone();
+    }
+    let resolved = resolve_gid_name(gid);
+    if let Ok(mut cache) = GID_NAME_CACHE.lock() {
+        cache.insert(gid, resolved.clone());
+    }
+    resolved
+}
+
 /// Inspects detailed POSIX metadata and backing mount storage for `path` without following symlinks.
 pub fn inspect_extended_file_info(path: &Path) -> Option<ExtendedFileInfo> {
     let meta = fs::symlink_metadata(path).ok()?;
@@ -1809,8 +2492,8 @@ pub fn inspect_extended_file_info(path: &Path) -> Option<ExtendedFileInfo> {
     let mount = inspect_mount_storage(path);
     let is_readonly = meta.permissions().readonly() || mount.as_ref().is_some_and(|m| m.read_only);
     Some(ExtendedFileInfo {
-        owner: resolve_uid_name(uid),
-        group: resolve_gid_name(gid),
+        owner: uid_to_name(uid),
+        group: gid_to_name(gid),
         uid,
         gid,
         mode: meta.permissions().mode(),
@@ -2059,16 +2742,6 @@ pub fn matches_glob(name: &str, pattern: &str) -> bool {
     pi == p.len()
 }
 
-/// Computes the lowercase hex SHA-256 digest of a file (delegating to `crate::checksum`).
-pub fn sha256_file(path: &Path) -> io::Result<String> {
-    crate::checksum::sha256_file_io(path)
-}
-
-/// Computes the lowercase hex SHA-256 digest of a byte slice (delegating to `crate::checksum`).
-pub fn sha256_bytes(data: &[u8]) -> String {
-    crate::checksum::sha256_bytes(data)
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct FmPrefs {
     pub theme: String,
@@ -2152,6 +2825,18 @@ pub struct FmPrefs {
     // Advanced
     pub custom_terminal: String,
     pub hidden_toolbar_items: Vec<String>,
+    // Dolphin parity preferences
+    pub confirm_dnd_action: bool,
+    pub show_folders_panel: bool,
+    pub show_col_ext: bool,
+    pub show_col_owner: bool,
+    pub show_col_group: bool,
+    pub show_col_link_target: bool,
+    pub show_col_created: bool,
+    pub show_col_rating: bool,
+    pub show_col_comment: bool,
+    pub show_col_tags: bool,
+    pub show_hidden_places: bool,
 }
 
 impl Default for FmPrefs {
@@ -2232,6 +2917,17 @@ impl Default for FmPrefs {
             max_text_preview_kb: 64,
             custom_terminal: "auto".to_owned(),
             hidden_toolbar_items: Vec::new(),
+            confirm_dnd_action: true,
+            show_folders_panel: false,
+            show_col_ext: false,
+            show_col_owner: false,
+            show_col_group: false,
+            show_col_link_target: false,
+            show_col_created: false,
+            show_col_rating: false,
+            show_col_comment: false,
+            show_col_tags: false,
+            show_hidden_places: false,
         }
     }
 }
@@ -2515,6 +3211,17 @@ impl FmPrefs {
                 "custom_terminal" if !val.is_empty() => {
                     prefs.custom_terminal = val;
                 }
+                "confirm_dnd_action" => prefs.confirm_dnd_action = raw_val == "true",
+                "show_folders_panel" => prefs.show_folders_panel = raw_val == "true",
+                "show_col_ext" => prefs.show_col_ext = raw_val == "true",
+                "show_col_owner" => prefs.show_col_owner = raw_val == "true",
+                "show_col_group" => prefs.show_col_group = raw_val == "true",
+                "show_col_link_target" => prefs.show_col_link_target = raw_val == "true",
+                "show_col_created" => prefs.show_col_created = raw_val == "true",
+                "show_col_rating" => prefs.show_col_rating = raw_val == "true",
+                "show_col_comment" => prefs.show_col_comment = raw_val == "true",
+                "show_col_tags" => prefs.show_col_tags = raw_val == "true",
+                "show_hidden_places" => prefs.show_hidden_places = raw_val == "true",
                 _ => {}
             }
         }
@@ -2608,6 +3315,20 @@ impl FmPrefs {
             self.max_text_preview_kb.clamp(8, 1024),
             escape_prefs_value(&self.custom_terminal),
         );
+        out.push_str(&format!(
+            "confirm_dnd_action={}\nshow_folders_panel={}\nshow_col_ext={}\nshow_col_owner={}\nshow_col_group={}\nshow_col_link_target={}\nshow_col_created={}\nshow_col_rating={}\nshow_col_comment={}\nshow_col_tags={}\nshow_hidden_places={}\n",
+            self.confirm_dnd_action,
+            self.show_folders_panel,
+            self.show_col_ext,
+            self.show_col_owner,
+            self.show_col_group,
+            self.show_col_link_target,
+            self.show_col_created,
+            self.show_col_rating,
+            self.show_col_comment,
+            self.show_col_tags,
+            self.show_hidden_places,
+        ));
         if let Some(sd) = &self.split_dir {
             out.push_str("split_dir=");
             out.push_str(&escape_prefs_value(&sd.to_string_lossy()));
@@ -2660,8 +3381,101 @@ pub fn clear_thumbnail_cache() -> Result<usize, String> {
     Ok(removed)
 }
 
-/// Load per-folder view mode overrides from `folder_views.ini` (`path=mode` lines).
-pub fn load_folder_views(path: &Path) -> HashMap<PathBuf, String> {
+/// Rich per-folder view properties (Dolphin "Adjust View Display Style" semantics).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderViewProps {
+    pub view_mode: Option<String>,
+    pub sort_col: Option<String>,
+    pub sort_order: Option<String>,
+    pub show_hidden: Option<bool>,
+    pub group_by: Option<String>,
+    pub zoom_percent: Option<u16>,
+    pub dirs_first: Option<bool>,
+    pub sort_hidden_last: Option<bool>,
+}
+
+impl FolderViewProps {
+    pub fn is_empty(&self) -> bool {
+        self.view_mode.is_none()
+            && self.sort_col.is_none()
+            && self.sort_order.is_none()
+            && self.show_hidden.is_none()
+            && self.group_by.is_none()
+            && self.zoom_percent.is_none()
+            && self.dirs_first.is_none()
+            && self.sort_hidden_last.is_none()
+    }
+
+    fn is_legacy_view_mode_only(&self) -> bool {
+        self.view_mode.is_some()
+            && self.sort_col.is_none()
+            && self.sort_order.is_none()
+            && self.show_hidden.is_none()
+            && self.group_by.is_none()
+            && self.zoom_percent.is_none()
+            && self.dirs_first.is_none()
+            && self.sort_hidden_last.is_none()
+    }
+}
+
+fn parse_rich_folder_view_fields(spec: &str) -> FolderViewProps {
+    let mut props = FolderViewProps::default();
+    for pair in spec.split(';') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "view_mode" | "view" => {
+                if matches!(val, "list" | "grid" | "compact") {
+                    props.view_mode = Some(val.to_owned());
+                }
+            }
+            "sort_col" | "sort" => {
+                if !val.is_empty() && !val.contains(['\n', '\r', ';']) {
+                    props.sort_col = Some(val.to_owned());
+                }
+            }
+            "sort_order" | "order" => {
+                if matches!(val, "asc" | "desc") {
+                    props.sort_order = Some(val.to_owned());
+                }
+            }
+            "show_hidden" | "hidden" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    props.show_hidden = Some(b);
+                }
+            }
+            "group_by" | "group" => {
+                if matches!(val, "none" | "type" | "date" | "size") {
+                    props.group_by = Some(val.to_owned());
+                }
+            }
+            "zoom_percent" | "zoom" => {
+                if let Ok(zp) = val.parse::<u16>() {
+                    props.zoom_percent = Some(((zp.clamp(50, 200) + 5) / 10) * 10);
+                }
+            }
+            "dirs_first" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    props.dirs_first = Some(b);
+                }
+            }
+            "sort_hidden_last" | "hidden_last" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    props.sort_hidden_last = Some(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    props
+}
+
+/// Loads rich per-folder view properties from `folder_views.ini`.
+/// Backward-compatible with legacy `path=grid|list|compact` lines as well as rich `path=v2:k=v;...` lines.
+pub fn load_folder_view_props(path: &Path) -> HashMap<PathBuf, FolderViewProps> {
     let Ok(raw) = fs::read_to_string(path) else {
         return HashMap::new();
     };
@@ -2671,56 +3485,133 @@ pub fn load_folder_views(path: &Path) -> HashMap<PathBuf, String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some((k, v)) = trimmed.rsplit_once('=') {
+        if let Some((raw_dir, spec)) = trimmed.rsplit_once("=v2:") {
+            let dir_str = unescape_prefs_value(raw_dir);
+            let props = parse_rich_folder_view_fields(spec);
+            if !dir_str.is_empty() && !props.is_empty() {
+                map.insert(PathBuf::from(dir_str), props);
+            }
+        } else if let Some((k, v)) = trimmed.rsplit_once('=') {
             let mode = v.trim();
             if !k.is_empty() && matches!(mode, "list" | "grid" | "compact") {
-                map.insert(PathBuf::from(k), mode.to_owned());
+                map.insert(
+                    PathBuf::from(k),
+                    FolderViewProps {
+                        view_mode: Some(mode.to_owned()),
+                        ..FolderViewProps::default()
+                    },
+                );
             }
         }
     }
     map
 }
 
-/// Save per-folder view mode overrides to `folder_views.ini` atomically.
-pub fn save_folder_views(path: &Path, map: &HashMap<PathBuf, String>) -> io::Result<()> {
-    let mut entries: Vec<(&PathBuf, &String)> = map.iter().collect();
+/// Saves rich per-folder view properties to `folder_views.ini` atomically.
+/// Keeps view-mode-only entries in legacy `path=mode` format when safe for full backward compatibility.
+pub fn save_folder_view_props(
+    path: &Path,
+    map: &HashMap<PathBuf, FolderViewProps>,
+) -> io::Result<()> {
+    let mut entries: Vec<(&PathBuf, &FolderViewProps)> = map.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     let mut out = String::new();
-    for (dir, mode) in entries {
-        if matches!(mode.as_str(), "list" | "grid" | "compact") {
-            let s = dir.display().to_string();
-            if !s.contains('\n') && !s.contains('\r') {
-                out.push_str(&s);
-                out.push('=');
-                out.push_str(mode);
-                out.push('\n');
-            }
+    for (dir, props) in entries {
+        if props.is_empty() {
+            continue;
         }
+        let dir_str = dir.to_string_lossy();
+        let needs_escape = dir_str.contains(['\\', '\n', '\r']) || dir_str.contains("=v2:");
+        if !needs_escape
+            && props.is_legacy_view_mode_only()
+            && let Some(mode) = props.view_mode.as_deref()
+            && matches!(mode, "list" | "grid" | "compact")
+        {
+            out.push_str(&dir_str);
+            out.push('=');
+            out.push_str(mode);
+            out.push('\n');
+            continue;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(vm) = props.view_mode.as_deref()
+            && matches!(vm, "list" | "grid" | "compact")
+        {
+            parts.push(format!("view_mode={vm}"));
+        }
+        if let Some(sc) = props.sort_col.as_deref()
+            && !sc.is_empty()
+            && !sc.contains(['\n', '\r', ';'])
+        {
+            parts.push(format!("sort_col={sc}"));
+        }
+        if let Some(so) = props.sort_order.as_deref()
+            && matches!(so, "asc" | "desc")
+        {
+            parts.push(format!("sort_order={so}"));
+        }
+        if let Some(sh) = props.show_hidden {
+            parts.push(format!("show_hidden={sh}"));
+        }
+        if let Some(gb) = props.group_by.as_deref()
+            && matches!(gb, "none" | "type" | "date" | "size")
+        {
+            parts.push(format!("group_by={gb}"));
+        }
+        if let Some(zp) = props.zoom_percent {
+            let clamped = ((zp.clamp(50, 200) + 5) / 10) * 10;
+            parts.push(format!("zoom_percent={clamped}"));
+        }
+        if let Some(df) = props.dirs_first {
+            parts.push(format!("dirs_first={df}"));
+        }
+        if let Some(shl) = props.sort_hidden_last {
+            parts.push(format!("sort_hidden_last={shl}"));
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        out.push_str(&escape_prefs_value(&dir_str));
+        out.push_str("=v2:");
+        out.push_str(&parts.join(";"));
+        out.push('\n');
     }
     atomic_write_file(path, out.as_bytes())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderSizeResult {
     pub generation: u64,
     pub path: PathBuf,
-    pub bytes: u64,
+    pub apparent_bytes: u64,
+    pub size_on_disk: u64,
+    pub files: usize,
+    pub dirs: usize,
+    pub unreadable: usize,
+    pub skipped_mounts: usize,
+    pub in_progress: bool,
 }
 
 /// Background worker that calculates recursive folder sizes without blocking the UI.
+/// Uses `Arc<AtomicU64>` generation cancellation checked inside `walk_folder_stats` so
+/// navigation aborts mid-walk immediately, and streams interim + final updates.
 pub struct FolderSizeWorker {
-    tx: std::sync::mpsc::Sender<(u64, Vec<PathBuf>)>,
+    tx: std::sync::mpsc::Sender<(u64, u64, Vec<PathBuf>)>,
     rx: std::sync::mpsc::Receiver<FolderSizeResult>,
+    cancel_token: Arc<AtomicU64>,
 }
 
 impl FolderSizeWorker {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
-        let (req_tx, req_rx) = std::sync::mpsc::channel::<(u64, Vec<PathBuf>)>();
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<(u64, u64, Vec<PathBuf>)>();
         let (res_tx, res_rx) = std::sync::mpsc::channel::<FolderSizeResult>();
+        let cancel_token = Arc::new(AtomicU64::new(0));
+        let worker_token = Arc::clone(&cancel_token);
 
         std::thread::Builder::new()
             .name("rust-fm-du".to_owned())
             .spawn(move || {
-                let mut pending: Option<(u64, Vec<PathBuf>)> = None;
+                let mut pending: Option<(u64, u64, Vec<PathBuf>)> = None;
                 loop {
                     let mut latest = match pending.take() {
                         Some(p) => p,
@@ -2732,8 +3623,11 @@ impl FolderSizeWorker {
                     while let Ok(newer) = req_rx.try_recv() {
                         latest = newer;
                     }
-                    let (generation, dirs) = latest;
+                    let (generation, my_token, dirs) = latest;
                     for dir in dirs {
+                        if worker_token.load(AtomicOrdering::Relaxed) != my_token {
+                            break;
+                        }
                         if let Ok(newer) = req_rx.try_recv() {
                             pending = Some(newer);
                             break;
@@ -2741,12 +3635,57 @@ impl FolderSizeWorker {
                         if is_gvfs_path(&dir) {
                             continue;
                         }
-                        let stats = folder_stats(&dir, 150_000);
+                        let mut disconnected = false;
+                        let opts = WalkFolderOptions {
+                            same_filesystem: true,
+                            max_entries: None,
+                            progress_interval: Duration::from_millis(150),
+                        };
+                        let stats = walk_folder_stats_with_cancel(
+                            &dir,
+                            || worker_token.load(AtomicOrdering::Relaxed) != my_token,
+                            opts,
+                            |progress| {
+                                if progress.finished
+                                    || worker_token.load(AtomicOrdering::Relaxed) != my_token
+                                {
+                                    return;
+                                }
+                                let update = FolderSizeResult {
+                                    generation,
+                                    path: dir.clone(),
+                                    apparent_bytes: progress.stats.apparent_bytes,
+                                    size_on_disk: progress.stats.size_on_disk,
+                                    files: progress.stats.files,
+                                    dirs: progress.stats.dirs,
+                                    unreadable: progress.stats.unreadable,
+                                    skipped_mounts: progress.stats.skipped_mounts,
+                                    in_progress: true,
+                                };
+                                if res_tx.send(update).is_err() {
+                                    disconnected = true;
+                                } else {
+                                    repaint_ctx.request_repaint();
+                                }
+                            },
+                        );
+                        if disconnected {
+                            return;
+                        }
+                        if worker_token.load(AtomicOrdering::Relaxed) != my_token || stats.partial {
+                            break;
+                        }
                         if res_tx
                             .send(FolderSizeResult {
                                 generation,
                                 path: dir,
-                                bytes: stats.total_bytes,
+                                apparent_bytes: stats.apparent_bytes,
+                                size_on_disk: stats.size_on_disk,
+                                files: stats.files,
+                                dirs: stats.dirs,
+                                unreadable: stats.unreadable,
+                                skipped_mounts: stats.skipped_mounts,
+                                in_progress: false,
                             })
                             .is_err()
                         {
@@ -2761,13 +3700,20 @@ impl FolderSizeWorker {
         Self {
             tx: req_tx,
             rx: res_rx,
+            cancel_token,
         }
     }
 
+    /// Cancels any currently running folder walk immediately (within <=1,024 entries).
+    pub fn cancel(&self) {
+        self.cancel_token.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
     pub fn request(&self, generation: u64, dirs: Vec<PathBuf>) {
+        let token = self.cancel_token.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         let local_dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| !is_gvfs_path(d)).collect();
         if !local_dirs.is_empty() {
-            let _ = self.tx.send((generation, local_dirs));
+            let _ = self.tx.send((generation, token, local_dirs));
         }
     }
 
@@ -2777,6 +3723,12 @@ impl FolderSizeWorker {
             out.push(item);
         }
         out
+    }
+}
+
+impl Drop for FolderSizeWorker {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -2878,30 +3830,156 @@ pub fn write_os_file_clipboard(paths: Vec<PathBuf>) {
 }
 
 const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(750);
+const CLIPBOARD_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CLIPBOARD_URI_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CLIPBOARD_TARGETS_BYTES: usize = 64 * 1024;
+const MAX_CLIPBOARD_PAYLOAD_BYTES: usize = 20 * 1024 * 1024;
 
-fn read_os_file_clipboard_from_cmd(cmd: &mut Command, timeout: Duration) -> Vec<PathBuf> {
-    let Some(stdout) = run_command_output_with_timeout(cmd, timeout, MAX_CLIPBOARD_URI_BYTES) else {
-        return Vec::new();
-    };
-    parse_uri_list_paths(&String::from_utf8_lossy(&stdout))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    Files(Vec<PathBuf>),
+    ImagePng(Vec<u8>),
+    Text(String),
 }
 
-/// Reads local file paths from the Linux OS clipboard (`text/uri-list`) if available.
-/// Bounded by a short timeout with process-group cleanup so a hung clipboard owner
-/// cannot freeze the UI thread.
-pub fn read_os_file_clipboard() -> Vec<PathBuf> {
-    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let mut cmd = if is_wayland {
-        let mut c = Command::new("wl-paste");
-        c.args(["--no-newline", "--type", "text/uri-list"]);
-        c
-    } else {
-        let mut c = Command::new("xclip");
-        c.args(["-o", "-selection", "clipboard", "-t", "text/uri-list"]);
-        c
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClipboardMimeChoice {
+    UriList(String),
+    ImagePng(String),
+    ImageOther(String),
+    Text(String),
+}
+
+fn choose_clipboard_mime_order(targets_output: &str) -> Vec<ClipboardMimeChoice> {
+    let targets: Vec<String> = targets_output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let find_exact = |want: &str| {
+        targets
+            .iter()
+            .find(|t| t.eq_ignore_ascii_case(want))
+            .cloned()
     };
-    read_os_file_clipboard_from_cmd(&mut cmd, CLIPBOARD_READ_TIMEOUT)
+
+    let mut choices = Vec::new();
+    if let Some(m) = find_exact("text/uri-list") {
+        choices.push(ClipboardMimeChoice::UriList(m));
+    }
+    if let Some(m) = find_exact("image/png") {
+        choices.push(ClipboardMimeChoice::ImagePng(m));
+    } else {
+        for cand in ["image/jpeg", "image/webp", "image/bmp"] {
+            if let Some(m) = find_exact(cand) {
+                choices.push(ClipboardMimeChoice::ImageOther(m));
+                break;
+            }
+        }
+    }
+    for cand in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"] {
+        if let Some(m) = find_exact(cand) {
+            choices.push(ClipboardMimeChoice::Text(m));
+            break;
+        }
+    }
+    choices
+}
+
+fn read_os_clipboard_payload_with(
+    list_targets: impl FnOnce() -> Option<Vec<u8>>,
+    mut read_mime: impl FnMut(&str, usize) -> Option<Vec<u8>>,
+) -> Option<ClipboardPayload> {
+    let raw_targets = list_targets()?;
+    let targets_str = String::from_utf8_lossy(&raw_targets);
+    for choice in choose_clipboard_mime_order(&targets_str) {
+        match choice {
+            ClipboardMimeChoice::UriList(mime) => {
+                if let Some(bytes) = read_mime(&mime, MAX_CLIPBOARD_URI_BYTES) {
+                    let paths = parse_uri_list_paths(&String::from_utf8_lossy(&bytes));
+                    if !paths.is_empty() {
+                        return Some(ClipboardPayload::Files(paths));
+                    }
+                }
+            }
+            ClipboardMimeChoice::ImagePng(mime) => {
+                if let Some(bytes) = read_mime(&mime, MAX_CLIPBOARD_PAYLOAD_BYTES)
+                    && !bytes.is_empty()
+                {
+                    return Some(ClipboardPayload::ImagePng(bytes));
+                }
+            }
+            ClipboardMimeChoice::ImageOther(mime) => {
+                if let Some(bytes) = read_mime(&mime, MAX_CLIPBOARD_PAYLOAD_BYTES)
+                    && !bytes.is_empty()
+                {
+                    let mut limits = image::Limits::default();
+                    limits.max_image_width = Some(16_384);
+                    limits.max_image_height = Some(16_384);
+                    limits.max_alloc = Some(128 * 1024 * 1024);
+                    if let Ok(mut reader) =
+                        image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()
+                    {
+                        reader.limits(limits);
+                        if let Ok(img) = reader.decode() {
+                            let mut png_out = Vec::new();
+                            let mut cursor = std::io::Cursor::new(&mut png_out);
+                            if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok()
+                                && !png_out.is_empty()
+                                && png_out.len() <= MAX_CLIPBOARD_PAYLOAD_BYTES
+                            {
+                                return Some(ClipboardPayload::ImagePng(png_out));
+                            }
+                        }
+                    }
+                }
+            }
+            ClipboardMimeChoice::Text(mime) => {
+                if let Some(bytes) = read_mime(&mime, MAX_CLIPBOARD_PAYLOAD_BYTES)
+                    && !bytes.is_empty()
+                {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    if !text.is_empty() {
+                        return Some(ClipboardPayload::Text(text));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reads the Linux OS clipboard (`Files`, `ImagePng`, or `Text`) via `wl-paste --list-types`
+/// (Wayland) or `xclip -t TARGETS` (X11), bounded by a wall-clock timeout and a 20 MiB cap.
+pub fn read_os_clipboard_payload() -> Option<ClipboardPayload> {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    read_os_clipboard_payload_with(
+        || {
+            let mut cmd = if is_wayland {
+                let mut c = Command::new("wl-paste");
+                c.arg("--list-types");
+                c
+            } else {
+                let mut c = Command::new("xclip");
+                c.args(["-o", "-selection", "clipboard", "-t", "TARGETS"]);
+                c
+            };
+            run_command_output_with_timeout(&mut cmd, CLIPBOARD_READ_TIMEOUT, MAX_CLIPBOARD_TARGETS_BYTES)
+        },
+        |mime, max_bytes| {
+            let mut cmd = if is_wayland {
+                let mut c = Command::new("wl-paste");
+                c.args(["--no-newline", "--type", mime]);
+                c
+            } else {
+                let mut c = Command::new("xclip");
+                c.args(["-o", "-selection", "clipboard", "-t", mime]);
+                c
+            };
+            run_command_output_with_timeout(&mut cmd, CLIPBOARD_PAYLOAD_TIMEOUT, max_bytes)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -2909,6 +3987,14 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn read_os_file_clipboard_from_cmd(cmd: &mut Command, timeout: Duration) -> Vec<PathBuf> {
+        let Some(stdout) = run_command_output_with_timeout(cmd, timeout, MAX_CLIPBOARD_URI_BYTES)
+        else {
+            return Vec::new();
+        };
+        parse_uri_list_paths(&String::from_utf8_lossy(&stdout))
+    }
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2926,9 +4012,9 @@ mod tests {
 
     #[test]
     fn formats_sizes_and_permissions() {
-        assert_eq!(format_size(512), "512 B");
-        assert_eq!(format_size(1024), "1.0 KiB");
-        assert_eq!(format_size(1024 * 1024 * 3 / 2), "1.5 MiB");
+        assert_eq!(format_size_with_format(512, false), "512 B");
+        assert_eq!(format_size_with_format(1024, false), "1.0 KiB");
+        assert_eq!(format_size_with_format(1024 * 1024 * 3 / 2, false), "1.5 MiB");
         assert_eq!(format_permissions(0o755, true, false), "drwxr-xr-x");
         assert_eq!(format_permissions(0o644, false, false), "-rw-r--r--");
         assert_eq!(format_permissions(0o777, false, true), "lrwxrwxrwx");
@@ -3121,13 +4207,29 @@ mod tests {
         fs::write(dir.join("alpha.txt"), "hello").unwrap();
         fs::write(dir.join(".hidden"), "secret").unwrap();
 
-        let visible = read_directory(&dir, false, "", SortColumn::Name, SortOrder::Asc).unwrap();
+        let visible = read_directory_with_options(
+            &dir,
+            false,
+            "",
+            SortColumn::Name,
+            SortOrder::Asc,
+            SortOptions::default(),
+        )
+        .unwrap();
         assert_eq!(visible.len(), 2);
         // Folder must come before file even though 'b' > 'a'.
         assert_eq!(visible[0].name, "beta_dir");
         assert_eq!(visible[1].name, "alpha.txt");
 
-        let with_hidden = read_directory(&dir, true, "", SortColumn::Name, SortOrder::Asc).unwrap();
+        let with_hidden = read_directory_with_options(
+            &dir,
+            true,
+            "",
+            SortColumn::Name,
+            SortOrder::Asc,
+            SortOptions::default(),
+        )
+        .unwrap();
         assert_eq!(with_hidden.len(), 3);
 
         let copied = dir.join("alpha_copy.txt");
@@ -3164,10 +4266,18 @@ mod tests {
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("needle_target.txt"), "12345").unwrap();
 
-        let stats = folder_stats(&dir, 1000);
+        let stats = walk_folder_stats(
+            &dir,
+            &AtomicBool::new(false),
+            WalkFolderOptions {
+                max_entries: Some(1000),
+                ..WalkFolderOptions::default()
+            },
+            |_| {},
+        );
         assert_eq!(stats.dirs, 1);
         assert_eq!(stats.files, 3);
-        assert!(stats.total_bytes >= 5);
+        assert!(stats.apparent_bytes >= 5);
 
         let hits = search_recursive(&dir, "needle", false, 50);
         assert_eq!(hits.len(), 1);
@@ -3180,8 +4290,12 @@ mod tests {
             crate::archives::ArchiveFormat::TarGz,
         )
         .unwrap();
-        assert!(is_extractable_archive(&archive));
-        let extracted = extract_archive(&archive).unwrap();
+        assert!(crate::archives::is_extractable_archive(&archive));
+        let extracted = crate::archives::extract_archive_with_mode(
+            &archive,
+            crate::archives::ExtractMode::IntoDir(dir.join("extracted_script")),
+        )
+        .unwrap();
         assert!(extracted.join("script.sh").exists());
 
         let prefs_file = dir.join("prefs.ini");
@@ -3214,10 +4328,22 @@ mod tests {
 
         let fv_file = dir.join("folder_views.ini");
         let mut fv = HashMap::new();
-        fv.insert(dir.clone(), "grid".to_owned());
-        fv.insert(sub.clone(), "compact".to_owned());
-        save_folder_views(&fv_file, &fv).unwrap();
-        let fv_loaded = load_folder_views(&fv_file);
+        fv.insert(
+            dir.clone(),
+            FolderViewProps {
+                view_mode: Some("grid".to_owned()),
+                ..FolderViewProps::default()
+            },
+        );
+        fv.insert(
+            sub.clone(),
+            FolderViewProps {
+                view_mode: Some("compact".to_owned()),
+                ..FolderViewProps::default()
+            },
+        );
+        save_folder_view_props(&fv_file, &fv).unwrap();
+        let fv_loaded = load_folder_view_props(&fv_file);
         assert_eq!(fv_loaded, fv);
 
         // Legacy prefs.ini without view_mode / zoom_percent still honors grid_mode & thumb_size
@@ -3245,11 +4371,11 @@ mod tests {
     fn sha256_disk_space_glob_symlink_and_type_sort() {
         // NIST SHA-256 vectors
         assert_eq!(
-            sha256_bytes(b""),
+            crate::checksum::sha256_bytes(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            sha256_bytes(b"abc"),
+            crate::checksum::sha256_bytes(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
 
@@ -3257,14 +4383,15 @@ mod tests {
         let f = dir.join("sample.txt");
         fs::write(&f, b"abc").unwrap();
         assert_eq!(
-            sha256_file(&f).unwrap(),
+            crate::checksum::sha256_file_with_cancel(&f, &AtomicBool::new(false)).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
 
         // Disk space
         let ds = disk_space_for_path(&dir).expect("statvfs should succeed on temp dir");
         assert!(ds.total_bytes > 0);
-        assert!(ds.used_ratio() >= 0.0 && ds.used_ratio() <= 1.0);
+        let dsi = disk_space_info_for_path(&dir).expect("statvfs info should succeed on temp dir");
+        assert!(dsi.used_ratio_df() >= 0.0 && dsi.used_ratio_df() <= 1.0);
 
         // Symlink
         let link = dir.join("sample_link.txt");
@@ -3280,7 +4407,15 @@ mod tests {
         // Sort by Type
         fs::write(dir.join("z.a"), "1").unwrap();
         fs::write(dir.join("a.z"), "1").unwrap();
-        let entries = read_directory(&dir, false, "", SortColumn::Type, SortOrder::Asc).unwrap();
+        let entries = read_directory_with_options(
+            &dir,
+            false,
+            "",
+            SortColumn::Type,
+            SortOrder::Asc,
+            SortOptions::default(),
+        )
+        .unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         let pos_a = names.iter().position(|&n| n == "z.a").unwrap();
         let pos_z = names.iter().position(|&n| n == "a.z").unwrap();
@@ -3316,18 +4451,41 @@ mod tests {
         fs::write(sub_b.join("another_needle_match.log"), "found me too").unwrap();
 
         // Read all visible entries (1950 files + 2 dirs = 1952)
-        let visible = read_directory(&dir, false, "", SortColumn::Name, SortOrder::Asc).unwrap();
+        let visible = read_directory_with_options(
+            &dir,
+            false,
+            "",
+            SortColumn::Name,
+            SortOrder::Asc,
+            SortOptions::default(),
+        )
+        .unwrap();
         assert_eq!(visible.len(), 1952);
         assert!(visible[0].is_dir && visible[1].is_dir);
         assert!(!visible[2].is_dir);
 
         // Read with hidden enabled (1952 + 48 = 2000)
-        let all = read_directory(&dir, true, "", SortColumn::Name, SortOrder::Asc).unwrap();
+        let all = read_directory_with_options(
+            &dir,
+            true,
+            "",
+            SortColumn::Name,
+            SortOrder::Asc,
+            SortOptions::default(),
+        )
+        .unwrap();
         assert_eq!(all.len(), 2000);
 
         // Filter for videos
-        let videos =
-            read_directory(&dir, false, ".mp4", SortColumn::Size, SortOrder::Desc).unwrap();
+        let videos = read_directory_with_options(
+            &dir,
+            false,
+            ".mp4",
+            SortColumn::Size,
+            SortOrder::Desc,
+            SortOptions::default(),
+        )
+        .unwrap();
         assert_eq!(videos.len(), 390);
         for w in videos.windows(2) {
             assert!(w[0].size >= w[1].size);
@@ -3338,7 +4496,15 @@ mod tests {
         assert_eq!(hits.len(), 2);
 
         // Folder stats across 2,000+ entries
-        let stats = folder_stats(&dir, 5000);
+        let stats = walk_folder_stats(
+            &dir,
+            &AtomicBool::new(false),
+            WalkFolderOptions {
+                max_entries: Some(5000),
+                ..WalkFolderOptions::default()
+            },
+            |_| {},
+        );
         assert_eq!(stats.dirs, 2);
         assert_eq!(stats.files, 2000);
 
@@ -3351,7 +4517,11 @@ mod tests {
         )
         .unwrap();
         assert!(tar_path.exists());
-        let extracted = extract_archive(&tar_path).unwrap();
+        let extracted = crate::archives::extract_archive_with_mode(
+            &tar_path,
+            crate::archives::ExtractMode::AutodetectSubfolder,
+        )
+        .unwrap();
         assert!(
             extracted
                 .join("00_alpha_folder")
@@ -3404,8 +4574,14 @@ mod tests {
         let fv_as_dir = dir.join("folder_views.ini");
         fs::create_dir(&fv_as_dir).unwrap();
         let mut map = HashMap::new();
-        map.insert(dir.clone(), "grid".to_owned());
-        assert!(save_folder_views(&fv_as_dir, &map).is_err());
+        map.insert(
+            dir.clone(),
+            FolderViewProps {
+                view_mode: Some("grid".to_owned()),
+                ..FolderViewProps::default()
+            },
+        );
+        assert!(save_folder_view_props(&fv_as_dir, &map).is_err());
 
         let stray: Vec<_> = fs::read_dir(&dir)
             .unwrap()
@@ -3566,7 +4742,11 @@ rootfs / rootfs rw 0 0\n\
         assert!(!info.device.is_empty());
         assert!(!info.fs_type.is_empty());
         assert!(info.total_bytes > 0);
-        assert_eq!(info.used_bytes, info.total_bytes.saturating_sub(info.avail_bytes));
+        assert_eq!(info.used_bytes, info.total_bytes.saturating_sub(info.free_bytes));
+        assert_eq!(
+            info.reserved_bytes,
+            info.free_bytes.saturating_sub(info.avail_bytes)
+        );
         assert!(info.inodes_free <= info.inodes_total || info.inodes_total == 0);
 
         let _ = fs::remove_dir_all(&dir);
@@ -3851,8 +5031,19 @@ rootfs / rootfs rw 0 0\n\
     #[test]
     fn folder_stats_and_worker_skip_gvfs_paths() {
         // Synthetic canonical GVFS path returns zeroed FolderStats immediately.
+        let walk_once = |p: &Path| {
+            walk_folder_stats(
+                p,
+                &AtomicBool::new(false),
+                WalkFolderOptions {
+                    max_entries: Some(10_000),
+                    ..WalkFolderOptions::default()
+                },
+                |_| {},
+            )
+        };
         assert_eq!(
-            folder_stats(Path::new("/run/user/1000/gvfs/mtp:host=phone/DCIM"), 10_000),
+            walk_once(Path::new("/run/user/1000/gvfs/mtp:host=phone/DCIM")),
             FolderStats::default()
         );
 
@@ -3860,7 +5051,7 @@ rootfs / rootfs rw 0 0\n\
         fs::write(local_dir.join("a.bin"), vec![1u8; 128]).unwrap();
 
         // If XDG_RUNTIME_DIR is a writable isolated temp dir, create a real file under
-        // $XDG_RUNTIME_DIR/gvfs/... and verify both folder_stats and FolderSizeWorker skip it.
+        // $XDG_RUNTIME_DIR/gvfs/... and verify both walk_folder_stats and FolderSizeWorker skip it.
         let mut gvfs_cleanup: Option<PathBuf> = None;
         let gvfs_dir = if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -3882,7 +5073,7 @@ rootfs / rootfs rw 0 0\n\
         };
 
         assert!(is_gvfs_path(&gvfs_dir));
-        assert_eq!(folder_stats(&gvfs_dir, 10_000), FolderStats::default());
+        assert_eq!(walk_once(&gvfs_dir), FolderStats::default());
 
         let worker = FolderSizeWorker::spawn(egui::Context::default());
         worker.request(1, vec![gvfs_dir.clone(), local_dir.clone()]);
@@ -3897,7 +5088,7 @@ rootfs / rootfs rw 0 0\n\
         }
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].path, local_dir);
-        assert_eq!(results[0].bytes, 128);
+        assert_eq!(results[0].apparent_bytes, 128);
 
         if let Some(p) = gvfs_cleanup {
             let _ = fs::remove_dir_all(p);
@@ -4027,5 +5218,485 @@ rootfs / rootfs rw 0 0\n\
             flat_names,
             vec!["assets", "Cargo.toml", "README.md", "src", ".env", ".git", ".github"]
         );
+    }
+
+    #[test]
+    fn walk_folder_stats_dedups_hardlinks_tracks_size_on_disk_and_cancels() {
+        let dir = make_temp_dir("walk-du");
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+
+        let f1 = dir.join("file1.bin");
+        fs::write(&f1, vec![0x42u8; 8192]).unwrap();
+        let hardlink = sub.join("file1_hardlink.bin");
+        fs::hard_link(&f1, &hardlink).unwrap();
+
+        let f2 = sub.join("file2.bin");
+        fs::write(&f2, vec![0x11u8; 1024]).unwrap();
+
+        let sym = dir.join("link.bin");
+        create_symlink(&f1, &sym).unwrap();
+
+        let stats = walk_folder_stats(
+            &dir,
+            &AtomicBool::new(false),
+            WalkFolderOptions::default(),
+            |_| {},
+        );
+        assert_eq!(stats.dirs, 1);
+        assert_eq!(stats.files, 3); // file1, hardlink, file2
+        assert_eq!(stats.symlinks, 1);
+        // Hardlink must be deduplicated: 8192 + 1024 = 9216, NOT 8192*2 + 1024!
+        assert_eq!(stats.apparent_bytes, 8192 + 1024);
+        assert!(stats.size_on_disk > 0);
+        assert!(!stats.partial);
+
+        // Pre-cancelled walk aborts immediately and marks partial = true.
+        let cancelled = AtomicBool::new(true);
+        let partial_stats =
+            walk_folder_stats(&dir, &cancelled, WalkFolderOptions::default(), |_| {});
+        assert!(partial_stats.partial);
+        assert_eq!(partial_stats.apparent_bytes, 0);
+
+        // Virtual root directories must be skipped.
+        assert!(is_virtual_root_dir(Path::new("/proc")));
+        assert!(is_virtual_root_dir(Path::new("/sys")));
+        assert!(is_virtual_root_dir(Path::new("/dev")));
+        assert!(!is_virtual_root_dir(Path::new("/home")));
+
+        // FolderStatsJob streams final result cleanly.
+        let mut job = FolderStatsJob::spawn(dir.clone(), true, egui::Context::default());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut done_stats = None;
+        while Instant::now() < deadline {
+            if let Some(p) = job.poll()
+                && p.finished
+            {
+                done_stats = Some(p.stats.clone());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let done_stats = done_stats.expect("FolderStatsJob should finish");
+        assert_eq!(done_stats.apparent_bytes, 8192 + 1024);
+        assert_eq!(done_stats.size_on_disk, stats.size_on_disk);
+
+        // FolderSizeWorker emits apparent_bytes + size_on_disk and honors generation cancel.
+        let worker = FolderSizeWorker::spawn(egui::Context::default());
+        worker.request(1, vec![dir.clone()]);
+        worker.request(2, vec![sub.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut gen2_final = None;
+        while Instant::now() < deadline {
+            for res in worker.drain() {
+                if res.generation == 2 && !res.in_progress {
+                    gen2_final = Some(res);
+                }
+            }
+            if gen2_final.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let gen2 = gen2_final.expect("gen 2 FolderSizeUpdate should finish");
+        assert_eq!(gen2.path, sub);
+        assert_eq!(gen2.apparent_bytes, 8192 + 1024);
+        assert!(gen2.size_on_disk > 0);
+        assert!(!gen2.in_progress);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_space_info_excludes_root_reserved_blocks_from_used() {
+        // 1000 total blocks, 300 free (f_bfree), 250 user-available (f_bavail), 4096 B block size.
+        let info = DiskSpaceInfo::from_statvfs_raw(1000, 300, 250, 4096);
+        assert_eq!(info.total_bytes, 4_096_000);
+        assert_eq!(info.free_bytes, 1_228_800);
+        assert_eq!(info.available_bytes, 1_024_000);
+        // Used must be total - free (700 blocks), NOT total - avail (750 blocks)!
+        assert_eq!(info.used_bytes(), 700 * 4096);
+        assert_eq!(info.reserved_bytes(), 50 * 4096);
+        assert!((info.used_ratio_df() - (700.0 / 950.0)).abs() < 1e-5);
+
+        let dir = make_temp_dir("disk-space-info");
+        let live = disk_space_info_for_path(&dir).expect("statvfs should succeed");
+        assert!(live.total_bytes > 0);
+        assert_eq!(
+            live.used_bytes(),
+            live.total_bytes.saturating_sub(live.free_bytes)
+        );
+        assert_eq!(
+            live.reserved_bytes(),
+            live.free_bytes.saturating_sub(live.available_bytes)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_size_promotes_rounding_boundary() {
+        // 1023.96 KiB -> 1.0 MiB (never "1024.0 KiB")
+        assert_eq!(format_size_with_format(1_048_535, false), "1.0 MiB");
+        // 1023.94 KiB -> 1023.9 KiB
+        assert_eq!(format_size_with_format(1_048_514, false), "1023.9 KiB");
+        // 999.96 KB decimal -> 1.0 MB (never "1000.0 KB")
+        assert_eq!(format_size_with_format(999_960, true), "1.0 MB");
+        // ~1023.96 MiB -> 1.0 GiB
+        assert_eq!(format_size_with_format(1_073_700_000, false), "1.0 GiB");
+        assert_eq!(format_size_with_format(1000, true), "1.0 KB");
+        assert_eq!(format_size_with_format(1024, false), "1.0 KiB");
+    }
+
+    #[test]
+    fn copy_recursive_and_exdev_move_refuse_overwrite_and_preserve_mtime() {
+        let dir = make_temp_dir("p04-exdev-mtime");
+        let src_file = dir.join("orig.txt");
+        fs::write(&src_file, b"original-payload").unwrap();
+        let past = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        set_path_mtime(&src_file, past).unwrap();
+
+        let src_dir = dir.join("src_dir");
+        fs::create_dir(&src_dir).unwrap();
+        fs::write(src_dir.join("inner.txt"), b"inner").unwrap();
+        set_path_mtime(&src_dir, past).unwrap();
+
+        // 1. copy_recursive preserves mtime on both files and directories.
+        let dst_file = dir.join("copied.txt");
+        copy_recursive(&src_file, &dst_file).unwrap();
+        assert_eq!(
+            fs::metadata(&dst_file)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_600_000_000
+        );
+
+        let dst_dir = dir.join("copied_dir");
+        copy_recursive(&src_dir, &dst_dir).unwrap();
+        assert_eq!(
+            fs::metadata(&dst_dir)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_600_000_000
+        );
+
+        // 2. copy_recursive refuses to overwrite existing file, non-empty dir, or symlink target.
+        let existing = dir.join("existing.txt");
+        fs::write(&existing, b"keep-me").unwrap();
+        assert_eq!(
+            copy_recursive(&src_file, &existing).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+
+        let sym_target = dir.join("sym_target.txt");
+        fs::write(&sym_target, b"do-not-clobber").unwrap();
+        let dst_sym = dir.join("dst_sym.txt");
+        create_symlink(&sym_target, &dst_sym).unwrap();
+        assert_eq!(
+            copy_recursive(&src_file, &dst_sym).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&sym_target).unwrap(), b"do-not-clobber");
+
+        assert_eq!(
+            copy_recursive(&src_dir, &dst_dir).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+
+        // 3. Simulated EXDEV move_item refuses overwrite on existing file & existing dir.
+        let exdev_err = move_item_with_rename(&src_file, &existing, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::EXDEV))
+        })
+        .unwrap_err();
+        assert_eq!(exdev_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+        assert!(src_file.exists());
+
+        let exdev_dir_err = move_item_with_rename(&src_dir, &dst_dir, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::EXDEV))
+        })
+        .unwrap_err();
+        assert_eq!(exdev_dir_err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(src_dir.exists());
+
+        // 4. Simulated EXDEV move_item on a read-only (0o555) directory succeeds and removes source.
+        if unsafe { libc::geteuid() } != 0 {
+            let ro_src = dir.join("ro_dir");
+            fs::create_dir(&ro_src).unwrap();
+            fs::write(ro_src.join("data.txt"), b"ro-data").unwrap();
+            fs::set_permissions(&ro_src, fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_dst = dir.join("ro_moved");
+            move_item_with_rename(&ro_src, &ro_dst, |_, _| {
+                Err(io::Error::from_raw_os_error(libc::EXDEV))
+            })
+            .expect("EXDEV move should remove 0o555 source dir after chmod +w");
+            assert!(!ro_src.exists());
+            assert_eq!(fs::read(ro_dst.join("data.txt")).unwrap(), b"ro-data");
+            make_dir_tree_writable(&ro_dst);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_entry_name_and_unicode_natural_sort_and_terminal_argv() {
+        assert!(validate_entry_name("").is_err());
+        assert!(validate_entry_name("   ").is_err());
+        assert!(validate_entry_name(".").is_err());
+        assert!(validate_entry_name("..").is_err());
+        assert!(validate_entry_name("foo/bar").is_err());
+        assert!(validate_entry_name("/tmp/x").is_err());
+        assert!(validate_entry_name("../escape").is_err());
+        assert!(validate_entry_name("bad\0name").is_err());
+        assert!(validate_entry_name(&"a".repeat(256)).is_err());
+
+        assert!(validate_entry_name("report.txt").is_ok());
+        assert!(validate_entry_name(".hidden").is_ok());
+        assert!(validate_entry_name("..dots").is_ok());
+        assert!(validate_entry_name(&"a".repeat(255)).is_ok());
+        assert!(validate_entry_name("café 日本語.md").is_ok());
+
+        // Unicode natural case-insensitive sort
+        assert_eq!(compare_natural_ci("Übung 2", "übung 10"), Ordering::Less);
+        assert_eq!(compare_natural_ci("Äpfel", "äpfel"), Ordering::Less);
+        assert_eq!(compare_natural_ci("äpfel", "Äpfel"), Ordering::Greater);
+        let unicode_samples = ["Ä1", "ä2", "Ä10", "ä01", "Éclair", "éclair", "Übung", "übung"];
+        for &x in &unicode_samples {
+            assert_eq!(compare_natural_ci(x, x), Ordering::Equal);
+            for &y in &unicode_samples {
+                assert_eq!(compare_natural_ci(x, y), compare_natural_ci(y, x).reverse());
+                for &z in &unicode_samples {
+                    if compare_natural_ci(x, y) == Ordering::Less
+                        && compare_natural_ci(y, z) == Ordering::Less
+                    {
+                        assert_eq!(compare_natural_ci(x, z), Ordering::Less);
+                    }
+                }
+            }
+        }
+
+        // Terminal override parsing (full paths & extra args)
+        let dir = Path::new("/tmp/my dir");
+        let (prog, args) = build_terminal_argv("/usr/bin/wezterm", dir).unwrap();
+        assert_eq!(prog, "/usr/bin/wezterm");
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsString::from("start"),
+                std::ffi::OsString::from("--cwd"),
+                std::ffi::OsString::from("/tmp/my dir")
+            ]
+        );
+        let (prog2, args2) = build_terminal_argv("kitty --single-instance", dir).unwrap();
+        assert_eq!(prog2, "kitty");
+        assert_eq!(args2, vec![std::ffi::OsString::from("--single-instance")]);
+        let (prog3, args3) = build_terminal_argv("/usr/bin/konsole --new-tab", dir).unwrap();
+        assert_eq!(prog3, "/usr/bin/konsole");
+        assert_eq!(
+            args3,
+            vec![
+                std::ffi::OsString::from("--new-tab"),
+                std::ffi::OsString::from("--workdir"),
+                std::ffi::OsString::from("/tmp/my dir")
+            ]
+        );
+    }
+
+    #[test]
+    fn folder_view_props_legacy_and_rich_ini_roundtrip() {
+        let dir = make_temp_dir("fv-props");
+        let ini = dir.join("folder_views.ini");
+
+        // Legacy file parses cleanly into FolderViewProps.
+        fs::write(&ini, "/tmp/photos=grid\n/tmp/docs=compact\n# comment\n").unwrap();
+        let legacy = load_folder_view_props(&ini);
+        assert_eq!(
+            legacy
+                .get(Path::new("/tmp/photos"))
+                .unwrap()
+                .view_mode
+                .as_deref(),
+            Some("grid")
+        );
+        assert_eq!(
+            legacy
+                .get(Path::new("/tmp/docs"))
+                .unwrap()
+                .view_mode
+                .as_deref(),
+            Some("compact")
+        );
+
+        // Save mixed legacy-only + rich props (including path with '=' and spaces).
+        let mut map = HashMap::new();
+        map.insert(
+            PathBuf::from("/tmp/simple"),
+            FolderViewProps {
+                view_mode: Some("grid".to_owned()),
+                ..FolderViewProps::default()
+            },
+        );
+        let rich_path = PathBuf::from("/tmp/a=b/my photos");
+        let rich_props = FolderViewProps {
+            view_mode: Some("list".to_owned()),
+            sort_col: Some("modified".to_owned()),
+            sort_order: Some("desc".to_owned()),
+            show_hidden: Some(true),
+            group_by: Some("date".to_owned()),
+            zoom_percent: Some(130),
+            dirs_first: Some(false),
+            sort_hidden_last: Some(true),
+        };
+        map.insert(rich_path.clone(), rich_props);
+
+        save_folder_view_props(&ini, &map).unwrap();
+        let reloaded = load_folder_view_props(&ini);
+        assert_eq!(reloaded, map);
+        assert_eq!(
+            reloaded
+                .get(Path::new("/tmp/simple"))
+                .and_then(|p| p.view_mode.as_deref()),
+            Some("grid")
+        );
+        assert_eq!(
+            reloaded.get(&rich_path).and_then(|p| p.view_mode.as_deref()),
+            Some("list")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_folder_stats_counts_long_symlink_allocated_blocks() {
+        let dir = make_temp_dir("long-symlink-du");
+        // >130-byte symlink target forces out-of-inode block allocation on ext4/tmpfs
+        let long_target = format!("/nonexistent/{}", "a".repeat(160));
+        let link_path = dir.join("long_symlink");
+        create_symlink(Path::new(&long_target), &link_path).unwrap();
+
+        let dir_blocks = fs::symlink_metadata(&dir).unwrap().blocks().saturating_mul(512);
+        let link_blocks = fs::symlink_metadata(&link_path)
+            .unwrap()
+            .blocks()
+            .saturating_mul(512);
+
+        let stats = walk_folder_stats(
+            &dir,
+            &AtomicBool::new(false),
+            WalkFolderOptions::default(),
+            |_| {},
+        );
+        assert_eq!(stats.symlinks, 1);
+        assert_eq!(stats.apparent_bytes, 0);
+        assert_eq!(
+            stats.size_on_disk,
+            dir_blocks.saturating_add(link_blocks),
+            "size_on_disk must include allocated blocks of symlinks (du -s -B1 parity)"
+        );
+
+        // Walking the symlink directly as root also reports its allocated blocks
+        let root_sym_stats = walk_folder_stats(
+            &link_path,
+            &AtomicBool::new(false),
+            WalkFolderOptions::default(),
+            |_| {},
+        );
+        assert_eq!(root_sym_stats.symlinks, 1);
+        assert_eq!(root_sym_stats.size_on_disk, link_blocks);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_payload_priority_file_entry_extra_and_dolphin_prefs() {
+        let dir = make_temp_dir("dolphin-core");
+        let file = dir.join("clip.txt");
+        fs::write(&file, b"hello").unwrap();
+        let link = dir.join("clip_link");
+        create_symlink(&file, &link).unwrap();
+
+        // 1. ClipboardPayload priority: Files > ImagePng > Text
+        let uri_bytes = encode_uri_list(std::slice::from_ref(&file)).into_bytes();
+        let payload_files = read_os_clipboard_payload_with(
+            || Some(b"text/plain\ntext/uri-list\n".to_vec()),
+            |mime, _| {
+                if mime == "text/uri-list" {
+                    Some(uri_bytes.clone())
+                } else {
+                    Some(b"fallback text".to_vec())
+                }
+            },
+        );
+        assert_eq!(
+            payload_files,
+            Some(ClipboardPayload::Files(vec![file.clone()]))
+        );
+
+        let payload_img = read_os_clipboard_payload_with(
+            || Some(b"image/png\ntext/plain\n".to_vec()),
+            |mime, _| {
+                if mime == "image/png" {
+                    Some(vec![0x89, b'P', b'N', b'G'])
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(
+            payload_img,
+            Some(ClipboardPayload::ImagePng(vec![0x89, b'P', b'N', b'G']))
+        );
+
+        let payload_txt = read_os_clipboard_payload_with(
+            || Some(b"UTF8_STRING\n".to_vec()),
+            |_, _| Some(b"hello clipboard".to_vec()),
+        );
+        assert_eq!(
+            payload_txt,
+            Some(ClipboardPayload::Text("hello clipboard".to_owned()))
+        );
+
+        // 2. FileEntry extra metadata & cached uid/gid lookup
+        let fe = entry_from_path(&link).unwrap();
+        let extra = fe.extra_metadata().unwrap();
+        assert_eq!(extra.link_target.as_deref(), Some(file.as_path()));
+        assert_eq!(extra.owner, uid_to_name(extra.uid));
+        assert_eq!(extra.group, gid_to_name(extra.gid));
+        let fe_file = entry_from_path(&file).unwrap();
+        assert_eq!(fe_file.extension_str(), "txt");
+
+        // 3. New Dolphin FmPrefs defaults & INI round-trip
+        let defs = FmPrefs::default();
+        assert!(defs.confirm_dnd_action);
+        assert!(!defs.show_folders_panel);
+        assert!(!defs.show_col_ext);
+        assert!(!defs.show_hidden_places);
+
+        let custom = FmPrefs {
+            confirm_dnd_action: false,
+            show_folders_panel: true,
+            show_col_ext: true,
+            show_col_owner: true,
+            show_col_group: true,
+            show_col_link_target: true,
+            show_col_created: true,
+            show_col_rating: true,
+            show_col_comment: true,
+            show_hidden_places: true,
+            ..FmPrefs::default()
+        };
+        let prefs_path = dir.join("prefs.ini");
+        custom.save_to(&prefs_path).unwrap();
+        assert_eq!(FmPrefs::load_from(&prefs_path), custom);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -198,6 +198,29 @@ struct CachedThumb {
     duration: Option<String>,
     src_mtime: Option<SystemTime>,
     src_size: Option<u64>,
+    folder_previews: Option<bool>,
+}
+
+struct WorkerMemCache {
+    cache: BoundedThumbCache<CachedThumb>,
+    folder_epoch: u64,
+}
+
+impl WorkerMemCache {
+    fn new() -> Self {
+        Self {
+            cache: BoundedThumbCache::with_defaults(),
+            folder_epoch: FOLDER_PREVIEWS_EPOCH.load(Ordering::Acquire),
+        }
+    }
+
+    fn sync_folder_epoch(&mut self) {
+        let current = FOLDER_PREVIEWS_EPOCH.load(Ordering::Acquire);
+        if self.folder_epoch != current {
+            self.cache.retain(|_, entry| entry.folder_previews.is_none());
+            self.folder_epoch = current;
+        }
+    }
 }
 
 struct LruEntry<V> {
@@ -295,6 +318,23 @@ impl<V> BoundedThumbCache<V> {
         }
         evicted
     }
+
+    /// Retains only entries for which `keep(path, value)` returns `true`, updating byte accounting.
+    pub fn retain(&mut self, mut keep: impl FnMut(&Path, &V) -> bool) -> usize {
+        let mut removed = 0usize;
+        let mut bytes_removed = 0usize;
+        self.entries.retain(|p, e| {
+            if keep(p.as_path(), &e.value) {
+                true
+            } else {
+                removed += 1;
+                bytes_removed = bytes_removed.saturating_add(e.byte_size);
+                false
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(bytes_removed);
+        removed
+    }
 }
 /// Number of thumbnail worker threads, derived from available CPU cores.
 /// Clamped to 1..=4 so low-end dual-core machines aren't oversubscribed
@@ -312,13 +352,17 @@ const FAIL_APP_DIR: &str = "rust-fm";
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static FOLDER_PREVIEWS_ENABLED: AtomicBool = AtomicBool::new(true);
+static FOLDER_PREVIEWS_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub fn folder_previews_enabled() -> bool {
-    FOLDER_PREVIEWS_ENABLED.load(Ordering::Relaxed)
+    FOLDER_PREVIEWS_ENABLED.load(Ordering::Acquire)
 }
 
 pub fn set_folder_previews_enabled(enabled: bool) {
-    FOLDER_PREVIEWS_ENABLED.store(enabled, Ordering::Relaxed);
+    let prev = FOLDER_PREVIEWS_ENABLED.swap(enabled, Ordering::AcqRel);
+    if prev != enabled {
+        FOLDER_PREVIEWS_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 const CRC32_TABLE: [u32; 256] = {
@@ -366,6 +410,7 @@ struct QueueState {
 
 pub struct ThumbnailWorker {
     queue: Arc<(Mutex<QueueState>, Condvar)>,
+    mem_cache: Arc<Mutex<WorkerMemCache>>,
     rx: Receiver<ThumbResult>,
 }
 
@@ -400,7 +445,7 @@ impl ThumbnailWorker {
             let _ = ensure_dir_0700(dir);
         }
 
-        let mem_cache = Arc::new(Mutex::new(BoundedThumbCache::<CachedThumb>::with_defaults()));
+        let mem_cache = Arc::new(Mutex::new(WorkerMemCache::new()));
 
         for worker_idx in 0..thumb_worker_count() {
             let queue = Arc::clone(&queue);
@@ -435,16 +480,24 @@ impl ThumbnailWorker {
                             continue;
                         };
 
-                        let req_size = fs::metadata(&req.path)
-                            .ok()
+                        let req_meta = fs::metadata(&req.path).ok();
+                        let is_dir = req_meta.as_ref().is_some_and(|m| m.is_dir());
+                        let req_size = req_meta
+                            .as_ref()
                             .filter(|m| !m.is_dir())
                             .map(|m| m.len());
+                        let epoch_at_start = FOLDER_PREVIEWS_EPOCH.load(Ordering::Acquire);
+                        let expected_folder_mode = is_dir.then(folder_previews_enabled);
 
-                        // Check bounded in-memory LRU cache first when mtime and size match.
+                        // Check bounded in-memory LRU cache first when mtime, size, and folder mode match.
                         let mem_hit = req.modified.and_then(|req_mtime| {
-                            let mut cache = mem_cache.lock().ok()?;
-                            let entry = cache.get(&req.path)?;
-                            if entry.src_mtime == Some(req_mtime) && entry.src_size == req_size {
+                            let mut state = mem_cache.lock().ok()?;
+                            state.sync_folder_epoch();
+                            let entry = state.cache.get(&req.path)?;
+                            if entry.src_mtime == Some(req_mtime)
+                                && entry.src_size == req_size
+                                && entry.folder_previews == expected_folder_mode
+                            {
                                 Some(ThumbResult::Ready {
                                     path: req.path.clone(),
                                     width: entry.width,
@@ -460,11 +513,12 @@ impl ThumbnailWorker {
                         let result = if let Some(hit) = mem_hit {
                             hit
                         } else {
-                            let computed = generate_or_load_thumb(
+                            let computed = generate_or_load_thumb_with_mode(
                                 &req.path,
                                 req.modified,
                                 cache_dir.as_deref(),
                                 fail_dir.as_deref(),
+                                expected_folder_mode.unwrap_or_else(folder_previews_enabled),
                             );
                             if let ThumbResult::Ready {
                                 ref path,
@@ -473,21 +527,30 @@ impl ThumbnailWorker {
                                 ref rgba,
                                 ref duration,
                             } = computed
-                                && let Ok(mut cache) = mem_cache.lock()
+                                && let Ok(mut state) = mem_cache.lock()
                             {
-                                let byte_size = rgba.len();
-                                cache.insert(
-                                    path.clone(),
-                                    CachedThumb {
-                                        width,
-                                        height,
-                                        rgba: rgba.clone(),
-                                        duration: duration.clone(),
-                                        src_mtime: req.modified,
-                                        src_size: req_size,
-                                    },
-                                    byte_size,
-                                );
+                                state.sync_folder_epoch();
+                                // Avoid caching a directory render that raced with a toggle.
+                                let still_valid_dir_mode = !is_dir
+                                    || (FOLDER_PREVIEWS_EPOCH.load(Ordering::Acquire)
+                                        == epoch_at_start
+                                        && expected_folder_mode == Some(folder_previews_enabled()));
+                                if still_valid_dir_mode {
+                                    let byte_size = rgba.len();
+                                    state.cache.insert(
+                                        path.clone(),
+                                        CachedThumb {
+                                            width,
+                                            height,
+                                            rgba: rgba.clone(),
+                                            duration: duration.clone(),
+                                            src_mtime: req.modified,
+                                            src_size: req_size,
+                                            folder_previews: expected_folder_mode,
+                                        },
+                                        byte_size,
+                                    );
+                                }
                             }
                             computed
                         };
@@ -499,10 +562,17 @@ impl ThumbnailWorker {
                 });
         }
 
-        Self { queue, rx: res_rx }
+        Self {
+            queue,
+            mem_cache,
+            rx: res_rx,
+        }
     }
 
     pub fn request(&self, path: PathBuf, modified: Option<SystemTime>) {
+        if let Ok(mut state) = self.mem_cache.lock() {
+            state.sync_folder_epoch();
+        }
         let (lock, cvar) = &*self.queue;
         if let Ok(mut state) = lock.lock() {
             enqueue_dedup(&mut state.pending, ThumbRequest { path, modified });
@@ -513,6 +583,9 @@ impl ThumbnailWorker {
     /// Enqueues a low-priority prefetch request at the bottom of the LIFO queue so
     /// visible tiles requested via `request()` always take priority.
     pub fn request_prefetch(&self, path: PathBuf, modified: Option<SystemTime>) {
+        if let Ok(mut state) = self.mem_cache.lock() {
+            state.sync_folder_epoch();
+        }
         let (lock, cvar) = &*self.queue;
         if let Ok(mut state) = lock.lock() {
             enqueue_prefetch(&mut state.pending, ThumbRequest { path, modified });
@@ -563,12 +636,57 @@ pub fn is_thumbnailable_image(path: &Path) -> bool {
         .any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+fn is_local_regular_file(path: &Path) -> bool {
+    !crate::fs_ops::is_gvfs_path(path)
+        && fs::metadata(path).ok().is_some_and(|m| m.is_file())
+}
+
+/// Checks whether a byte prefix carries MPEG-2 Transport Stream sync bytes (`0x47`)
+/// at 188-byte packet boundaries (offsets 0, 188, and 376 when at least 377 bytes are present).
+pub(crate) fn is_mpeg_ts_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 189
+        && bytes[0] == 0x47
+        && bytes[188] == 0x47
+        && (bytes.len() < 377 || bytes[376] == 0x47)
+}
+
+/// Sniffs whether a `.ts` file on disk is an MPEG-2 Transport Stream rather than TypeScript source.
+/// Guards against GVFS stalls and special files (FIFOs/devices).
+pub(crate) fn is_mpeg_ts_file(path: &Path) -> bool {
+    if crate::fs_ops::is_gvfs_path(path) {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 189 {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 377];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match std::io::Read::read(&mut file, &mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    is_mpeg_ts_bytes(&buf[..filled])
+}
+
 pub fn is_thumbnailable_video(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
+    if ext.eq_ignore_ascii_case("ts") {
+        return is_mpeg_ts_file(path);
+    }
     [
-        "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ogv", "ts", "mts", "m2ts",
+        "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ogv", "mts", "m2ts",
         "3gp", "mpg", "mpeg",
     ]
     .iter()
@@ -666,7 +784,7 @@ fn extract_audio_cover_uncached(path: &Path, max_dim: u32) -> Option<image::Rgba
 /// Renders the first page of a PDF document scaled to fit within `max_dim x max_dim` via
 /// `pdftoppm` streamed directly to stdout (zero temp files, `--` option terminator, timeout).
 pub fn extract_pdf_page(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
-    if crate::fs_ops::is_gvfs_path(path) {
+    if !is_local_regular_file(path) {
         return None;
     }
     let mut cmd = Command::new("pdftoppm");
@@ -689,7 +807,7 @@ pub fn extract_pdf_page(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
 
 /// Rasterizes an SVG file scaled to fit within `max_dim x max_dim` via `rsvg-convert`.
 pub fn extract_svg_image(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
-    if crate::fs_ops::is_gvfs_path(path) {
+    if !is_local_regular_file(path) {
         return None;
     }
     let mut cmd = Command::new("rsvg-convert");
@@ -718,7 +836,7 @@ pub fn extract_svg_image(path: &Path, max_dim: u32) -> Option<image::RgbaImage> 
 /// Uses `ffmpegthumbnailer` as the fast primary backend, falling back to `ffmpeg`
 /// (at 1s, then 0s for sub-second clips) if `ffmpegthumbnailer` is unavailable or fails.
 pub fn extract_video_frame(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
-    if crate::fs_ops::is_gvfs_path(path) {
+    if !is_local_regular_file(path) {
         return None;
     }
     if let Some(img) = extract_video_frame_ffmpegthumbnailer(path, max_dim) {
@@ -1173,17 +1291,47 @@ fn render_folder_icon_with_emblem(
     img
 }
 
-/// Renders a Dolphin-style folder preview collage containing up to 4 thumbnailable media files
-/// inside the folder silhouette. Falls back to a modern Material 3 folder icon (with optional
-/// recognized folder watermark) if disabled or empty.
-pub fn render_folder_collage_icon(
+const MAX_COLLAGE_TOTAL_ATTEMPTS: usize = 12;
+const MAX_COLLAGE_SUBPROCESS_ATTEMPTS: usize = 2;
+const COLLAGE_TIME_BUDGET: Duration = Duration::from_millis(1500);
+
+fn try_load_cached_child_thumb(path: &Path, cache_dir: Option<&Path>) -> Option<image::RgbaImage> {
+    let dir = cache_dir?;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let (uri, filename) = canonical_uri_and_filename(path);
+    let cp = dir.join(filename);
+    let cache_meta = fs::metadata(&cp).ok()?;
+    if cache_meta.len() > MAX_THUMB_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&cp).ok()?;
+    let chunks = read_png_text_chunks(&bytes)?;
+    if !is_cache_fresh_chunks(
+        &chunks,
+        cache_meta.modified().ok(),
+        meta.modified().ok(),
+        Some(meta.len()),
+        Some(uri.as_str()),
+        None,
+    ) {
+        return None;
+    }
+    let img = decode_image_from_memory_limited(&bytes).ok()?;
+    Some(img.to_rgba8())
+}
+
+fn render_folder_collage_icon_with_mode(
     dir: &Path,
     size: u32,
     cache_dir: Option<&Path>,
     fail_dir: Option<&Path>,
+    collages_enabled: bool,
 ) -> image::RgbaImage {
     let emblem = crate::icons::folder_emblem_for_path(dir);
-    if !folder_previews_enabled() || size < 32 || crate::fs_ops::is_gvfs_path(dir) {
+    if !collages_enabled || size < 32 || crate::fs_ops::is_gvfs_path(dir) {
         return render_folder_icon_with_emblem(size, emblem);
     }
 
@@ -1191,7 +1339,9 @@ pub fn render_folder_collage_icon(
         return render_folder_icon_with_emblem(size, emblem);
     };
 
-    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    // Prioritize fast in-process raster images (tier 0) before external-subprocess media
+    // (tier 1) so folders full of corrupt/slow videos never starve valid images or stall workers.
+    let mut candidates: Vec<(u8, String, PathBuf)> = Vec::new();
     for entry in read_dir.take(40).flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -1206,21 +1356,58 @@ pub fn render_folder_collage_icon(
         if name.starts_with('.') {
             continue;
         }
-        if is_thumbnailable(&path) {
-            candidates.push((name.to_ascii_lowercase(), path));
+        if is_thumbnailable_image(&path) {
+            candidates.push((0, name.to_ascii_lowercase(), path));
+        } else if is_thumbnailable(&path) {
+            candidates.push((1, name.to_ascii_lowercase(), path));
         }
     }
 
     if candidates.is_empty() {
         return render_folder_icon_with_emblem(size, emblem);
     }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
 
+    let started = std::time::Instant::now();
     let mut tiles: Vec<image::RgbaImage> = Vec::with_capacity(4);
-    for (_, child_path) in candidates {
-        if tiles.len() >= 4 {
+    let mut total_attempts = 0usize;
+    let mut subprocess_attempts = 0usize;
+
+    for (tier, _, child_path) in candidates {
+        if tiles.len() >= 4 || total_attempts >= MAX_COLLAGE_TOTAL_ATTEMPTS {
             break;
         }
+        if started.elapsed() >= COLLAGE_TIME_BUDGET {
+            break;
+        }
+
+        // For non-image media, use already-cached thumbnails first without spawning subprocesses.
+        if tier > 0 {
+            if let Some(img) = try_load_cached_child_thumb(&child_path, cache_dir) {
+                tiles.push(img);
+                continue;
+            }
+            if subprocess_attempts >= MAX_COLLAGE_SUBPROCESS_ATTEMPTS {
+                continue;
+            }
+            // Skip known-bad items without burning subprocess budget if a fresh fail marker exists.
+            if let Some(fd) = fail_dir
+                && let Ok(meta) = fs::metadata(&child_path)
+            {
+                let (uri, filename) = canonical_uri_and_filename(&child_path);
+                if is_fail_marker_fresh(
+                    &fd.join(filename),
+                    meta.modified().ok(),
+                    Some(meta.len()),
+                    Some(uri.as_str()),
+                ) {
+                    continue;
+                }
+            }
+            subprocess_attempts += 1;
+        }
+
+        total_attempts += 1;
         if let ThumbResult::Ready {
             width,
             height,
@@ -1386,7 +1573,7 @@ pub fn format_video_duration(secs: f64) -> String {
 
 /// Probes formatted video duration via `ffprobe` for video thumbnail duration pills.
 pub fn probe_video_duration(path: &Path) -> Option<String> {
-    if crate::fs_ops::is_gvfs_path(path) {
+    if !is_local_regular_file(path) {
         return None;
     }
     let mut cmd = Command::new("ffprobe");
@@ -1419,6 +1606,28 @@ fn freedesktop_fail_cache_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|d| d.join("thumbnails").join("fail").join(FAIL_APP_DIR))
 }
 
+/// Returns an app-private cache directory for folder preview thumbnails so directory PNGs
+/// never pollute the shared Freedesktop `~/.cache/thumbnails/large` cache.
+fn folder_cache_dir_for(cache_dir: &Path) -> PathBuf {
+    let is_freedesktop_thumb_subdir = cache_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("thumbnails");
+    if is_freedesktop_thumb_subdir
+        && let Some(cache_root) = cache_dir.parent().and_then(|p| p.parent())
+    {
+        return cache_root.join(FAIL_APP_DIR).join("folder-thumbs");
+    }
+    cache_dir.join("rust-fm-folders")
+}
+
+fn folder_cache_filename(base_filename: &str, collages_enabled: bool) -> String {
+    let stem = base_filename.strip_suffix(".png").unwrap_or(base_filename);
+    let suffix = if collages_enabled { "collage" } else { "plain" };
+    format!("{stem}-{suffix}.png")
+}
+
 /// Encodes a canonical file path as a `file://` URI per RFC 3986 / Freedesktop spec.
 pub fn canonical_file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
@@ -1443,11 +1652,6 @@ fn canonical_uri_and_filename(path: &Path) -> (String, String) {
     (uri, filename)
 }
 
-#[cfg(test)]
-pub fn thumbnail_cache_filename(path: &Path) -> String {
-    canonical_uri_and_filename(path).1
-}
-
 fn ensure_dir_0700(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
@@ -1457,9 +1661,9 @@ fn ensure_dir_0700(dir: &Path) -> std::io::Result<()> {
         let Some(name) = parent.file_name().and_then(|n| n.to_str()) else {
             break;
         };
-        if name == "fail" || name == "thumbnails" {
+        if name == "fail" || name == "thumbnails" || name == FAIL_APP_DIR {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            if name == "thumbnails" {
+            if name == "thumbnails" || name == FAIL_APP_DIR {
                 break;
             }
             cur = parent.parent();
@@ -1687,7 +1891,22 @@ fn is_cache_fresh_chunks(
     cache_mtime: Option<SystemTime>,
     src_modified: Option<SystemTime>,
     src_size: Option<u64>,
+    expected_uri: Option<&str>,
+    expected_folder_collage: Option<bool>,
 ) -> bool {
+    if let (Some(thumb_uri), Some(expected)) = (png_text_value(chunks, "Thumb::URI"), expected_uri)
+        && thumb_uri != expected
+    {
+        return false;
+    }
+
+    if let Some(expected_collage) = expected_folder_collage {
+        let expected_tag = if expected_collage { "1" } else { "0" };
+        if png_text_value(chunks, "Thumb::FolderCollage") != Some(expected_tag) {
+            return false;
+        }
+    }
+
     if let (Some(size_str), Some(expected_size)) = (png_text_value(chunks, "Thumb::Size"), src_size)
     {
         let Ok(thumb_size) = size_str.trim().parse::<u64>() else {
@@ -1717,23 +1936,11 @@ fn is_cache_fresh_chunks(
     }
 }
 
-#[cfg(test)]
-fn is_cache_fresh_bytes(
-    png_bytes: &[u8],
-    cache_mtime: Option<SystemTime>,
-    src_modified: Option<SystemTime>,
-    src_size: Option<u64>,
-) -> bool {
-    let Some(chunks) = read_png_text_chunks(png_bytes) else {
-        return false;
-    };
-    is_cache_fresh_chunks(&chunks, cache_mtime, src_modified, src_size)
-}
-
 fn is_fail_marker_fresh(
     fail_path: &Path,
     src_modified: Option<SystemTime>,
     src_size: Option<u64>,
+    expected_uri: Option<&str>,
 ) -> bool {
     let Some(src_m) = src_modified else {
         return false;
@@ -1750,6 +1957,11 @@ fn is_fail_marker_fresh(
     let Some(chunks) = read_png_text_chunks(&bytes) else {
         return false;
     };
+    if let (Some(fail_uri), Some(expected)) = (png_text_value(&chunks, "Thumb::URI"), expected_uri)
+        && fail_uri != expected
+    {
+        return false;
+    }
     if let (Some(size_str), Some(expected_size)) = (png_text_value(&chunks, "Thumb::Size"), src_size)
     {
         let Ok(fail_size) = size_str.trim().parse::<u64>() else {
@@ -1804,6 +2016,22 @@ fn generate_or_load_thumb(
     cache_dir: Option<&Path>,
     fail_dir: Option<&Path>,
 ) -> ThumbResult {
+    generate_or_load_thumb_with_mode(
+        path,
+        src_modified,
+        cache_dir,
+        fail_dir,
+        folder_previews_enabled(),
+    )
+}
+
+fn generate_or_load_thumb_with_mode(
+    path: &Path,
+    src_modified: Option<SystemTime>,
+    cache_dir: Option<&Path>,
+    fail_dir: Option<&Path>,
+    folder_collages_enabled: bool,
+) -> ThumbResult {
     let on_gvfs = crate::fs_ops::is_gvfs_path(path);
     // Avoid spawning external thumbnailer subprocesses (ffmpeg/ffprobe/pdftoppm/rsvg-convert)
     // on half-duplex GVFS FUSE mounts (MTP/SFTP/SMB).
@@ -1852,18 +2080,38 @@ fn generate_or_load_thumb(
     let src_mtime = src_modified.or_else(|| meta.modified().ok());
     let src_mtime_secs = src_mtime.map(system_time_to_unix_secs);
     let src_size = if is_dir { None } else { Some(meta.len()) };
+    let expected_folder_collage = is_dir.then_some(folder_collages_enabled);
 
-    let cache_path = cache_dir.map(|dir| dir.join(&filename));
-    let fail_path = fail_dir.map(|dir| dir.join(&filename));
+    let cache_path = cache_dir.map(|dir| {
+        if is_dir {
+            folder_cache_dir_for(dir)
+                .join(folder_cache_filename(&filename, folder_collages_enabled))
+        } else {
+            dir.join(&filename)
+        }
+    });
+    let fail_path = if is_dir {
+        None
+    } else {
+        fail_dir.map(|dir| dir.join(&filename))
+    };
 
-    // Try Freedesktop thumbnail cache hit first if fresh via Thumb::MTime + Thumb::Size.
+    // Try disk thumbnail cache hit first if fresh via Thumb::URI + Thumb::MTime + Thumb::Size
+    // (+ Thumb::FolderCollage for directories).
     // Parse PNG tEXt chunks once to check freshness and extract video duration in one pass.
     if let Some(cp) = &cache_path
         && let Ok(cache_meta) = fs::metadata(cp)
         && cache_meta.len() <= MAX_THUMB_FILE_BYTES
         && let Ok(bytes) = fs::read(cp)
         && let Some(chunks) = read_png_text_chunks(&bytes)
-        && is_cache_fresh_chunks(&chunks, cache_meta.modified().ok(), src_mtime, src_size)
+        && is_cache_fresh_chunks(
+            &chunks,
+            cache_meta.modified().ok(),
+            src_mtime,
+            src_size,
+            Some(uri.as_str()),
+            expected_folder_collage,
+        )
         && let Ok(img) = decode_image_from_memory_limited(&bytes)
     {
         let duration = png_text_value(&chunks, "Thumb::VideoDuration").map(str::to_owned);
@@ -1887,7 +2135,7 @@ fn generate_or_load_thumb(
 
     // Skip re-decoding corrupt or artless files while a matching fail marker is current.
     if let Some(fp) = &fail_path
-        && is_fail_marker_fresh(fp, src_mtime, src_size)
+        && is_fail_marker_fresh(fp, src_mtime, src_size, Some(uri.as_str()))
     {
         if is_audio {
             record_audio_negative_miss(path, src_mtime_secs, meta.len());
@@ -1900,7 +2148,13 @@ fn generate_or_load_thumb(
     // Cache miss: render folder icon/collage, extract audio/video/pdf/svg, or decode source image.
     let mut duration: Option<String> = None;
     let rgba = if is_dir {
-        render_folder_collage_icon(path, THUMB_DIM, cache_dir, fail_dir)
+        render_folder_collage_icon_with_mode(
+            path,
+            THUMB_DIM,
+            cache_dir,
+            fail_dir,
+            folder_collages_enabled,
+        )
     } else if is_audio {
         let Some(cover) = extract_audio_cover_uncached(path, THUMB_DIM) else {
             record_audio_negative_miss(path, src_mtime_secs, meta.len());
@@ -1969,12 +2223,20 @@ fn generate_or_load_thumb(
             .is_ok()
         {
             let mtime_str = src_mtime_secs.map(|s| s.to_string());
-            let size_str = meta.len().to_string();
+            let size_str = src_size.map(|sz| sz.to_string());
             let mut entries: Vec<(&str, &str)> = vec![("Thumb::URI", uri.as_str())];
             if let Some(m) = &mtime_str {
                 entries.push(("Thumb::MTime", m.as_str()));
             }
-            entries.push(("Thumb::Size", size_str.as_str()));
+            if let Some(sz) = &size_str {
+                entries.push(("Thumb::Size", sz.as_str()));
+            }
+            if let Some(collage_flag) = expected_folder_collage {
+                entries.push((
+                    "Thumb::FolderCollage",
+                    if collage_flag { "1" } else { "0" },
+                ));
+            }
             if let Some(d) = &duration {
                 entries.push(("Thumb::VideoDuration", d.as_str()));
             }
@@ -2004,6 +2266,8 @@ mod tests {
     use std::process::Stdio;
     use std::time::Duration;
 
+    static FOLDER_PREVIEW_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     struct ScratchDir {
         path: PathBuf,
     }
@@ -2030,6 +2294,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    fn thumbnail_cache_filename(path: &Path) -> String {
+        canonical_uri_and_filename(path).1
+    }
+
+    fn is_cache_fresh_bytes(
+        png_bytes: &[u8],
+        cache_mtime: Option<SystemTime>,
+        src_modified: Option<SystemTime>,
+        src_size: Option<u64>,
+    ) -> bool {
+        let Some(chunks) = read_png_text_chunks(png_bytes) else {
+            return false;
+        };
+        is_cache_fresh_chunks(&chunks, cache_mtime, src_modified, src_size, None, None)
     }
 
     fn make_solid_png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
@@ -2388,6 +2668,11 @@ mod tests {
 
     #[test]
     fn folder_thumbnail_generated_and_cached_with_mtime_invalidation() {
+        let _guard = FOLDER_PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_folder_previews_enabled(true);
+
         let scratch = ScratchDir::new("folder-thumb");
         let normal_dir = scratch.path.join("thumbnails").join("normal");
         let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
@@ -2422,7 +2707,15 @@ mod tests {
             ThumbResult::Failed { .. } => panic!("folder should always yield a Ready icon"),
         }
 
-        let cache_file = normal_dir.join(thumbnail_cache_filename(&folder_path));
+        // Folder thumbnails must live in app-private folder-thumbs, NOT shared Freedesktop cache.
+        let shared_cache_file = normal_dir.join(thumbnail_cache_filename(&folder_path));
+        assert!(
+            !shared_cache_file.exists(),
+            "folder thumbnail must not pollute shared Freedesktop cache"
+        );
+        let base_name = thumbnail_cache_filename(&folder_path);
+        let cache_file =
+            folder_cache_dir_for(&normal_dir).join(folder_cache_filename(&base_name, true));
         assert!(cache_file.exists());
         assert_eq!(
             fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777,
@@ -2492,7 +2785,7 @@ mod tests {
     #[test]
     fn video_extension_detection_covers_all_common_formats() {
         for ext in [
-            "mp4", "MP4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ogv", "ts", "mts",
+            "mp4", "MP4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ogv", "mts",
             "m2ts", "3gp", "mpg", "mpeg",
         ] {
             let p = PathBuf::from(format!("/tmp/clip.{ext}"));
@@ -2500,6 +2793,8 @@ mod tests {
             assert!(is_thumbnailable_media(&p), "expected media for .{ext}");
             assert!(!is_thumbnailable_image(&p), "should not be image for .{ext}");
         }
+        // `.ts` requires MPEG-TS sync-byte sniffing so TypeScript files are never misclassified.
+        assert!(!is_thumbnailable_video(Path::new("/nonexistent/app.ts")));
         for ext in ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"] {
             let p = PathBuf::from(format!("/tmp/photo.{ext}"));
             assert!(is_thumbnailable_image(&p));
@@ -2942,6 +3237,9 @@ startxref\n261\n%%EOF\n";
 
     #[test]
     fn folder_collage_thumbnail_composites_child_images_into_folder_icon() {
+        let _guard = FOLDER_PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let scratch = ScratchDir::new("folder-collage");
         let cache_dir = scratch.path.join("thumbnails").join("large");
         let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
@@ -2999,8 +3297,13 @@ startxref\n261\n%%EOF\n";
         // Empty folder still produces the modern layered folder blue icon.
         let empty = scratch.path.join("empty_folder");
         fs::create_dir_all(&empty).unwrap();
-        let empty_img =
-            render_folder_collage_icon(&empty, 256, Some(&cache_dir), Some(&fail_dir));
+        let empty_img = render_folder_collage_icon_with_mode(
+            &empty,
+            256,
+            Some(&cache_dir),
+            Some(&fail_dir),
+            true,
+        );
         let plain_ref = render_folder_icon(256);
         let center = empty_img.get_pixel(128, 150).0;
         assert_eq!(center, plain_ref.get_pixel(128, 150).0);
@@ -3011,14 +3314,24 @@ startxref\n261\n%%EOF\n";
         // Recognized folder name (Music) renders a subtle watermark distinct from plain folder.
         let music_dir = scratch.path.join("Music");
         fs::create_dir_all(&music_dir).unwrap();
-        let music_img =
-            render_folder_collage_icon(&music_dir, 256, Some(&cache_dir), Some(&fail_dir));
+        let music_img = render_folder_collage_icon_with_mode(
+            &music_dir,
+            256,
+            Some(&cache_dir),
+            Some(&fail_dir),
+            true,
+        );
         assert_ne!(music_img.as_raw(), empty_img.as_raw());
 
         // Disabling folder previews produces plain folder icon even for non-empty album.
         set_folder_previews_enabled(false);
-        let disabled_img =
-            render_folder_collage_icon(&album, 256, Some(&cache_dir), Some(&fail_dir));
+        let disabled_img = render_folder_collage_icon_with_mode(
+            &album,
+            256,
+            Some(&cache_dir),
+            Some(&fail_dir),
+            false,
+        );
         assert_eq!(disabled_img.get_pixel(73, 113).0, plain_ref.get_pixel(73, 113).0);
         set_folder_previews_enabled(true);
     }
@@ -3265,6 +3578,9 @@ startxref\n261\n%%EOF\n";
 
     #[test]
     fn gvfs_paths_skip_folder_collage_and_external_thumbnailers() {
+        let _guard = FOLDER_PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let gvfs_video = Path::new("/run/user/1000/gvfs/mtp:host=phone/DCIM/clip.mp4");
         let gvfs_audio = Path::new("/run/user/1000/gvfs/mtp:host=phone/Music/track.mp3");
         let gvfs_pdf = Path::new("/run/user/1000/gvfs/sftp:host=box/docs/manual.pdf");
@@ -3300,7 +3616,7 @@ startxref\n261\n%%EOF\n";
                 assert!(crate::fs_ops::is_gvfs_path(&gvfs_dir));
 
                 set_folder_previews_enabled(true);
-                let rendered = render_folder_collage_icon(&gvfs_dir, 64, None, None);
+                let rendered = render_folder_collage_icon_with_mode(&gvfs_dir, 64, None, None, true);
                 let plain = render_folder_icon_with_emblem(
                     64,
                     crate::icons::folder_emblem_for_path(&gvfs_dir),
@@ -3318,5 +3634,285 @@ startxref\n261\n%%EOF\n";
                 let _ = fs::remove_dir_all(&gvfs_dir);
             }
         }
+    }
+
+    fn make_fifo(path: &Path) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).expect("valid fifo path");
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed for {}", path.display());
+    }
+
+    #[test]
+    fn ts_sniffing_distinguishes_typescript_from_mpeg_ts_and_guards_fifo_gvfs() {
+        let scratch = ScratchDir::new("ts-sniff");
+
+        // Short & long TypeScript files must NEVER be classified as video.
+        let short_ts = scratch.path.join("index.ts");
+        fs::write(&short_ts, "export const answer: number = 42;\n").unwrap();
+        assert!(!is_thumbnailable_video(&short_ts));
+        assert!(!is_thumbnailable(&short_ts));
+
+        // Even a >500-byte TypeScript file starting with 'G' (0x47) must not trigger false positive.
+        let long_ts = scratch.path.join("Graph.ts");
+        let mut ts_src = String::from("Graph.register('node', () => true);\n");
+        while ts_src.len() < 600 {
+            ts_src.push_str("export function helper(x: number): number { return x + 1; }\n");
+        }
+        fs::write(&long_ts, &ts_src).unwrap();
+        assert!(!is_thumbnailable_video(&long_ts));
+
+        // Synthetic 3-packet MPEG-TS (0x47 at 0, 188, 376) IS recognized as video.
+        let mut mpeg_ts_bytes = vec![0u8; 188 * 3];
+        mpeg_ts_bytes[0] = 0x47;
+        mpeg_ts_bytes[188] = 0x47;
+        mpeg_ts_bytes[376] = 0x47;
+        let bin_ts = scratch.path.join("broadcast.ts");
+        fs::write(&bin_ts, &mpeg_ts_bytes).unwrap();
+        assert!(is_thumbnailable_video(&bin_ts));
+        assert!(is_thumbnailable(&bin_ts));
+
+        // Missing third sync byte in a >= 377 byte file is rejected.
+        let mut bad_third = mpeg_ts_bytes.clone();
+        bad_third[376] = 0x00;
+        let bad_ts = scratch.path.join("corrupt.ts");
+        fs::write(&bad_ts, &bad_third).unwrap();
+        assert!(!is_thumbnailable_video(&bad_ts));
+
+        // 2-packet MPEG-TS (189..376 bytes with 0x47 at 0 and 188) is accepted.
+        let mut two_pkt = vec![0u8; 188 * 2];
+        two_pkt[0] = 0x47;
+        two_pkt[188] = 0x47;
+        assert!(is_mpeg_ts_bytes(&two_pkt));
+        assert!(!is_mpeg_ts_bytes(&two_pkt[..188]));
+
+        // FIFO named `.ts` must return false immediately without opening/blocking.
+        let fifo_ts = scratch.path.join("pipe.ts");
+        make_fifo(&fifo_ts);
+        let start = std::time::Instant::now();
+        assert!(!is_thumbnailable_video(&fifo_ts));
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        // GVFS `.ts` path must return false immediately.
+        assert!(!is_thumbnailable_video(Path::new(
+            "/run/user/1000/gvfs/sftp:host=dev/src/app.ts"
+        )));
+    }
+
+    #[test]
+    fn extractors_reject_fifos_immediately_without_blocking() {
+        let scratch = ScratchDir::new("fifo-guards");
+        let pdf_fifo = scratch.path.join("doc.pdf");
+        let svg_fifo = scratch.path.join("icon.svg");
+        let vid_fifo = scratch.path.join("clip.mp4");
+        let aud_fifo = scratch.path.join("song.mp3");
+        make_fifo(&pdf_fifo);
+        make_fifo(&svg_fifo);
+        make_fifo(&vid_fifo);
+        make_fifo(&aud_fifo);
+
+        let start = std::time::Instant::now();
+        assert!(extract_pdf_page(&pdf_fifo, 128).is_none());
+        assert!(extract_svg_image(&svg_fifo, 128).is_none());
+        assert!(extract_video_frame(&vid_fifo, 128).is_none());
+        assert!(probe_video_duration(&vid_fifo).is_none());
+        assert!(extract_audio_cover(&aud_fifo, 128).is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "FIFO guards must return immediately without spawning subprocesses"
+        );
+    }
+
+    #[test]
+    fn is_cache_fresh_chunks_rejects_mismatched_uri_and_folder_collage_tag() {
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_060_000);
+        let chunks = vec![
+            ("Thumb::URI".to_owned(), "file:///tmp/photo_a.png".to_owned()),
+            ("Thumb::MTime".to_owned(), "1700060000".to_owned()),
+            ("Thumb::Size".to_owned(), "1234".to_owned()),
+        ];
+
+        assert!(is_cache_fresh_chunks(
+            &chunks,
+            Some(t1),
+            Some(t1),
+            Some(1234),
+            Some("file:///tmp/photo_a.png"),
+            None,
+        ));
+        assert!(
+            !is_cache_fresh_chunks(
+                &chunks,
+                Some(t1),
+                Some(t1),
+                Some(1234),
+                Some("file:///tmp/photo_b.png"),
+                None,
+            ),
+            "mismatched Thumb::URI must be rejected"
+        );
+
+        // Folder collage tag check requires exact match.
+        let mut dir_chunks = chunks.clone();
+        dir_chunks.push(("Thumb::FolderCollage".to_owned(), "1".to_owned()));
+        assert!(is_cache_fresh_chunks(
+            &dir_chunks,
+            Some(t1),
+            Some(t1),
+            None,
+            Some("file:///tmp/photo_a.png"),
+            Some(true),
+        ));
+        assert!(!is_cache_fresh_chunks(
+            &dir_chunks,
+            Some(t1),
+            Some(t1),
+            None,
+            Some("file:///tmp/photo_a.png"),
+            Some(false),
+        ));
+        assert!(
+            !is_cache_fresh_chunks(
+                &chunks,
+                Some(t1),
+                Some(t1),
+                None,
+                Some("file:///tmp/photo_a.png"),
+                Some(true),
+            ),
+            "missing Thumb::FolderCollage must be rejected for directory entries"
+        );
+    }
+
+    #[test]
+    fn folder_preview_toggle_separates_disk_cache_and_evicts_worker_mem_cache() {
+        let _guard = FOLDER_PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = ScratchDir::new("folder-toggle-cache");
+        let shared_large = scratch.path.join("thumbnails").join("large");
+        let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
+
+        let album = scratch.path.join("album");
+        fs::create_dir_all(&album).unwrap();
+        let photo = album.join("01_red.png");
+        fs::write(&photo, make_solid_png_bytes(64, 64, [240, 20, 20, 255])).unwrap();
+
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_070_000);
+        let plain_ref = render_folder_icon(THUMB_DIM);
+
+        // 1. Enabled -> renders collage and writes ONLY to app-private folder-thumbs (not shared).
+        set_folder_previews_enabled(true);
+        let enabled_res =
+            generate_or_load_thumb(&album, Some(t1), Some(&shared_large), Some(&fail_dir));
+        let enabled_rgba = match enabled_res {
+            ThumbResult::Ready { rgba, .. } => rgba,
+            ThumbResult::Failed { .. } => panic!("expected collage Ready"),
+        };
+        assert_ne!(enabled_rgba, *plain_ref.as_raw());
+        assert!(
+            !shared_large.join(thumbnail_cache_filename(&album)).exists(),
+            "shared Freedesktop cache must not contain folder PNGs"
+        );
+
+        // 2. Disabled with SAME mtime -> returns plain icon immediately (no stale collage!).
+        set_folder_previews_enabled(false);
+        let disabled_res =
+            generate_or_load_thumb(&album, Some(t1), Some(&shared_large), Some(&fail_dir));
+        let disabled_rgba = match disabled_res {
+            ThumbResult::Ready { rgba, .. } => rgba,
+            ThumbResult::Failed { .. } => panic!("expected plain Ready"),
+        };
+        assert_eq!(disabled_rgba, *plain_ref.as_raw());
+
+        // 3. Verify ThumbnailWorker mem_cache evicts directory entries on toggle while keeping files.
+        let worker = ThumbnailWorker::spawn(egui::Context::default());
+
+        let wait_for = |target: &Path| -> Vec<u8> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                for res in worker.drain() {
+                    if let ThumbResult::Ready { path, rgba, .. } = res
+                        && path == target
+                    {
+                        return rgba;
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for thumbnail of {}", target.display());
+        };
+
+        set_folder_previews_enabled(true);
+        worker.request(photo.clone(), Some(t1));
+        let _ = wait_for(&photo);
+        worker.request(album.clone(), Some(t1));
+        let worker_collage = wait_for(&album);
+        assert_ne!(worker_collage, *plain_ref.as_raw());
+
+        // Toggle OFF -> mem_cache directory entry must be evicted while file entry stays cached.
+        set_folder_previews_enabled(false);
+        worker.request(album.clone(), Some(t1));
+        let worker_plain = wait_for(&album);
+        assert_eq!(worker_plain, *plain_ref.as_raw());
+        {
+            let state = worker.mem_cache.lock().unwrap();
+            assert!(
+                state.cache.peek(&photo).is_some(),
+                "file thumbnail must remain in mem_cache after folder preview toggle"
+            );
+        }
+
+        // Toggle back ON -> immediately returns collage again with same mtime!
+        set_folder_previews_enabled(true);
+        worker.request(album.clone(), Some(t1));
+        let worker_collage_again = wait_for(&album);
+        assert_ne!(worker_collage_again, *plain_ref.as_raw());
+    }
+
+    #[test]
+    fn folder_collage_bounds_bad_videos_and_prioritizes_valid_images() {
+        let _guard = FOLDER_PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_folder_previews_enabled(true);
+
+        let scratch = ScratchDir::new("folder-collage-bounded");
+        let cache_dir = scratch.path.join("thumbnails").join("large");
+        let fail_dir = scratch.path.join("thumbnails").join("fail").join(FAIL_APP_DIR);
+        let mixed = scratch.path.join("mixed_media");
+        fs::create_dir_all(&mixed).unwrap();
+
+        // Alphabetically-earlier corrupt videos that would previously starve images & stall worker.
+        for i in 0..10 {
+            fs::write(mixed.join(format!("00_bad_{i:02}.mp4")), b"not a valid video").unwrap();
+        }
+        // Valid red image sorted alphabetically AFTER the corrupt videos.
+        fs::write(
+            mixed.join("zz_good.png"),
+            make_solid_png_bytes(64, 64, [240, 20, 20, 255]),
+        )
+        .unwrap();
+
+        let start = std::time::Instant::now();
+        let collage = render_folder_collage_icon_with_mode(
+            &mixed,
+            256,
+            Some(&cache_dir),
+            Some(&fail_dir),
+            true,
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "bounded collage should finish quickly; took {elapsed:?}"
+        );
+        // Single-tile slot covers center of folder body -> should contain red pixels from zz_good.png.
+        let px = collage.get_pixel(128, 150).0;
+        assert!(
+            px[0] > 200 && px[1] < 60 && px[2] < 60,
+            "valid image should be prioritized over corrupt videos; got {px:?}"
+        );
     }
 }

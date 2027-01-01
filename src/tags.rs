@@ -1,5 +1,10 @@
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs;
+use std::io;
+#[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -100,6 +105,9 @@ pub struct TagStore {
     file_tags: HashMap<PathBuf, Vec<String>>,
     /// Tag definitions keyed by normalized (lowercase) tag name.
     defs: HashMap<String, TagDef>,
+    /// Populated when an existing tags file could not be loaded (unreadable / invalid UTF-8)
+    /// so subsequent `save_to` calls to the same path refuse to silently wipe the file.
+    load_error: Option<(PathBuf, String)>,
 }
 
 impl TagStore {
@@ -107,33 +115,79 @@ impl TagStore {
         dirs::config_dir().map(|dir| dir.join("rust-fm").join("tags.ini"))
     }
 
-    pub fn load_from(path: &Path) -> Self {
-        let Ok(content) = fs::read_to_string(path) else {
-            return Self::default();
-        };
+    #[cfg(test)]
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_ref().map(|(_, msg)| msg.as_str())
+    }
 
+    pub fn try_load_from(path: &Path) -> Result<Self, String> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(format!("Failed to read tags file {}: {e}", path.display()));
+            }
+        };
+        let content = std::str::from_utf8(&bytes).map_err(|e| {
+            format!(
+                "Tags file {} contains invalid UTF-8: {e}",
+                path.display()
+            )
+        })?;
+        Ok(Self::parse_ini(content))
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        match Self::try_load_from(path) {
+            Ok(store) => store,
+            Err(err) => Self {
+                load_error: Some((path.to_path_buf(), err)),
+                ..Self::default()
+            },
+        }
+    }
+
+    fn parse_ini(content: &str) -> Self {
         #[derive(Copy, Clone, PartialEq, Eq)]
         enum Section {
             None,
             Colors,
             Files,
             LegacyTags,
+            Unknown,
         }
 
         let mut store = Self::default();
         let mut section = Section::None;
 
         for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            // Strip only trailing `\r` (preserving leading/trailing spaces in keys/paths).
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            if line.starts_with('[') && line.ends_with(']') {
-                section = match line[1..line.len() - 1].trim().to_ascii_lowercase().as_str() {
+            if line.starts_with('#')
+                || line.starts_with(';')
+                || ((trimmed.starts_with('#') || trimmed.starts_with(';'))
+                    && split_escaped_kv(line).is_none())
+            {
+                continue;
+            }
+            if trimmed.starts_with('[')
+                && trimmed.ends_with(']')
+                && !line.starts_with('\\')
+                && split_escaped_kv(line).is_none()
+            {
+                section = match trimmed[1..trimmed.len() - 1]
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
                     "colors" => Section::Colors,
                     "files" => Section::Files,
                     "tags" => Section::LegacyTags,
-                    _ => Section::None,
+                    _ => Section::Unknown,
                 };
                 continue;
             }
@@ -154,8 +208,8 @@ impl TagStore {
                     store.defs.insert(key, TagDef { name, color });
                 }
                 Section::Files => {
-                    let decoded_path = unescape_token(raw_k);
-                    if decoded_path.is_empty() {
+                    let decoded_path = unescape_path_key(raw_k);
+                    if decoded_path.as_os_str().is_empty() {
                         continue;
                     }
                     let mut keys = Vec::new();
@@ -175,12 +229,12 @@ impl TagStore {
                     }
                     if !keys.is_empty() {
                         keys.sort();
-                        store.file_tags.insert(PathBuf::from(decoded_path), keys);
+                        store.file_tags.insert(decoded_path, keys);
                     }
                 }
-                Section::LegacyTags | Section::None => {
-                    let decoded_path = unescape_token(raw_k);
-                    if decoded_path.is_empty() {
+                Section::LegacyTags => {
+                    let decoded_path = unescape_path_key(raw_k);
+                    if decoded_path.as_os_str().is_empty() {
                         continue;
                     }
                     let mut keys = Vec::new();
@@ -196,9 +250,10 @@ impl TagStore {
                     }
                     if !keys.is_empty() {
                         keys.sort();
-                        store.file_tags.insert(PathBuf::from(decoded_path), keys);
+                        store.file_tags.insert(decoded_path, keys);
                     }
                 }
+                Section::None | Section::Unknown => {}
             }
         }
 
@@ -207,6 +262,15 @@ impl TagStore {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some((ref failed_path, ref reason)) = self.load_error
+            && failed_path == path
+        {
+            return Err(format!(
+                "Refusing to overwrite {}: previous load failed ({reason})",
+                path.display()
+            ));
+        }
+
         let mut color_rows: Vec<(String, String)> = self
             .defs
             .values()
@@ -219,7 +283,7 @@ impl TagStore {
             .iter()
             .filter(|(_, keys)| !keys.is_empty())
             .map(|(p, keys)| {
-                let k = escape_key_token(&p.to_string_lossy());
+                let k = escape_path_key(p);
                 let v = keys
                     .iter()
                     .map(|key| {
@@ -528,6 +592,78 @@ fn escape_key_token(s: &str) -> String {
     }
 }
 
+fn escape_path_key(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        let raw = path.as_os_str().as_bytes();
+        let mut out = String::with_capacity(raw.len());
+        for chunk in raw.utf8_chunks() {
+            out.push_str(&escape_token(chunk.valid()));
+            for &b in chunk.invalid() {
+                out.push_str(&format!("\\x{b:02X}"));
+            }
+        }
+        if out.starts_with('#') || out.starts_with(';') || out.starts_with('[') {
+            format!("\\{out}")
+        } else {
+            out
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        escape_key_token(&path.to_string_lossy())
+    }
+}
+
+fn unescape_path_key(s: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let mut out: Vec<u8> = Vec::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('=') => out.push(b'='),
+                    Some(',') => out.push(b','),
+                    Some('#') => out.push(b'#'),
+                    Some(';') => out.push(b';'),
+                    Some('[') => out.push(b'['),
+                    Some('n') => out.push(b'\n'),
+                    Some('r') => out.push(b'\r'),
+                    Some('\\') => out.push(b'\\'),
+                    Some('x') => {
+                        let rem = chars.as_str();
+                        if rem.len() >= 2
+                            && rem.is_char_boundary(2)
+                            && let Ok(byte) = u8::from_str_radix(&rem[..2], 16)
+                        {
+                            out.push(byte);
+                            let _ = chars.next();
+                            let _ = chars.next();
+                        } else {
+                            out.extend_from_slice(b"\\x");
+                        }
+                    }
+                    Some(other) => {
+                        out.push(b'\\');
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                    }
+                    None => out.push(b'\\'),
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        PathBuf::from(OsString::from_vec(out))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(unescape_token(s))
+    }
+}
+
 fn escape_token(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -801,6 +937,107 @@ mod tests {
         assert!(loaded.tags_for(&p1).is_empty());
         assert!(loaded.has_tag(&p2, "#todo"));
         assert!(loaded.has_tag(&p2, "Keep"));
+
+        let _ = fs::remove_dir_all(ini_path.parent().unwrap());
+    }
+
+    #[test]
+    fn unreadable_or_invalid_utf8_tags_file_is_preserved_and_blocks_overwrite() {
+        let ini_path = unique_temp_path("corrupt_tags.ini");
+        let base = ini_path.parent().unwrap();
+        fs::create_dir_all(base).unwrap();
+
+        // 1. Invalid UTF-8 file must record load error and refuse overwrite on save_to.
+        let invalid_bytes = b"[files]\n/tmp/a\xffb.txt=Urgent\n";
+        fs::write(&ini_path, invalid_bytes).unwrap();
+        let mut loaded = TagStore::load_from(&ini_path);
+        assert!(loaded.load_error().is_some());
+        loaded.toggle_tag(Path::new("/tmp/new.txt"), "Work", TagColor::Orange);
+        assert!(
+            loaded.save_to(&ini_path).is_err(),
+            "save_to must refuse to wipe an unreadable/invalid-UTF-8 tags file"
+        );
+        assert_eq!(
+            fs::read(&ini_path).unwrap(),
+            invalid_bytes,
+            "original file bytes must remain intact"
+        );
+
+        // 2. Unreadable (chmod 000) file must also be preserved (non-root).
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_path = base.join("unreadable_tags.ini");
+            let orig = b"# rust-fm custom tags\n[files]\n/tmp/keep.txt=Urgent\n";
+            fs::write(&perm_path, orig).unwrap();
+            fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let loaded_ro = TagStore::load_from(&perm_path);
+            assert!(loaded_ro.load_error().is_some());
+            assert!(loaded_ro.save_to(&perm_path).is_err());
+
+            fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(fs::read(&perm_path).unwrap(), orig);
+        }
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn unknown_sections_and_sectionless_entries_are_ignored() {
+        let ini_path = unique_temp_path("unknown_sections.ini");
+        fs::create_dir_all(ini_path.parent().unwrap()).unwrap();
+        fs::write(
+            &ini_path,
+            "stray_before_section=red\n\
+             [metadata]\n\
+             format=blue\n\
+             [future_v2]\n\
+             color_mode=green\n\
+             [files]\n\
+             /tmp/real.txt=Work\n\
+             [unknown_trailing]\n\
+             ignored=yellow\n",
+        )
+        .unwrap();
+
+        let loaded = TagStore::load_from(&ini_path);
+        assert!(loaded.load_error().is_none());
+        assert_eq!(loaded.paths_with_tag("Work"), vec![PathBuf::from("/tmp/real.txt")]);
+        assert!(loaded.tags_for(Path::new("stray_before_section")).is_empty());
+        assert!(loaded.tags_for(Path::new("format")).is_empty());
+        assert!(loaded.tags_for(Path::new("color_mode")).is_empty());
+        assert!(loaded.tags_for(Path::new("ignored")).is_empty());
+        assert_eq!(loaded.active_tags().len(), 1);
+
+        let _ = fs::remove_dir_all(ini_path.parent().unwrap());
+    }
+
+    #[test]
+    fn space_padded_and_non_utf8_paths_roundtrip_cleanly() {
+        let ini_path = unique_temp_path("space_and_raw_tags.ini");
+        let mut store = TagStore::default();
+        let trailing = PathBuf::from("/tmp/folder/trailing space ");
+        let leading = PathBuf::from(" /tmp/leading space ");
+        let literal_hex = PathBuf::from(r"/tmp/literal\xFF.txt");
+
+        store.toggle_tag(&trailing, "Spaces", TagColor::Blue);
+        store.toggle_tag(&leading, "Spaces", TagColor::Blue);
+        store.toggle_tag(&literal_hex, "Escapes", TagColor::Green);
+
+        #[cfg(unix)]
+        let raw_path = PathBuf::from(OsString::from_vec(b"/tmp/raw_\xff_\xfe.bin".to_vec()));
+        #[cfg(unix)]
+        store.toggle_tag(&raw_path, "RawBytes", TagColor::Purple);
+
+        store.save_to(&ini_path).expect("save tags");
+        let loaded = TagStore::load_from(&ini_path);
+        assert_eq!(loaded, store);
+        assert!(loaded.has_tag(&trailing, "Spaces"));
+        assert!(loaded.has_tag(&leading, "Spaces"));
+        assert!(loaded.has_tag(&literal_hex, "Escapes"));
+        #[cfg(unix)]
+        assert!(loaded.has_tag(&raw_path, "RawBytes"));
 
         let _ = fs::remove_dir_all(ini_path.parent().unwrap());
     }

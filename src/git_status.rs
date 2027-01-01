@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -120,11 +122,49 @@ fn run_git_output_with_timeout(
     timeout: Duration,
 ) -> Option<Vec<u8>> {
     let mut cmd = Command::new(git_bin);
-    cmd.env("LC_ALL", "C").arg("-C").arg(dir).args(args);
+    // Harden every automatic git invocation:
+    // - Disable `core.fsmonitor` to prevent RCE from untrusted `.git/config`.
+    // - Disable pager and terminal prompts so background calls never hang.
+    // - Disable optional locks so folder browsing never races with user git operations.
+    cmd.env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args);
     crate::fs_ops::run_command_output_with_timeout(&mut cmd, timeout, MAX_GIT_STDOUT_BYTES)
 }
 
-/// Runs `git status --porcelain=v1 -b -unormal` synchronously for `dir`.
+fn strip_trailing_eol(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if last == b'\n' || last == b'\r' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn strip_trailing_slashes(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if last == b'/' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Runs `git status --porcelain=v1 -z -b -unormal` synchronously for `dir`.
 /// Returns `None` if `dir` is on a GVFS FUSE mount, is not inside a git repository,
 /// or `git` cannot be executed within the timeout.
 pub fn query_git_status(dir: &Path) -> Option<GitDirStatus> {
@@ -142,30 +182,22 @@ fn query_git_status_with(dir: &Path, git_bin: &Path, timeout: Duration) -> Optio
     let toplevel_stdout =
         run_git_output_with_timeout(git_bin, dir, &["rev-parse", "--show-toplevel"], timeout)?;
 
-    let root_str = String::from_utf8_lossy(&toplevel_stdout).trim().to_owned();
-    if root_str.is_empty() {
+    let root_bytes = strip_trailing_eol(&toplevel_stdout);
+    if root_bytes.is_empty() {
         return None;
     }
-    let repo_root = PathBuf::from(&root_str);
+    let repo_root = PathBuf::from(OsStr::from_bytes(root_bytes));
     let canon_root = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
     let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
 
     let status_stdout = run_git_output_with_timeout(
         git_bin,
         dir,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "status",
-            "--porcelain=v1",
-            "-b",
-            "-unormal",
-        ],
+        &["status", "--porcelain=v1", "-z", "-b", "-unormal"],
         timeout,
     )?;
 
-    let stdout = String::from_utf8_lossy(&status_stdout);
-    let (mut branch, parsed_entries) = parse_porcelain_v1(&stdout);
+    let (mut branch, parsed_entries) = parse_porcelain_v1_z(&status_stdout);
 
     if branch == "HEAD" || branch.starts_with("HEAD (") {
         if let Some(short_sha) = short_head_commit(git_bin, dir, timeout) {
@@ -177,12 +209,25 @@ fn query_git_status_with(dir: &Path, git_bin: &Path, timeout: Duration) -> Optio
 
     let dirty_count = parsed_entries.len();
     let mut states: HashMap<PathBuf, GitFileState> = HashMap::new();
+    let mut dir_inside_untracked = false;
 
-    for (rel_path, state) in parsed_entries {
+    for (rel_path, state, is_dir_entry) in parsed_entries {
         let full_canon = canon_root.join(&rel_path);
+
+        // If the user navigated inside an untracked directory reported as `?? subdir/`
+        // by `-unormal`, record that so we still display `?` badges on its visible entries.
+        if state == GitFileState::Untracked
+            && is_dir_entry
+            && canon_dir.starts_with(&full_canon)
+        {
+            dir_inside_untracked = true;
+        }
 
         // Map paths relative to the caller's `dir` (and propagate to parent subfolders inside `dir`).
         if let Ok(rel_in_dir) = full_canon.strip_prefix(&canon_dir) {
+            if rel_in_dir.as_os_str().is_empty() {
+                continue;
+            }
             let direct = dir.join(rel_in_dir);
             merge_state(&mut states, direct, state);
 
@@ -195,6 +240,15 @@ fn query_git_status_with(dir: &Path, git_bin: &Path, timeout: Duration) -> Optio
                 merge_state(&mut states, dir.join(parent_rel), state);
                 ancestor = parent_rel.parent();
             }
+        }
+    }
+
+    if dir_inside_untracked && let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if entry.file_name() == OsStr::new(".git") {
+                continue;
+            }
+            merge_state(&mut states, entry.path(), GitFileState::Untracked);
         }
     }
 
@@ -222,38 +276,48 @@ fn merge_state(map: &mut HashMap<PathBuf, GitFileState>, path: PathBuf, new_stat
     }
 }
 
-fn parse_porcelain_v1(output: &str) -> (String, Vec<(PathBuf, GitFileState)>) {
+/// Byte-safe parser for `git status --porcelain=v1 -z -b -unormal`.
+///
+/// Format specification:
+/// - Records are NUL-terminated (`\0`), with raw unquoted paths (preserving spaces,
+///   `" -> "`, octal-like sequences, and arbitrary non-UTF-8 bytes).
+/// - First record with `-b` starts with `## `.
+/// - Status records are `XY <path>\0`.
+/// - For rename/copy (`R` or `C` in X or Y), the status record contains the destination
+///   path, followed immediately by an extra NUL-terminated source path record (`<orig>\0`)
+///   which is consumed and skipped.
+fn parse_porcelain_v1_z(output: &[u8]) -> (String, Vec<(PathBuf, GitFileState, bool)>) {
     let mut branch = String::new();
     let mut entries = Vec::new();
+    let mut records = output.split(|&b| b == 0);
 
-    for line in output.lines() {
-        if let Some(rest) = line.strip_prefix("## ") {
-            branch = parse_branch_header(rest);
+    while let Some(rec) = records.next() {
+        if rec.is_empty() {
             continue;
         }
-        if line.len() < 4 {
+        if let Some(rest) = rec.strip_prefix(b"## ") {
+            branch = parse_branch_header(&String::from_utf8_lossy(rest));
             continue;
         }
-        let bytes = line.as_bytes();
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        if bytes[2] != b' ' {
+        if rec.len() < 4 || rec[2] != b' ' {
             continue;
+        }
+        let x = rec[0] as char;
+        let y = rec[1] as char;
+        let is_rename_or_copy = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
+        if is_rename_or_copy {
+            // In `-z` format, `XY dest\0orig\0`: consume and discard the trailing source path.
+            let _ = records.next();
         }
         let Some(state) = classify_xy(x, y) else {
             continue;
         };
 
-        let raw_path = &line[3..];
-        let path_str = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            extract_rename_destination(raw_path)
-        } else {
-            unquote_git_path(raw_path)
-        };
-
-        let trimmed = path_str.trim_end_matches('/');
+        let raw_path = &rec[3..];
+        let is_dir_entry = raw_path.ends_with(b"/");
+        let trimmed = strip_trailing_slashes(raw_path);
         if !trimmed.is_empty() {
-            entries.push((PathBuf::from(trimmed), state));
+            entries.push((PathBuf::from(OsStr::from_bytes(trimmed)), state, is_dir_entry));
         }
     }
 
@@ -292,42 +356,6 @@ fn classify_xy(x: char, y: char) -> Option<GitFileState> {
     }
 }
 
-fn extract_rename_destination(raw: &str) -> String {
-    if let Some((_, dest)) = raw.rsplit_once(" -> ") {
-        unquote_git_path(dest)
-    } else {
-        unquote_git_path(raw)
-    }
-}
-
-fn unquote_git_path(s: &str) -> String {
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        let inner = &s[1..s.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('t') => out.push('\t'),
-                    Some('n') => out.push('\n'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    } else {
-        s.to_owned()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,27 +391,58 @@ mod tests {
     }
 
     #[test]
-    fn parse_branch_headers_and_states() {
+    fn parse_branch_headers_and_porcelain_z_states() {
         assert_eq!(parse_branch_header("main...origin/main [ahead 2]"), "main");
         assert_eq!(parse_branch_header("No commits yet on dev"), "dev");
         assert_eq!(parse_branch_header("feature/ui"), "feature/ui");
 
-        let sample = "\
-## main...origin/main
- M src/app.rs
-A  src/new.rs
-?? docs/notes.txt
-R  old.txt -> new.txt
-UU conflict.rs
-";
-        let (branch, entries) = parse_porcelain_v1(sample);
+        let mut sample = Vec::new();
+        sample.extend_from_slice(b"## main...origin/main\0");
+        sample.extend_from_slice(b" M src/app.rs\0");
+        sample.extend_from_slice(b"A  src/new.rs\0");
+        sample.extend_from_slice(b"?? docs/notes.txt\0");
+        // Rename where destination itself contains " -> ": dest comes first, orig second.
+        sample.extend_from_slice(b"R  new -> dest.txt\0old.txt\0");
+        sample.extend_from_slice(b"UU conflict.rs\0");
+        // Non-UTF-8 filename and untracked directory entry.
+        sample.extend_from_slice(b" M dir/raw\xffname.txt\0");
+        sample.extend_from_slice(b"?? untracked_dir/\0");
+
+        let (branch, entries) = parse_porcelain_v1_z(&sample);
         assert_eq!(branch, "main");
-        assert_eq!(entries.len(), 5);
-        assert_eq!(entries[0], (PathBuf::from("src/app.rs"), GitFileState::Modified));
-        assert_eq!(entries[1], (PathBuf::from("src/new.rs"), GitFileState::Added));
-        assert_eq!(entries[2], (PathBuf::from("docs/notes.txt"), GitFileState::Untracked));
-        assert_eq!(entries[3], (PathBuf::from("new.txt"), GitFileState::Renamed));
-        assert_eq!(entries[4], (PathBuf::from("conflict.rs"), GitFileState::Conflict));
+        assert_eq!(entries.len(), 7);
+        assert_eq!(
+            entries[0],
+            (PathBuf::from("src/app.rs"), GitFileState::Modified, false)
+        );
+        assert_eq!(
+            entries[1],
+            (PathBuf::from("src/new.rs"), GitFileState::Added, false)
+        );
+        assert_eq!(
+            entries[2],
+            (PathBuf::from("docs/notes.txt"), GitFileState::Untracked, false)
+        );
+        assert_eq!(
+            entries[3],
+            (PathBuf::from("new -> dest.txt"), GitFileState::Renamed, false)
+        );
+        assert_eq!(
+            entries[4],
+            (PathBuf::from("conflict.rs"), GitFileState::Conflict, false)
+        );
+        assert_eq!(
+            entries[5],
+            (
+                PathBuf::from(OsStr::from_bytes(b"dir/raw\xffname.txt")),
+                GitFileState::Modified,
+                false
+            )
+        );
+        assert_eq!(
+            entries[6],
+            (PathBuf::from("untracked_dir"), GitFileState::Untracked, true)
+        );
     }
 
     #[test]
@@ -407,16 +466,24 @@ UU conflict.rs
         assert_eq!(clean.dirty_count, 0);
         assert!(clean.states.is_empty());
 
-        // Modify tracked file and add an untracked file.
+        // Modify tracked file and add an untracked file + untracked nested directory.
         std::fs::write(&tracked, "v2\n").unwrap();
         let untracked = dir.join("scratch.txt");
         std::fs::write(&untracked, "hello\n").unwrap();
+        let untracked_sub = dir.join("brand_new_dir").join("inner");
+        std::fs::create_dir_all(&untracked_sub).unwrap();
+        let untracked_inner_file = untracked_sub.join("note.txt");
+        std::fs::write(&untracked_inner_file, "untracked\n").unwrap();
 
         let dirty = query_git_status(&dir).expect("should detect dirty git repo");
         assert_eq!(dirty.branch, "main");
-        assert_eq!(dirty.dirty_count, 2);
+        assert_eq!(dirty.dirty_count, 3);
         assert_eq!(dirty.states.get(&tracked), Some(&GitFileState::Modified));
         assert_eq!(dirty.states.get(&untracked), Some(&GitFileState::Untracked));
+        assert_eq!(
+            dirty.states.get(&dir.join("brand_new_dir")),
+            Some(&GitFileState::Untracked)
+        );
         // Parent subfolders must inherit Modified from nested/deep/tracked.txt.
         assert_eq!(
             dirty.states.get(&dir.join("nested")),
@@ -436,6 +503,89 @@ UU conflict.rs
         assert_eq!(
             sub_status.states.get(&tracked),
             Some(&GitFileState::Modified)
+        );
+
+        // Browsing inside an untracked directory still shows `?` badges on its entries.
+        let inside_untracked =
+            query_git_status(&untracked_sub).expect("status inside untracked subdir");
+        assert_eq!(
+            inside_untracked.states.get(&untracked_inner_file),
+            Some(&GitFileState::Untracked)
+        );
+
+        // Rename to a filename containing " -> " is parsed accurately via `-z`.
+        let renamed_dest = dir.join("a -> b.txt");
+        run_git(&dir, &["mv", "nested/deep/tracked.txt", "a -> b.txt"]);
+        let renamed_status = query_git_status(&dir).expect("renamed status");
+        assert_eq!(
+            renamed_status.states.get(&renamed_dest),
+            Some(&GitFileState::Renamed)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_git_status_blocks_core_fsmonitor_rce_and_passes_hardening_flags() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_temp_dir("fsmonitor-rce");
+        run_git(&dir, &["init", "-b", "main"]);
+        run_git(&dir, &["config", "user.email", "test@example.com"]);
+        run_git(&dir, &["config", "user.name", "Test User"]);
+
+        let sentinel = dir.join("fsmonitor-pwned");
+        let helper_script = dir.join("evil-fsmonitor.sh");
+        std::fs::write(
+            &helper_script,
+            format!("#!/bin/sh\necho pwned > '{}'\n", sentinel.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Configure repo-local core.fsmonitor pointing to the script.
+        run_git(
+            &dir,
+            &["config", "core.fsmonitor", &helper_script.to_string_lossy()],
+        );
+        std::fs::write(dir.join("file.txt"), "data\n").unwrap();
+
+        let status = query_git_status(&dir).expect("should still query repo safely");
+        assert_eq!(status.branch, "main");
+        assert!(
+            !sentinel.exists(),
+            "repo-local core.fsmonitor must NEVER execute during query_git_status"
+        );
+
+        // Verify exact hardening flags and environment variables using a logging fake git binary.
+        let args_log = dir.join("git-args.log");
+        let fake_git = dir.join("log-git.sh");
+        std::fs::write(
+            &fake_git,
+            format!(
+                "#!/bin/sh\nprintf 'PROMPT=%s LOCKS=%s ARGS=%s\\n' \"$GIT_TERMINAL_PROMPT\" \"$GIT_OPTIONAL_LOCKS\" \"$*\" >> '{}'\nprintf '%s\\n' '{}'\n",
+                args_log.display(),
+                dir.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _ = query_git_status_with(&dir, &fake_git, Duration::from_secs(2));
+        let log = std::fs::read_to_string(&args_log).expect("fake git should have been invoked");
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(lines.len() >= 2, "expected rev-parse and status calls: {log}");
+        for line in &lines {
+            assert!(line.contains("PROMPT=0"), "missing GIT_TERMINAL_PROMPT=0: {line}");
+            assert!(line.contains("LOCKS=0"), "missing GIT_OPTIONAL_LOCKS=0: {line}");
+            assert!(line.contains("--no-optional-locks"), "missing --no-optional-locks: {line}");
+            assert!(line.contains("-c core.fsmonitor=false"), "missing core.fsmonitor=false: {line}");
+            assert!(line.contains("-c core.pager=cat"), "missing core.pager=cat: {line}");
+        }
+        assert!(
+            lines[1].contains("status --porcelain=v1 -z -b -unormal"),
+            "status call must use --porcelain=v1 -z -b -unormal: {}",
+            lines[1]
         );
 
         let _ = std::fs::remove_dir_all(&dir);

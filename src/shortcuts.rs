@@ -116,10 +116,6 @@ pub const FIXED_APP_CHORDS: &[FixedShortcut] = &[
         label: "New Folder (alias)",
     },
     FixedShortcut {
-        chord: KeyChord::new(false, false, false, egui::Key::F7),
-        label: "New Folder (alias)",
-    },
-    FixedShortcut {
         chord: KeyChord::new(false, false, false, egui::Key::F8),
         label: "Move to Trash (alias)",
     },
@@ -257,15 +253,11 @@ pub const FIXED_APP_CHORDS: &[FixedShortcut] = &[
         label: "Jump to Tab 9",
     },
     FixedShortcut {
-        chord: KeyChord::new(false, true, false, egui::Key::F5),
-        label: "Copy to Other Pane",
-    },
-    FixedShortcut {
-        chord: KeyChord::new(false, true, false, egui::Key::F6),
-        label: "Move to Other Pane",
-    },
-    FixedShortcut {
         chord: KeyChord::new(true, false, false, egui::Key::Plus),
+        label: "Zoom In",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(true, true, false, egui::Key::Plus),
         label: "Zoom In",
     },
     FixedShortcut {
@@ -273,7 +265,15 @@ pub const FIXED_APP_CHORDS: &[FixedShortcut] = &[
         label: "Zoom In",
     },
     FixedShortcut {
+        chord: KeyChord::new(true, true, false, egui::Key::Equals),
+        label: "Zoom In",
+    },
+    FixedShortcut {
         chord: KeyChord::new(true, false, false, egui::Key::Minus),
+        label: "Zoom Out",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(true, true, false, egui::Key::Minus),
         label: "Zoom Out",
     },
     FixedShortcut {
@@ -291,6 +291,90 @@ pub const FIXED_APP_CHORDS: &[FixedShortcut] = &[
     FixedShortcut {
         chord: KeyChord::new(false, false, true, egui::Key::ArrowUp),
         label: "Parent Folder",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, false, egui::Key::Backspace),
+        label: "Parent Folder",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, true, egui::Key::Home),
+        label: "Go Home",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, false, egui::Key::Enter),
+        label: "Open Selected",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, true, false, egui::Key::Enter),
+        label: "Open in New Tab",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, true, egui::Key::ArrowDown),
+        label: "Open Selected",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, false, egui::Key::ArrowUp),
+        label: "Move Selection Up",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, true, false, egui::Key::ArrowUp),
+        label: "Extend Selection Up",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, false, egui::Key::ArrowDown),
+        label: "Move Selection Down",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, true, false, egui::Key::ArrowDown),
+        label: "Extend Selection Down",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, false, egui::Key::ArrowLeft),
+        label: "Move Selection Left",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, true, false, egui::Key::ArrowLeft),
+        label: "Extend Selection Left",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, false, egui::Key::ArrowRight),
+        label: "Move Selection Right",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, true, false, egui::Key::ArrowRight),
+        label: "Extend Selection Right",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, false, egui::Key::Home),
+        label: "First Item",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, true, false, egui::Key::Home),
+        label: "Extend Selection to First",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, false, egui::Key::End),
+        label: "Last Item",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, true, false, egui::Key::End),
+        label: "Extend Selection to Last",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, false, egui::Key::PageUp),
+        label: "Page Up",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, true, false, egui::Key::PageUp),
+        label: "Extend Selection Page Up",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, false, false, egui::Key::PageDown),
+        label: "Page Down",
+    },
+    FixedShortcut {
+        chord: KeyChord::new(false, true, false, egui::Key::PageDown),
+        label: "Extend Selection Page Down",
     },
     FixedShortcut {
         chord: KeyChord::new(false, false, false, egui::Key::Tab),
@@ -322,10 +406,17 @@ pub enum ShortcutAction {
     Filter,
     ToggleHidden,
     ToggleSidebar,
+    ToggleFoldersPanel,
     TogglePreview,
     ToggleDiskUsage,
+    ToggleTerminalPanel,
     CommandDrawer,
     OpenTerminal,
+    SyncOtherPane,
+    CopyToOtherPane,
+    MoveToOtherPane,
+    UnselectPattern,
+    AdjustViewStyle,
     DuplicateFinder,
     Settings,
     ShortcutsHelp,
@@ -337,7 +428,7 @@ pub enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    pub const ALL: [ShortcutAction; 30] = [
+    pub const ALL: [ShortcutAction; 37] = [
         Self::NewTab,
         Self::CloseTab,
         Self::ReopenTab,
@@ -351,13 +442,20 @@ impl ShortcutAction {
         Self::QuickLook,
         Self::ToggleSelectionMode,
         Self::SplitView,
+        Self::SyncOtherPane,
+        Self::CopyToOtherPane,
+        Self::MoveToOtherPane,
         Self::CommandPalette,
         Self::Search,
         Self::Filter,
+        Self::UnselectPattern,
         Self::ToggleHidden,
         Self::ToggleSidebar,
+        Self::ToggleFoldersPanel,
         Self::TogglePreview,
         Self::ToggleDiskUsage,
+        Self::AdjustViewStyle,
+        Self::ToggleTerminalPanel,
         Self::CommandDrawer,
         Self::OpenTerminal,
         Self::DuplicateFinder,
@@ -385,13 +483,20 @@ impl ShortcutAction {
             Self::QuickLook => "quick_look",
             Self::ToggleSelectionMode => "toggle_selection_mode",
             Self::SplitView => "split_view",
+            Self::SyncOtherPane => "sync_other_pane",
+            Self::CopyToOtherPane => "copy_to_other_pane",
+            Self::MoveToOtherPane => "move_to_other_pane",
             Self::CommandPalette => "command_palette",
             Self::Search => "search",
             Self::Filter => "filter",
+            Self::UnselectPattern => "unselect_pattern",
             Self::ToggleHidden => "toggle_hidden",
             Self::ToggleSidebar => "toggle_sidebar",
+            Self::ToggleFoldersPanel => "toggle_folders_panel",
             Self::TogglePreview => "toggle_preview",
             Self::ToggleDiskUsage => "toggle_disk_usage",
+            Self::AdjustViewStyle => "adjust_view_style",
+            Self::ToggleTerminalPanel => "toggle_terminal_panel",
             Self::CommandDrawer => "command_drawer",
             Self::OpenTerminal => "open_terminal",
             Self::DuplicateFinder => "duplicate_finder",
@@ -420,13 +525,20 @@ impl ShortcutAction {
             "quick_look" => Some(Self::QuickLook),
             "toggle_selection_mode" => Some(Self::ToggleSelectionMode),
             "split_view" => Some(Self::SplitView),
+            "sync_other_pane" => Some(Self::SyncOtherPane),
+            "copy_to_other_pane" => Some(Self::CopyToOtherPane),
+            "move_to_other_pane" => Some(Self::MoveToOtherPane),
             "command_palette" => Some(Self::CommandPalette),
             "search" => Some(Self::Search),
             "filter" => Some(Self::Filter),
+            "unselect_pattern" => Some(Self::UnselectPattern),
             "toggle_hidden" => Some(Self::ToggleHidden),
             "toggle_sidebar" => Some(Self::ToggleSidebar),
+            "toggle_folders_panel" => Some(Self::ToggleFoldersPanel),
             "toggle_preview" => Some(Self::TogglePreview),
             "toggle_disk_usage" => Some(Self::ToggleDiskUsage),
+            "adjust_view_style" => Some(Self::AdjustViewStyle),
+            "toggle_terminal_panel" => Some(Self::ToggleTerminalPanel),
             "command_drawer" => Some(Self::CommandDrawer),
             "open_terminal" => Some(Self::OpenTerminal),
             "duplicate_finder" => Some(Self::DuplicateFinder),
@@ -456,15 +568,22 @@ impl ShortcutAction {
             Self::QuickLook => "Quick Look",
             Self::ToggleSelectionMode => "Toggle Selection Mode",
             Self::SplitView => "Toggle Split View",
+            Self::SyncOtherPane => "Sync Other Pane",
+            Self::CopyToOtherPane => "Copy to Other Pane",
+            Self::MoveToOtherPane => "Move to Other Pane",
             Self::CommandPalette => "Command Palette",
             Self::Search => "Recursive Search",
             Self::Filter => "Quick Filter",
+            Self::UnselectPattern => "Unselect by Pattern",
             Self::ToggleHidden => "Toggle Hidden Files",
             Self::ToggleSidebar => "Toggle Sidebar",
+            Self::ToggleFoldersPanel => "Toggle Folders Panel",
             Self::TogglePreview => "Toggle Preview Pane",
             Self::ToggleDiskUsage => "Toggle Disk Usage Mode",
+            Self::AdjustViewStyle => "Adjust View Display Style",
+            Self::ToggleTerminalPanel => "Toggle Embedded Terminal",
             Self::CommandDrawer => "Toggle Command Drawer",
-            Self::OpenTerminal => "Open Terminal Here",
+            Self::OpenTerminal => "Open External Terminal Here",
             Self::DuplicateFinder => "Find Duplicate Files",
             Self::Settings => "Open Settings",
             Self::ShortcutsHelp => "Keyboard Shortcuts Help",
@@ -489,19 +608,26 @@ impl ShortcutAction {
             | Self::Rename
             | Self::Trash
             | Self::PermanentDelete
+            | Self::CopyToOtherPane
+            | Self::MoveToOtherPane
             | Self::Properties => "File Operations",
             Self::QuickLook
             | Self::ToggleSelectionMode
             | Self::SplitView
+            | Self::SyncOtherPane
             | Self::ToggleHidden
             | Self::ToggleSidebar
+            | Self::ToggleFoldersPanel
             | Self::TogglePreview
             | Self::ToggleDiskUsage
+            | Self::AdjustViewStyle
             | Self::CycleTheme
             | Self::Refresh => "View",
             Self::CommandPalette
             | Self::Search
             | Self::Filter
+            | Self::UnselectPattern
+            | Self::ToggleTerminalPanel
             | Self::CommandDrawer
             | Self::OpenTerminal
             | Self::DuplicateFinder
@@ -526,15 +652,22 @@ impl ShortcutAction {
             Self::QuickLook => KeyChord::new(false, true, false, egui::Key::Space),
             Self::ToggleSelectionMode => KeyChord::new(false, false, false, egui::Key::Space),
             Self::SplitView => KeyChord::new(false, false, false, egui::Key::F3),
+            Self::SyncOtherPane => KeyChord::new(true, true, false, egui::Key::Y),
+            Self::CopyToOtherPane => KeyChord::new(false, true, false, egui::Key::F5),
+            Self::MoveToOtherPane => KeyChord::new(false, true, false, egui::Key::F6),
             Self::CommandPalette => KeyChord::new(true, true, false, egui::Key::P),
             Self::Search => KeyChord::new(true, true, false, egui::Key::F),
             Self::Filter => KeyChord::new(true, false, false, egui::Key::F),
+            Self::UnselectPattern => KeyChord::new(true, true, false, egui::Key::S),
             Self::ToggleHidden => KeyChord::new(true, false, false, egui::Key::H),
             Self::ToggleSidebar => KeyChord::new(true, false, false, egui::Key::B),
+            Self::ToggleFoldersPanel => KeyChord::new(false, false, false, egui::Key::F7),
             Self::TogglePreview => KeyChord::new(true, false, false, egui::Key::P),
             Self::ToggleDiskUsage => KeyChord::new(true, false, false, egui::Key::U),
+            Self::AdjustViewStyle => KeyChord::new(true, false, true, egui::Key::V),
+            Self::ToggleTerminalPanel => KeyChord::new(false, false, false, egui::Key::F4),
             Self::CommandDrawer => KeyChord::new(true, false, false, egui::Key::Backtick),
-            Self::OpenTerminal => KeyChord::new(false, false, false, egui::Key::F4),
+            Self::OpenTerminal => KeyChord::new(false, true, false, egui::Key::F4),
             Self::DuplicateFinder => KeyChord::new(true, true, false, egui::Key::U),
             Self::Settings => KeyChord::new(true, false, false, egui::Key::Comma),
             Self::ShortcutsHelp => KeyChord::new(false, false, false, egui::Key::F1),
@@ -616,7 +749,7 @@ impl KeyChord {
             && i.key_pressed(self.key)
     }
 
-    /// Captures the first newly pressed key with its active modifiers for live rebinding.
+    /// Captures the first newly pressed non-modifier key with its active modifiers for live rebinding.
     pub fn capture_pressed(i: &egui::InputState) -> Option<Self> {
         for ev in &i.events {
             if let egui::Event::Key {
@@ -626,6 +759,7 @@ impl KeyChord {
                 modifiers,
                 ..
             } = ev
+                && !is_bare_modifier_key(*key)
             {
                 return Some(Self {
                     ctrl: modifiers.ctrl,
@@ -642,7 +776,7 @@ impl KeyChord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutStore {
     overrides: HashMap<ShortcutAction, KeyChord>,
-    formatted_cache: [String; 30],
+    formatted_cache: [String; ShortcutAction::ALL.len()],
 }
 
 impl Default for ShortcutStore {
@@ -857,12 +991,6 @@ impl ShortcutStore {
         Ok(swapped)
     }
 
-    #[cfg(test)]
-    pub fn reset(&mut self, action: ShortcutAction) {
-        self.overrides.remove(&action);
-        self.update_cached_label(action);
-    }
-
     /// Resets a single action to its default chord unless another action currently holds that
     /// default chord. Returns `Ok(true)` if customized and reset, `Ok(false)` if already default.
     pub fn try_reset(&mut self, action: ShortcutAction) -> Result<bool, ShortcutConflict> {
@@ -890,6 +1018,20 @@ impl ShortcutStore {
     pub fn is_customized(&self, action: ShortcutAction) -> bool {
         self.overrides.contains_key(&action)
     }
+}
+
+fn is_bare_modifier_key(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::ShiftLeft
+            | egui::Key::ShiftRight
+            | egui::Key::ControlLeft
+            | egui::Key::ControlRight
+            | egui::Key::AltLeft
+            | egui::Key::AltRight
+            | egui::Key::SuperLeft
+            | egui::Key::SuperRight
+    )
 }
 
 fn key_to_name(key: egui::Key) -> &'static str {
@@ -969,12 +1111,18 @@ fn key_to_name(key: egui::Key) -> &'static str {
         egui::Key::Quote => "Quote",
         egui::Key::OpenBracket => "OpenBracket",
         egui::Key::CloseBracket => "CloseBracket",
-        _ => "Unknown",
+        // Every remaining egui::Key variant serializes using its canonical egui::Key::name()
+        // so bindings never serialize as "Unknown" or vanish across restarts.
+        other => other.name(),
     }
 }
 
 fn parse_key_name(name: &str) -> Option<egui::Key> {
-    match name.trim().to_ascii_lowercase().as_str() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
         "a" => Some(egui::Key::A),
         "b" => Some(egui::Key::B),
         "c" => Some(egui::Key::C),
@@ -1050,7 +1198,12 @@ fn parse_key_name(name: &str) -> Option<egui::Key> {
         "quote" | "'" => Some(egui::Key::Quote),
         "openbracket" | "[" => Some(egui::Key::OpenBracket),
         "closebracket" | "]" => Some(egui::Key::CloseBracket),
-        _ => None,
+        _ => egui::Key::from_name(trimmed).or_else(|| {
+            egui::Key::ALL
+                .iter()
+                .copied()
+                .find(|k| k.name().eq_ignore_ascii_case(trimmed))
+        }),
     }
 }
 
@@ -1071,8 +1224,20 @@ mod tests {
 
     #[test]
     fn all_actions_roundtrip_keys_and_default_chords() {
-        assert_eq!(ShortcutAction::ALL.len(), 30);
+        assert_eq!(ShortcutAction::ALL.len(), 37);
         let store = ShortcutStore::default();
+        assert_eq!(
+            store.chord(ShortcutAction::ToggleTerminalPanel),
+            KeyChord::new(false, false, false, egui::Key::F4)
+        );
+        assert_eq!(
+            store.chord(ShortcutAction::OpenTerminal),
+            KeyChord::new(false, true, false, egui::Key::F4)
+        );
+        assert_eq!(
+            store.chord(ShortcutAction::ToggleFoldersPanel),
+            KeyChord::new(false, false, false, egui::Key::F7)
+        );
         assert_eq!(
             store.chord(ShortcutAction::ToggleSelectionMode),
             KeyChord::new(false, false, false, egui::Key::Space)
@@ -1115,7 +1280,7 @@ mod tests {
         assert!(loaded.is_customized(ShortcutAction::QuickLook));
         assert!(!loaded.is_customized(ShortcutAction::NewTab));
 
-        store.reset(ShortcutAction::QuickLook);
+        assert_eq!(store.try_reset(ShortcutAction::QuickLook), Ok(true));
         assert!(!store.is_customized(ShortcutAction::QuickLook));
         assert_eq!(
             store.chord(ShortcutAction::QuickLook),
@@ -1321,5 +1486,53 @@ mod tests {
         assert_eq!(reloaded, swapped);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn all_egui_keys_roundtrip_without_unknown_and_fixed_nav_chords_blocked() {
+        for &key in egui::Key::ALL {
+            let chord = KeyChord::new(true, false, true, key);
+            let label = chord.format_label();
+            assert!(
+                !label.contains("Unknown"),
+                "key {key:?} formatted as Unknown: {label}"
+            );
+            assert_eq!(
+                KeyChord::parse_chord(&label),
+                Some(chord),
+                "roundtrip failed for {key:?} ({label})"
+            );
+        }
+
+        // Bare modifier press must be ignored by capture_pressed
+        let mut mod_input = egui::InputState::default();
+        mod_input.events.push(egui::Event::Key {
+            key: egui::Key::ControlLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        });
+        assert_eq!(KeyChord::capture_pressed(&mod_input), None);
+
+        // Newly synced fixed chords reject conflicting rebinds
+        let mut store = ShortcutStore::default();
+        for chord in [
+            KeyChord::new(false, false, false, egui::Key::Enter),
+            KeyChord::new(false, true, false, egui::Key::Enter),
+            KeyChord::new(false, false, false, egui::Key::Backspace),
+            KeyChord::new(false, false, true, egui::Key::Home),
+            KeyChord::new(false, false, true, egui::Key::ArrowDown),
+            KeyChord::new(false, false, false, egui::Key::ArrowUp),
+            KeyChord::new(false, true, false, egui::Key::ArrowDown),
+            KeyChord::new(true, true, false, egui::Key::Plus),
+            KeyChord::new(true, true, false, egui::Key::Equals),
+            KeyChord::new(true, true, false, egui::Key::Minus),
+        ] {
+            assert!(
+                store.try_set(ShortcutAction::ToggleHidden, chord).is_err(),
+                "expected fixed chord {chord:?} to be blocked"
+            );
+        }
     }
 }

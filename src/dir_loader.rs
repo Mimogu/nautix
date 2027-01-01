@@ -1,12 +1,17 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, SystemTime};
 
 use crate::content_search::{self, ContentMatch};
 use crate::fs_ops::{self, FileEntry, SortColumn, SortOptions, SortOrder};
+use crate::icons::{self, FileCategory};
+use crate::metadata::MetadataStore;
+use crate::tags::TagStore;
 
 #[derive(Clone, Debug)]
 pub struct DirLoadRequest {
@@ -30,62 +35,131 @@ pub struct DirLoadResult {
     pub entries: Result<Vec<FileEntry>, String>,
 }
 
-struct DirQueueState {
+const MAX_LATEST_GEN_ENTRIES: usize = 256;
+const PRUNE_LATEST_GEN_TARGET: usize = 128;
+
+struct DirLaneQueue {
     pending: HashMap<(u8, u64), DirLoadRequest>,
     order: VecDeque<(u8, u64)>,
-    latest_gen: HashMap<(u8, u64), u64>,
     shutdown: bool,
 }
 
 /// Non-blocking background directory loader that deduplicates queued requests per
 /// `(pane_key, tab_id)` so rapid folder navigation skips stale intermediate reads.
+///
+/// Uses two dedicated worker lanes (local + GVFS/FUSE) sharing a bounded `latest_gen` map
+/// so slow MTP/SFTP/SMB reads never head-of-line block local directory navigation.
 pub struct DirLoaderWorker {
-    queue: Arc<(Mutex<DirQueueState>, Condvar)>,
+    local_queue: Arc<(Mutex<DirLaneQueue>, Condvar)>,
+    gvfs_queue: Arc<(Mutex<DirLaneQueue>, Condvar)>,
+    latest_gen: Arc<Mutex<HashMap<(u8, u64), u64>>>,
     rx: Receiver<DirLoadResult>,
 }
 
 impl DirLoaderWorker {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
-        let queue = Arc::new((
-            Mutex::new(DirQueueState {
+        let local_queue = Arc::new((
+            Mutex::new(DirLaneQueue {
                 pending: HashMap::new(),
                 order: VecDeque::new(),
-                latest_gen: HashMap::new(),
                 shutdown: false,
             }),
             Condvar::new(),
         ));
+        let gvfs_queue = Arc::new((
+            Mutex::new(DirLaneQueue {
+                pending: HashMap::new(),
+                order: VecDeque::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let latest_gen = Arc::new(Mutex::new(HashMap::new()));
         let (tx, rx): (Sender<DirLoadResult>, Receiver<DirLoadResult>) = mpsc::channel();
-        let worker_queue = Arc::clone(&queue);
 
+        let local_q = Arc::clone(&local_queue);
+        let local_gen = Arc::clone(&latest_gen);
+        let local_tx = tx.clone();
+        let local_ctx = repaint_ctx.clone();
         let _ = thread::Builder::new()
-            .name("rust-fm-dir-loader".to_string())
+            .name("rust-fm-dir-loader-local".to_string())
             .spawn(move || {
-                dir_loader_loop(worker_queue, tx, repaint_ctx);
+                dir_loader_loop(local_q, local_gen, local_tx, local_ctx);
             });
 
-        Self { queue, rx }
+        let gvfs_q = Arc::clone(&gvfs_queue);
+        let gvfs_gen = Arc::clone(&latest_gen);
+        let _ = thread::Builder::new()
+            .name("rust-fm-dir-loader-gvfs".to_string())
+            .spawn(move || {
+                dir_loader_loop(gvfs_q, gvfs_gen, tx, repaint_ctx);
+            });
+
+        Self {
+            local_queue,
+            gvfs_queue,
+            latest_gen,
+            rx,
+        }
     }
 
     pub fn request(&self, req: DirLoadRequest) {
-        let (lock, cvar) = &*self.queue;
+        let key = (req.pane_key, req.tab_id);
+        {
+            let Ok(mut gens) = self.latest_gen.lock() else {
+                return;
+            };
+            if let Some(&prev_gen) = gens.get(&key)
+                && req.generation < prev_gen
+            {
+                return;
+            }
+            gens.insert(key, req.generation);
+            if gens.len() > MAX_LATEST_GEN_ENTRIES {
+                prune_latest_gen(&mut gens, key);
+            }
+        }
+
+        let is_gvfs = fs_ops::is_gvfs_path(&req.dir);
+        let (target_lane, other_lane) = if is_gvfs {
+            (&self.gvfs_queue, &self.local_queue)
+        } else {
+            (&self.local_queue, &self.gvfs_queue)
+        };
+
+        // Drop any stale queued request for the same tab sitting in the opposite lane.
+        if let Ok(mut other) = other_lane.0.lock() {
+            other.pending.remove(&key);
+        }
+
+        let (lock, cvar) = &**target_lane;
         let Ok(mut state) = lock.lock() else {
             return;
         };
-
-        let key = (req.pane_key, req.tab_id);
-        if let Some(&prev_gen) = state.latest_gen.get(&key)
-            && req.generation < prev_gen
-        {
-            return;
-        }
-        state.latest_gen.insert(key, req.generation);
-
         if !state.pending.contains_key(&key) {
             state.order.push_back(key);
         }
         state.pending.insert(key, req);
         cvar.notify_one();
+    }
+
+    /// Evicts a closed tab from `latest_gen` and any pending queued loads.
+    pub fn cancel_tab(&self, pane_key: u8, tab_id: u64) {
+        let key = (pane_key, tab_id);
+        if let Ok(mut gens) = self.latest_gen.lock() {
+            gens.remove(&key);
+        }
+        if let Ok(mut state) = self.local_queue.0.lock() {
+            state.pending.remove(&key);
+        }
+        if let Ok(mut state) = self.gvfs_queue.0.lock() {
+            state.pending.remove(&key);
+        }
+    }
+
+    #[cfg(test)]
+    fn tracked_gen_count(&self) -> usize {
+        self.latest_gen.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     pub fn drain(&self) -> Vec<DirLoadResult> {
@@ -97,18 +171,34 @@ impl DirLoaderWorker {
     }
 }
 
+fn prune_latest_gen(gens: &mut HashMap<(u8, u64), u64>, keep_key: (u8, u64)) {
+    let mut entries: Vec<((u8, u64), u64)> = gens.iter().map(|(&k, &v)| (k, v)).collect();
+    entries.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let keep_val = gens.get(&keep_key).copied();
+    gens.clear();
+    for (k, v) in entries.into_iter().take(PRUNE_LATEST_GEN_TARGET) {
+        gens.insert(k, v);
+    }
+    if let Some(v) = keep_val {
+        gens.insert(keep_key, v);
+    }
+}
+
 impl Drop for DirLoaderWorker {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.queue;
-        if let Ok(mut state) = lock.lock() {
-            state.shutdown = true;
-            cvar.notify_all();
+        for lane in [&self.local_queue, &self.gvfs_queue] {
+            let (lock, cvar) = &**lane;
+            if let Ok(mut state) = lock.lock() {
+                state.shutdown = true;
+                cvar.notify_all();
+            }
         }
     }
 }
 
 fn dir_loader_loop(
-    queue: Arc<(Mutex<DirQueueState>, Condvar)>,
+    queue: Arc<(Mutex<DirLaneQueue>, Condvar)>,
+    latest_gen: Arc<Mutex<HashMap<(u8, u64), u64>>>,
     tx: Sender<DirLoadResult>,
     repaint_ctx: egui::Context,
 ) {
@@ -145,13 +235,16 @@ fn dir_loader_loop(
             req.sort_opts,
         );
 
-        let is_stale = lock
+        let is_stale_or_cancelled = latest_gen
             .lock()
             .ok()
-            .and_then(|s| s.latest_gen.get(&(req.pane_key, req.tab_id)).copied())
-            .is_some_and(|latest| latest > req.generation);
+            .map(|g| match g.get(&(req.pane_key, req.tab_id)).copied() {
+                Some(latest) => latest > req.generation,
+                None => true,
+            })
+            .unwrap_or(false);
 
-        if is_stale {
+        if is_stale_or_cancelled {
             continue;
         }
 
@@ -168,6 +261,259 @@ fn dir_loader_loop(
         }
         repaint_ctx.request_repaint();
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SearchScope {
+    #[default]
+    CurrentFolder,
+    Everywhere,
+}
+
+impl SearchScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CurrentFolder => "From Here",
+            Self::Everywhere => "Your Files ($HOME)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SearchFileCategory {
+    #[default]
+    Any,
+    Folders,
+    Images,
+    Videos,
+    Audio,
+    Documents,
+    Pdf,
+    Archives,
+    Code,
+    Executables,
+}
+
+impl SearchFileCategory {
+    pub const ALL: [Self; 10] = [
+        Self::Any,
+        Self::Folders,
+        Self::Images,
+        Self::Videos,
+        Self::Audio,
+        Self::Documents,
+        Self::Pdf,
+        Self::Archives,
+        Self::Code,
+        Self::Executables,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any Type",
+            Self::Folders => "Folders",
+            Self::Images => "Images",
+            Self::Videos => "Videos",
+            Self::Audio => "Audio",
+            Self::Documents => "Documents",
+            Self::Pdf => "PDF",
+            Self::Archives => "Archives",
+            Self::Code => "Code",
+            Self::Executables => "Executables",
+        }
+    }
+
+    pub fn matches_entry(self, entry: &FileEntry) -> bool {
+        if self == Self::Any {
+            return true;
+        }
+        let (cat, _, _) = icons::classify_file(&entry.path, entry.is_dir, entry.mode, false);
+        match self {
+            Self::Any => true,
+            Self::Folders => cat == FileCategory::Folder,
+            Self::Images => cat == FileCategory::Image,
+            Self::Videos => cat == FileCategory::Video,
+            Self::Audio => cat == FileCategory::Audio,
+            Self::Documents => cat == FileCategory::Document,
+            Self::Pdf => cat == FileCategory::Pdf,
+            Self::Archives => cat == FileCategory::Archive,
+            Self::Code => cat == FileCategory::Code,
+            Self::Executables => cat == FileCategory::Executable,
+        }
+    }
+}
+
+/// Dolphin-style faceted search filters (scope, file category, size bounds, max age,
+/// minimum Baloo rating `0..=10`, and tag name).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchFacets {
+    pub scope: SearchScope,
+    pub category: SearchFileCategory,
+    pub min_size_bytes: Option<u64>,
+    pub max_size_bytes: Option<u64>,
+    pub max_age_days: Option<u32>,
+    /// Minimum KDE Baloo rating (`0..=10`, where 2=1★ .. 10=5★).
+    pub min_rating: Option<u8>,
+    pub tag: Option<String>,
+}
+
+impl SearchFacets {
+    pub fn is_default(&self) -> bool {
+        self.category == SearchFileCategory::Any
+            && self.min_size_bytes.is_none()
+            && self.max_size_bytes.is_none()
+            && self.max_age_days.is_none()
+            && self.min_rating.is_none_or(|r| r == 0)
+            && self.tag.as_deref().is_none_or(|t| t.trim().is_empty())
+    }
+
+    pub fn resolve_root(&self, current_dir: &Path) -> PathBuf {
+        match self.scope {
+            SearchScope::CurrentFolder => current_dir.to_path_buf(),
+            SearchScope::Everywhere => dirs::home_dir().unwrap_or_else(|| current_dir.to_path_buf()),
+        }
+    }
+
+    pub fn matches_entry(
+        &self,
+        entry: &FileEntry,
+        now: SystemTime,
+        metadata_store: Option<&MetadataStore>,
+        tag_store: Option<&TagStore>,
+    ) -> bool {
+        if !self.category.matches_entry(entry) {
+            return false;
+        }
+        if let Some(min_sz) = self.min_size_bytes
+            && (entry.is_dir || entry.size < min_sz)
+        {
+            return false;
+        }
+        if let Some(max_sz) = self.max_size_bytes
+            && (entry.is_dir || entry.size > max_sz)
+        {
+            return false;
+        }
+        if let Some(max_days) = self.max_age_days {
+            let max_age = Duration::from_secs(u64::from(max_days).saturating_mul(86_400));
+            let Some(mtime) = entry.modified else {
+                return false;
+            };
+            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+            if age > max_age {
+                return false;
+            }
+        }
+        if let Some(min_r) = self.min_rating
+            && min_r > 0
+        {
+            let rating = metadata_store
+                .map(|m| m.get_rating(&entry.path))
+                .unwrap_or_else(|| MetadataStore::default().get_rating(&entry.path));
+            if rating < min_r {
+                return false;
+            }
+        }
+        if let Some(ref tag_name) = self.tag {
+            let trimmed = tag_name.trim();
+            if !trimmed.is_empty() {
+                let Some(tags) = tag_store else {
+                    return false;
+                };
+                if !tags.has_tag(&entry.path, trimmed) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Bounded recursive filename + facet search inside `root`.
+/// Allows empty `query` when at least one facet filter is active.
+pub fn search_recursive_faceted(
+    root: &Path,
+    query: &str,
+    include_hidden: bool,
+    max_results: usize,
+    facets: &SearchFacets,
+    metadata_store: Option<&MetadataStore>,
+    tag_store: Option<&TagStore>,
+) -> Vec<FileEntry> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() && facets.is_default() {
+        return Vec::new();
+    }
+    if max_results == 0 {
+        return Vec::new();
+    }
+
+    let root_is_gvfs = fs_ops::is_gvfs_path(root);
+    let now = SystemTime::now();
+    let mut results = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    const MAX_VISITED: usize = 25_000;
+
+    while let Some(dir) = stack.pop() {
+        if results.len() >= max_results || visited >= MAX_VISITED {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > MAX_VISITED || results.len() >= max_results {
+                break;
+            }
+            let path = entry.path();
+            if !root_is_gvfs && fs_ops::is_gvfs_path(&path) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !include_hidden && name.starts_with('.') {
+                continue;
+            }
+            let sym_meta = fs::symlink_metadata(&path).ok();
+            let is_symlink = sym_meta
+                .as_ref()
+                .is_some_and(|m| m.file_type().is_symlink());
+            let meta = if is_symlink {
+                fs::metadata(&path).ok().or(sym_meta)
+            } else {
+                sym_meta
+            };
+            let (is_dir, size, modified, mode) = match meta {
+                Some(m) => (
+                    m.is_dir(),
+                    if m.is_dir() { 0 } else { m.len() },
+                    m.modified().ok(),
+                    m.permissions().mode(),
+                ),
+                None => (false, 0, None, 0),
+            };
+            if is_dir && !is_symlink {
+                stack.push(path.clone());
+            }
+            if !q.is_empty() && !name.to_lowercase().contains(&q) {
+                continue;
+            }
+            let candidate = FileEntry {
+                path,
+                name,
+                is_dir,
+                is_symlink,
+                size,
+                modified,
+                mode,
+            };
+            if facets.matches_entry(&candidate, now, metadata_store, tag_store) {
+                results.push(candidate);
+            }
+        }
+    }
+    results
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +542,9 @@ struct SearchJob {
     mode: SearchMode,
     include_hidden: bool,
     max_results: usize,
+    facets: SearchFacets,
+    metadata_store: Option<MetadataStore>,
+    tag_store: Option<TagStore>,
 }
 
 struct SearchQueueState {
@@ -233,7 +582,8 @@ impl SearchWorker {
         Self { queue, rx }
     }
 
-    pub fn search(
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_faceted(
         &self,
         generation: u64,
         root: PathBuf,
@@ -241,6 +591,9 @@ impl SearchWorker {
         mode: SearchMode,
         include_hidden: bool,
         max_results: usize,
+        facets: SearchFacets,
+        metadata_store: Option<MetadataStore>,
+        tag_store: Option<TagStore>,
     ) {
         let (lock, cvar) = &*self.queue;
         let Ok(mut state) = lock.lock() else {
@@ -257,6 +610,9 @@ impl SearchWorker {
             mode,
             include_hidden,
             max_results,
+            facets,
+            metadata_store,
+            tag_store,
         });
         cvar.notify_one();
     }
@@ -309,17 +665,31 @@ fn search_worker_loop(
 
         let output = match job.mode {
             SearchMode::Filename => {
-                let matches = fs_ops::search_recursive(
-                    &job.root,
-                    &job.query,
-                    job.include_hidden,
-                    job.max_results,
-                );
+                let effective_root = job.facets.resolve_root(&job.root);
+                let matches = if job.facets.is_default() {
+                    fs_ops::search_recursive(
+                        &effective_root,
+                        &job.query,
+                        job.include_hidden,
+                        job.max_results,
+                    )
+                } else {
+                    search_recursive_faceted(
+                        &effective_root,
+                        &job.query,
+                        job.include_hidden,
+                        job.max_results,
+                        &job.facets,
+                        job.metadata_store.as_ref(),
+                        job.tag_store.as_ref(),
+                    )
+                };
                 SearchOutput::Filenames(matches)
             }
             SearchMode::Content => {
+                let effective_root = job.facets.resolve_root(&job.root);
                 let matches = content_search::search_file_contents(
-                    &job.root,
+                    &effective_root,
                     &job.query,
                     job.include_hidden,
                     job.max_results,
@@ -515,7 +885,17 @@ mod tests {
         let worker = SearchWorker::spawn(egui::Context::default());
 
         // 1. Filename search
-        worker.search(1, dir.clone(), "alpha".into(), SearchMode::Filename, false, 50);
+        worker.search_faceted(
+            1,
+            dir.clone(),
+            "alpha".into(),
+            SearchMode::Filename,
+            false,
+            50,
+            SearchFacets::default(),
+            None,
+            None,
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut res1 = None;
         while Instant::now() < deadline {
@@ -536,13 +916,16 @@ mod tests {
         }
 
         // 2. Content search
-        worker.search(
+        worker.search_faceted(
             2,
             dir.clone(),
             "needle_token".into(),
             SearchMode::Content,
             false,
             50,
+            SearchFacets::default(),
+            None,
+            None,
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut res2 = None;
@@ -589,6 +972,73 @@ mod tests {
         assert_eq!(capped_names, vec!["Alpha", "beta", "dir1"]);
 
         assert!(list_sibling_subdirs(&dir, false, 0).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_loader_cancel_tab_evicts_and_bounds_latest_gen() {
+        let dir = unique_temp_dir("evict");
+        let worker = DirLoaderWorker::spawn(egui::Context::default());
+        for tab_id in 1..=300u64 {
+            worker.request(DirLoadRequest {
+                generation: tab_id,
+                pane_key: 0,
+                tab_id,
+                dir: dir.clone(),
+                show_hidden: false,
+                filter: String::new(),
+                sort_col: SortColumn::Name,
+                sort_order: SortOrder::Asc,
+                sort_opts: SortOptions::default(),
+            });
+        }
+        assert!(
+            worker.tracked_gen_count() <= MAX_LATEST_GEN_ENTRIES,
+            "latest_gen must stay bounded"
+        );
+        worker.cancel_tab(0, 300);
+        assert!(!worker.latest_gen.lock().unwrap().contains_key(&(0, 300)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn faceted_search_filters_by_category_size_rating_and_tag() {
+        let dir = unique_temp_dir("faceted");
+        let img = dir.join("vacation.png");
+        let tiny_img = dir.join("icon.png");
+        let doc = dir.join("report.md");
+        fs::write(&img, vec![0u8; 4096]).unwrap();
+        fs::write(&tiny_img, vec![0u8; 16]).unwrap();
+        fs::write(&doc, b"# Notes").unwrap();
+
+        let mut meta = MetadataStore::default();
+        meta.set_sidecar_rating(&img, 8);
+        meta.set_sidecar_rating(&tiny_img, 4);
+
+        let mut tags = TagStore::default();
+        tags.toggle_tag(&img, "Favorites", crate::tags::TagColor::Blue);
+
+        // Filter: Images >= 1024 bytes, >= 4 stars (8), tagged "Favorites", empty query
+        let facets = SearchFacets {
+            scope: SearchScope::CurrentFolder,
+            category: SearchFileCategory::Images,
+            min_size_bytes: Some(1024),
+            max_size_bytes: Some(10_000),
+            max_age_days: Some(2),
+            min_rating: Some(crate::metadata::stars_to_baloo(4)),
+            tag: Some("Favorites".to_owned()),
+        };
+
+        let hits = search_recursive_faceted(&dir, "", false, 50, &facets, Some(&meta), Some(&tags));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, img);
+
+        // Changing tag to missing tag yields 0 results
+        let mut miss_facets = facets.clone();
+        miss_facets.tag = Some("NonExistent".to_owned());
+        let miss = search_recursive_faceted(&dir, "", false, 50, &miss_facets, Some(&meta), Some(&tags));
+        assert!(miss.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

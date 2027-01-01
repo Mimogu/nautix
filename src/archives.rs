@@ -1,7 +1,22 @@
 use std::collections::HashSet;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static EXTRACT_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtractMode {
+    /// Extract top-level items directly beside the archive (conflict-safe: never overwrites).
+    Here,
+    /// Dolphin/Ark smart mode: if the archive has a single top-level entry, extract it directly;
+    /// otherwise extract into a non-colliding subfolder named after the archive stem.
+    AutodetectSubfolder,
+    /// Extract contents into an explicit destination directory (created if missing, conflict-safe).
+    IntoDir(PathBuf),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArchiveFormat {
@@ -73,6 +88,10 @@ pub fn is_peekable_archive(path: &Path) -> bool {
         || lower.ends_with(".7z")
 }
 
+/// Returns `true` if `path` has an archive extension supported for extraction.
+pub fn is_extractable_archive(path: &Path) -> bool {
+    is_peekable_archive(path)
+}
 /// Creates an archive inside `parent_dir` containing `items` without overwriting existing files.
 pub fn create_archive(
     parent_dir: &Path,
@@ -119,7 +138,7 @@ pub fn create_archive(
         rel_items.push(rel);
     }
 
-    let output = match format {
+    let output_res = match format {
         ArchiveFormat::Zip => Command::new("zip")
             .current_dir(parent_dir)
             .args(["-r", "-q", "-y"])
@@ -128,7 +147,7 @@ pub fn create_archive(
             .args(&rel_items)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("Failed to run zip: {e}"))?,
+            .map_err(|e| format!("Failed to run zip: {e}")),
         ArchiveFormat::TarGz => Command::new("tar")
             .current_dir(parent_dir)
             .args(["--force-local", "-czf"])
@@ -137,7 +156,7 @@ pub fn create_archive(
             .args(&rel_items)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("Failed to run tar: {e}"))?,
+            .map_err(|e| format!("Failed to run tar: {e}")),
         ArchiveFormat::TarZst => Command::new("tar")
             .current_dir(parent_dir)
             .args(["--force-local", "-I", "zstd", "-cf"])
@@ -146,7 +165,7 @@ pub fn create_archive(
             .args(&rel_items)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("Failed to run tar+zstd: {e}"))?,
+            .map_err(|e| format!("Failed to run tar+zstd: {e}")),
         ArchiveFormat::SevenZ => {
             let bin = find_7z_binary().ok_or_else(|| "7z is not installed".to_owned())?;
             // Prefix relative items with `./` so 7z never interprets `@listfile` or `-flag`.
@@ -161,11 +180,20 @@ pub fn create_archive(
                 .args(&safe_7z_items)
                 .stdin(Stdio::null())
                 .output()
-                .map_err(|e| format!("Failed to run {bin}: {e}"))?
+                .map_err(|e| format!("Failed to run {bin}: {e}"))
+        }
+    };
+
+    let output = match output_res {
+        Ok(out) => out,
+        Err(err) => {
+            let _ = std::fs::remove_file(&dest);
+            return Err(err);
         }
     };
 
     if !output.status.success() {
+        let _ = std::fs::remove_file(&dest);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
@@ -476,10 +504,141 @@ pub(crate) fn validate_archive_for_extraction(archive_path: &Path) -> Result<(),
 
     if lower.ends_with(".zip") {
         validate_zip_members(archive_path)
-    } else {
+    } else if lower.ends_with(".7z") {
+        validate_7z_members(archive_path)
+    } else if lower.ends_with(".tar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tzst")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".txz")
+        || lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+    {
         let use_zstd = lower.ends_with(".tar.zst") || lower.ends_with(".tzst");
         validate_tar_members(archive_path, use_zstd)
+    } else {
+        Err(format!("Unsupported archive format: {fname}"))
     }
+}
+
+fn validate_7z_slt_listing(output: &str) -> Result<(), String> {
+    let mut in_entries = false;
+    let mut cur_path: Option<String> = None;
+    let mut cur_symlink: Option<String> = None;
+    let mut cur_hardlink: Option<String> = None;
+    let mut cur_mode_symlink = false;
+
+    let mut symlink_paths: HashSet<String> = HashSet::new();
+    let mut all_members: Vec<(String, Vec<String>)> = Vec::new();
+
+    let flush = |cur_path: &mut Option<String>,
+                 cur_symlink: &mut Option<String>,
+                 cur_hardlink: &mut Option<String>,
+                 cur_mode_symlink: &mut bool,
+                 symlink_paths: &mut HashSet<String>,
+                 all_members: &mut Vec<(String, Vec<String>)>|
+     -> Result<(), String> {
+        if let Some(member) = cur_path.take() {
+            let parts = validate_member_path(&member)?;
+            if let Some(target) = cur_symlink.take() {
+                validate_symlink_target(&member, &target)?;
+                symlink_paths.insert(parts.join("/"));
+            } else if *cur_mode_symlink {
+                return Err(format!(
+                    "Rejected unverifiable symlink in 7z archive: {member}"
+                ));
+            }
+            if let Some(hl_target) = cur_hardlink.take() {
+                validate_member_path(&hl_target)?;
+            }
+            let owned_parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
+            all_members.push((member, owned_parts));
+        }
+        *cur_symlink = None;
+        *cur_hardlink = None;
+        *cur_mode_symlink = false;
+        Ok(())
+    };
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !in_entries {
+            if trimmed == "----------" {
+                in_entries = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush(
+                &mut cur_path,
+                &mut cur_symlink,
+                &mut cur_hardlink,
+                &mut cur_mode_symlink,
+                &mut symlink_paths,
+                &mut all_members,
+            )?;
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix("Path = ") {
+            cur_path = Some(val.to_owned());
+        } else if let Some(val) = trimmed.strip_prefix("Symbolic Link = ") {
+            cur_symlink = Some(val.to_owned());
+        } else if let Some(val) = trimmed.strip_prefix("Hard Link = ") {
+            cur_hardlink = Some(val.to_owned());
+        } else if let Some(val) = trimmed.strip_prefix("Mode = ") {
+            if val.starts_with('l') {
+                cur_mode_symlink = true;
+            }
+        } else if let Some(val) = trimmed.strip_prefix("Attributes = ")
+            && val.split_whitespace().any(|tok| tok.starts_with('l'))
+        {
+            cur_mode_symlink = true;
+        }
+    }
+    flush(
+        &mut cur_path,
+        &mut cur_symlink,
+        &mut cur_hardlink,
+        &mut cur_mode_symlink,
+        &mut symlink_paths,
+        &mut all_members,
+    )?;
+
+    if !symlink_paths.is_empty() {
+        for (member, parts) in &all_members {
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            check_no_symlink_parent(member, &refs, &symlink_paths)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_7z_members(archive_path: &Path) -> Result<(), String> {
+    let bin = find_7z_binary().ok_or_else(|| "7z is not installed".to_owned())?;
+    let safe_archive = safe_cli_path(archive_path);
+    let output = Command::new(bin)
+        .env("LC_ALL", "C")
+        .args(["l", "-slt", "--"])
+        .arg(&safe_archive)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to inspect 7z archive with {bin}: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if detail.is_empty() {
+            format!("Failed to inspect 7z archive ({})", output.status)
+        } else {
+            detail
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    validate_7z_slt_listing(&stdout)
 }
 
 fn validate_member_path(member: &str) -> Result<Vec<&str>, String> {
@@ -755,14 +914,176 @@ fn unique_archive_path(parent_dir: &Path, base: &str, ext: &str) -> PathBuf {
     parent_dir.join(format!("{base}_new.{ext}"))
 }
 
+fn run_extract_to_dir(archive: &Path, target_dir: &Path) -> Result<(), String> {
+    let fname = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| "Invalid archive name".to_owned())?;
+    let lower = fname.to_ascii_lowercase();
+
+    let out = if lower.ends_with(".zip") {
+        Command::new("unzip")
+            .arg("-q")
+            .arg("-d")
+            .arg(target_dir)
+            .arg("--")
+            .arg(archive)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to run unzip: {e}"))?
+    } else if lower.ends_with(".7z") {
+        let bin = find_7z_binary().ok_or_else(|| "7z is not installed".to_owned())?;
+        let safe_archive = safe_cli_path(archive);
+        let mut out_arg = std::ffi::OsString::from("-o");
+        out_arg.push(target_dir.as_os_str());
+        Command::new(bin)
+            .args(["x", "-y"])
+            .arg(&out_arg)
+            .arg("--")
+            .arg(&safe_archive)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to run {bin}: {e}"))?
+    } else {
+        let mut cmd = Command::new("tar");
+        cmd.args(["--force-local", "--no-same-owner", "--no-same-permissions"]);
+        if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+            cmd.args(["-I", "zstd"]);
+        }
+        cmd.arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(target_dir)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to run tar: {e}"))?
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if detail.is_empty() {
+            format!("Archive extraction failed ({})", out.status)
+        } else {
+            detail
+        });
+    }
+    Ok(())
+}
+
+fn create_staging_dir(base_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(base_dir)
+        .map_err(|e| format!("Cannot create destination directory {}: {e}", base_dir.display()))?;
+    for _ in 0..64 {
+        let seq = EXTRACT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = base_dir.join(format!(".rust-fm-extract-{}-{seq}", std::process::id()));
+        match std::fs::create_dir(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot create extraction staging dir: {e}")),
+        }
+    }
+    Err("Could not allocate extraction staging directory".to_owned())
+}
+
+fn move_staged_entries_into(staging: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut moved = Vec::new();
+    let entries: Vec<_> = std::fs::read_dir(staging)
+        .map_err(|e| format!("Cannot read staging dir: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Cannot read staging entry: {e}"))?;
+
+    for entry in entries {
+        let src = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let dst = crate::fs_ops::unique_destination(dest_dir, &name);
+        crate::fs_ops::move_item(&src, &dst)
+            .map_err(|e| format!("Failed moving extracted entry {name}: {e}"))?;
+        moved.push(dst);
+    }
+    Ok(moved)
+}
+
+/// Extracts `archive` with Dolphin/Ark extraction modes (`Here`, `AutodetectSubfolder`, `IntoDir`),
+/// pre-validating all members and staging into a temporary directory for conflict-safe output.
+pub fn extract_archive_with_mode(archive: &Path, mode: ExtractMode) -> Result<PathBuf, String> {
+    let parent = archive
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| "Invalid archive name".to_owned())?;
+
+    validate_archive_for_extraction(archive)?;
+
+    let stage_parent = match &mode {
+        ExtractMode::IntoDir(dest) => dest.as_path(),
+        ExtractMode::Here | ExtractMode::AutodetectSubfolder => parent,
+    };
+    let staging = create_staging_dir(stage_parent)?;
+
+    if let Err(err) = run_extract_to_dir(archive, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+
+    match mode {
+        ExtractMode::Here => {
+            let res = move_staged_entries_into(&staging, parent);
+            let _ = std::fs::remove_dir_all(&staging);
+            res?;
+            Ok(parent.to_path_buf())
+        }
+        ExtractMode::IntoDir(dest) => {
+            let res = move_staged_entries_into(&staging, &dest);
+            let _ = std::fs::remove_dir_all(&staging);
+            res?;
+            Ok(dest)
+        }
+        ExtractMode::AutodetectSubfolder => {
+            let top_entries: Vec<_> = std::fs::read_dir(&staging)
+                .map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    format!("Cannot inspect extracted contents: {e}")
+                })?
+                .flatten()
+                .collect();
+
+            if top_entries.len() == 1 {
+                let only = &top_entries[0];
+                let name = only.file_name().to_string_lossy().into_owned();
+                let dst = crate::fs_ops::unique_destination(parent, &name);
+                let move_res = crate::fs_ops::move_item(&only.path(), &dst)
+                    .map_err(|e| format!("Failed moving extracted entry {name}: {e}"));
+                let _ = std::fs::remove_dir_all(&staging);
+                move_res?;
+                Ok(dst)
+            } else {
+                let (stem, _) = crate::fs_ops::split_stem_and_ext(&fname);
+                let target_dir = crate::fs_ops::unique_destination(parent, stem);
+                if let Err(err) = crate::fs_ops::rename_no_replace(&staging, &target_dir) {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(format!("Failed finalizing extraction folder: {err}"));
+                }
+                Ok(target_dir)
+            }
+        }
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
 fn command_exists(bin: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path_var).any(|dir| {
-        let full = dir.join(bin);
-        full.is_file()
-    })
+    std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(bin)))
 }
 
 fn find_7z_binary() -> Option<&'static str> {
@@ -927,12 +1248,202 @@ lrwxrwxrwx user/group 0 2026-12-31 00:00 dir/alias -> hello.txt
 
         let archive = create_archive(&dir, std::slice::from_ref(&link), "evil", ArchiveFormat::Zip)
             .expect("zip creation with -y should preserve symlink");
-        let res = crate::fs_ops::extract_archive(&archive);
+        let res = extract_archive_with_mode(&archive, ExtractMode::AutodetectSubfolder);
         assert!(res.is_err(), "escaping symlink zip must be rejected");
         assert!(
             !dir.join("evil").exists(),
             "rejected extraction must not leave partial target_dir behind"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extractable_archive_supports_7z_tzst_txz_tbz2() {
+        for name in [
+            "a.7z", "a.tzst", "a.txz", "a.tbz2", "a.tar.zst", "a.tar.xz", "a.tar.bz2", "a.tgz",
+            "a.zip", "a.tar",
+        ] {
+            assert!(
+                is_extractable_archive(Path::new(name)),
+                "expected {name} to be extractable"
+            );
+        }
+        assert!(!is_extractable_archive(Path::new("notes.txt")));
+    }
+
+    #[test]
+    fn validate_7z_slt_rejects_traversal_absolute_and_escaping_symlinks() {
+        let safe_7z = "\
+Listing archive: ok.7z
+
+----------
+Path = project
+Folder = +
+
+Path = project/readme.txt
+Size = 12
+Folder = -
+
+Path = project/alias.txt
+Symbolic Link = readme.txt
+Mode = lrwxrwxrwx
+";
+        assert!(validate_7z_slt_listing(safe_7z).is_ok());
+
+        let traversal = "----------\nPath = ../escape.txt\nSize = 4\n";
+        assert!(validate_7z_slt_listing(traversal).is_err());
+
+        let absolute = "----------\nPath = /etc/passwd\nSize = 4\n";
+        assert!(validate_7z_slt_listing(absolute).is_err());
+
+        let escaping_sym = "\
+----------
+Path = link
+Symbolic Link = /etc/passwd
+Mode = lrwxrwxrwx
+";
+        assert!(validate_7z_slt_listing(escaping_sym).is_err());
+
+        let chained_sym = "\
+----------
+Path = sub/sym
+Symbolic Link = ..
+Mode = lrwxrwxrwx
+
+Path = sub/sym/pwn.txt
+Size = 5
+";
+        assert!(validate_7z_slt_listing(chained_sym).is_err());
+
+        let unverifiable_sym = "\
+----------
+Path = mystery_link
+Mode = lrwxrwxrwx
+";
+        assert!(validate_7z_slt_listing(unverifiable_sym).is_err());
+    }
+
+    #[test]
+    fn extract_mode_here_autodetect_into_dir_and_7z_roundtrip() {
+        let dir = unique_temp_dir("extract-modes");
+        let work = dir.join("src");
+        let single_root = work.join("my_project");
+        std::fs::create_dir_all(&single_root).unwrap();
+        std::fs::write(single_root.join("main.rs"), "fn main() {}").unwrap();
+        let loose_a = work.join("a.txt");
+        let loose_b = work.join("b.txt");
+        std::fs::write(&loose_a, "alpha").unwrap();
+        std::fs::write(&loose_b, "beta").unwrap();
+
+        if ArchiveFormat::TarGz.is_available() {
+            // 1. Single top-level dir archive -> AutodetectSubfolder extracts dir directly (no double nesting).
+            let single_arch =
+                create_archive(&work, std::slice::from_ref(&single_root), "proj", ArchiveFormat::TarGz)
+                    .unwrap();
+            let auto_dir = dir.join("auto_single");
+            std::fs::create_dir_all(&auto_dir).unwrap();
+            let single_in_auto = auto_dir.join("proj.tar.gz");
+            std::fs::copy(&single_arch, &single_in_auto).unwrap();
+            let out_single =
+                extract_archive_with_mode(&single_in_auto, ExtractMode::AutodetectSubfolder)
+                    .unwrap();
+            assert_eq!(out_single, auto_dir.join("my_project"));
+            assert_eq!(
+                std::fs::read_to_string(out_single.join("main.rs")).unwrap(),
+                "fn main() {}"
+            );
+
+            // 2. Multi-entry archive -> AutodetectSubfolder creates `<stem>` subfolder.
+            let multi_arch =
+                create_archive(&work, &[loose_a.clone(), loose_b.clone()], "bundle", ArchiveFormat::TarGz)
+                    .unwrap();
+            let auto_multi_dir = dir.join("auto_multi");
+            std::fs::create_dir_all(&auto_multi_dir).unwrap();
+            let multi_in_auto = auto_multi_dir.join("bundle.tar.gz");
+            std::fs::copy(&multi_arch, &multi_in_auto).unwrap();
+            let out_multi =
+                extract_archive_with_mode(&multi_in_auto, ExtractMode::AutodetectSubfolder)
+                    .unwrap();
+            assert_eq!(out_multi, auto_multi_dir.join("bundle"));
+            assert_eq!(std::fs::read_to_string(out_multi.join("a.txt")).unwrap(), "alpha");
+            assert_eq!(std::fs::read_to_string(out_multi.join("b.txt")).unwrap(), "beta");
+
+            // 3. ExtractMode::Here is conflict-safe (does not overwrite pre-existing a.txt).
+            let here_dir = dir.join("here");
+            std::fs::create_dir_all(&here_dir).unwrap();
+            std::fs::write(here_dir.join("a.txt"), "preexisting").unwrap();
+            let here_arch = here_dir.join("bundle.tar.gz");
+            std::fs::copy(&multi_arch, &here_arch).unwrap();
+            let out_here = extract_archive_with_mode(&here_arch, ExtractMode::Here).unwrap();
+            assert_eq!(out_here, here_dir);
+            assert_eq!(
+                std::fs::read_to_string(here_dir.join("a.txt")).unwrap(),
+                "preexisting"
+            );
+            assert_eq!(
+                std::fs::read_to_string(here_dir.join("a (copy).txt")).unwrap(),
+                "alpha"
+            );
+            assert_eq!(std::fs::read_to_string(here_dir.join("b.txt")).unwrap(), "beta");
+
+            // 4. ExtractMode::IntoDir creates target and extracts safely.
+            let custom_dest = dir.join("custom_target");
+            let out_into =
+                extract_archive_with_mode(&here_arch, ExtractMode::IntoDir(custom_dest.clone()))
+                    .unwrap();
+            assert_eq!(out_into, custom_dest);
+            assert_eq!(std::fs::read_to_string(custom_dest.join("a.txt")).unwrap(), "alpha");
+        }
+
+        // 5. Real .7z create + validate + extract round-trip if 7z/7zz is installed.
+        if ArchiveFormat::SevenZ.is_available() {
+            let seven_arch = create_archive(
+                &work,
+                &[loose_a.clone(), loose_b.clone()],
+                "pack",
+                ArchiveFormat::SevenZ,
+            )
+            .unwrap();
+            assert!(is_extractable_archive(&seven_arch));
+            let seven_dest = dir.join("seven_out");
+            let extracted =
+                extract_archive_with_mode(&seven_arch, ExtractMode::IntoDir(seven_dest.clone()))
+                    .unwrap();
+            assert_eq!(extracted, seven_dest);
+            assert_eq!(std::fs::read_to_string(seven_dest.join("a.txt")).unwrap(), "alpha");
+            assert_eq!(std::fs::read_to_string(seven_dest.join("b.txt")).unwrap(), "beta");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_archive_cleans_partial_dest_and_command_exists_checks_exec_bit() {
+        let dir = unique_temp_dir("exec-bit-and-cleanup");
+        let non_exec = dir.join("not_exec");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&non_exec));
+
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&non_exec));
+
+        // Failing archive creation (nonexistent member) must not leave a partial archive file.
+        if ArchiveFormat::TarGz.is_available() {
+            let missing = dir.join("does_not_exist.txt");
+            let res = create_archive(
+                &dir,
+                std::slice::from_ref(&missing),
+                "broken_out",
+                ArchiveFormat::TarGz,
+            );
+            assert!(res.is_err());
+            assert!(
+                !dir.join("broken_out.tar.gz").exists(),
+                "failed create_archive must remove partial destination file"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

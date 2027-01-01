@@ -1,9 +1,16 @@
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::fs_ops::FileEntry;
+
+const MAX_VISITED_ENTRIES: usize = 200_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmartSearch {
@@ -36,19 +43,20 @@ impl SmartSearchStore {
         let mut current: Option<SmartSearch> = None;
 
         for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
                 continue;
             }
 
-            if line.starts_with('[') && line.ends_with(']') && line.len() > 2 {
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
                 if let Some(rule) = current.take()
                     && !rule.name.is_empty()
                     && !rule.root.as_os_str().is_empty()
                 {
                     items.push(rule);
                 }
-                let id = line[1..line.len() - 1].trim().to_string();
+                let id = trimmed[1..trimmed.len() - 1].trim().to_string();
                 current = Some(SmartSearch {
                     id,
                     name: String::new(),
@@ -63,26 +71,28 @@ impl SmartSearchStore {
             }
 
             if let Some(ref mut rule) = current
-                && let Some((key, value)) = line.split_once('=')
+                && let Some((key, value)) = raw_line.split_once('=')
             {
                 let key = key.trim().to_ascii_lowercase();
-                let val = unescape_ini(value.trim());
                 match key.as_str() {
-                    "name" => rule.name = val,
-                    "root" => rule.root = PathBuf::from(val),
-                    "name_pattern" => rule.name_pattern = val,
+                    "name" => rule.name = unescape_ini(value),
+                    "root" => rule.root = PathBuf::from(unescape_ini_os_str(value)),
+                    "name_pattern" => rule.name_pattern = unescape_ini(value),
                     "extensions" => {
+                        let val = unescape_ini(value);
                         rule.extensions = val
                             .split(',')
                             .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
                             .filter(|e| !e.is_empty())
                             .collect();
                     }
-                    "min_size_bytes" => rule.min_size_bytes = val.trim().parse::<u64>().ok(),
-                    "max_age_days" => rule.max_age_days = val.trim().parse::<u64>().ok(),
+                    "min_size_bytes" => rule.min_size_bytes = value.trim().parse::<u64>().ok(),
+                    "max_age_days" => rule.max_age_days = value.trim().parse::<u64>().ok(),
                     "include_hidden" => {
-                        rule.include_hidden =
-                            matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+                        rule.include_hidden = matches!(
+                            value.trim().to_ascii_lowercase().as_str(),
+                            "true" | "1" | "yes"
+                        )
                     }
                     _ => {}
                 }
@@ -110,13 +120,13 @@ impl SmartSearchStore {
             out.push_str(&escape_ini(&rule.name));
             out.push('\n');
             out.push_str("root=");
-            out.push_str(&escape_ini(&rule.root.to_string_lossy()));
+            out.push_str(&escape_ini_os_str(rule.root.as_os_str()));
             out.push('\n');
             out.push_str("name_pattern=");
             out.push_str(&escape_ini(&rule.name_pattern));
             out.push('\n');
             out.push_str("extensions=");
-            out.push_str(&rule.extensions.join(","));
+            out.push_str(&escape_ini(&rule.extensions.join(",")));
             out.push('\n');
             if let Some(min_sz) = rule.min_size_bytes {
                 out.push_str(&format!("min_size_bytes={min_sz}\n"));
@@ -152,10 +162,67 @@ impl SmartSearchStore {
     }
 }
 
-/// Recursively walks `rule.root` (skipping symlinks and `.git`), returning matching regular files
-/// capped at `limit`, sorted newest-modified first.
+fn is_pseudo_fs_path(path: &Path) -> bool {
+    path == Path::new("/proc")
+        || path.starts_with("/proc/")
+        || path == Path::new("/sys")
+        || path.starts_with("/sys/")
+        || path == Path::new("/dev")
+        || path.starts_with("/dev/")
+}
+
+struct TopKEntry {
+    entry: FileEntry,
+    name_lower: String,
+}
+
+impl PartialEq for TopKEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.entry.modified == other.entry.modified
+            && self.name_lower == other.name_lower
+            && self.entry.path == other.entry.path
+    }
+}
+
+impl Eq for TopKEntry {}
+
+impl PartialOrd for TopKEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopKEntry {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Reverse of the final newest-first sort order so BinaryHeap::peek() holds the WORST
+        // item currently retained in the top-K set (evicted first when a newer match arrives).
+        other
+            .entry
+            .modified
+            .cmp(&self.entry.modified)
+            .then_with(|| self.name_lower.cmp(&other.name_lower))
+            .then_with(|| self.entry.path.cmp(&other.entry.path))
+    }
+}
+
+/// Recursively walks `rule.root` (skipping symlinks, `.git`, GVFS, and pseudo-filesystems),
+/// returning the top-`limit` newest matching regular files sorted newest-modified first.
 pub fn run_smart_search(rule: &SmartSearch, limit: usize) -> Vec<FileEntry> {
-    if limit == 0 || !rule.root.is_dir() {
+    run_smart_search_with_cancel(rule, limit, &AtomicBool::new(false))
+}
+
+/// Cancellable variant of [`run_smart_search`] with a bounded top-K heap and visited-entry cap.
+pub fn run_smart_search_with_cancel(
+    rule: &SmartSearch,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Vec<FileEntry> {
+    if limit == 0
+        || cancel.load(Ordering::Relaxed)
+        || crate::fs_ops::is_gvfs_path(&rule.root)
+        || is_pseudo_fs_path(&rule.root)
+        || !rule.root.is_dir()
+    {
         return Vec::new();
     }
 
@@ -169,28 +236,44 @@ pub fn run_smart_search(rule: &SmartSearch, limit: usize) -> Vec<FileEntry> {
         .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
         .filter(|e| !e.is_empty())
         .collect();
-    let trimmed_pattern = rule.name_pattern.trim();
+    let pattern = if rule.name_pattern.trim().is_empty() {
+        ""
+    } else {
+        rule.name_pattern.as_str()
+    };
 
-    let mut results = Vec::new();
+    let mut top_k: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(limit.min(1024));
+    let mut seen_dir_inodes: HashSet<(u64, u64)> = HashSet::new();
+    if let Ok(root_meta) = fs::metadata(&rule.root) {
+        seen_dir_inodes.insert((root_meta.dev(), root_meta.ino()));
+    }
+
     let mut stack = vec![rule.root.clone()];
+    let mut visited = 0usize;
 
     while let Some(dir) = stack.pop() {
-        if results.len() >= limit {
+        if cancel.load(Ordering::Relaxed) || visited >= MAX_VISITED_ENTRIES {
             break;
+        }
+        if crate::fs_ops::is_gvfs_path(&dir) || is_pseudo_fs_path(&dir) {
+            continue;
         }
         let Ok(read_dir) = fs::read_dir(&dir) else {
             continue;
         };
 
         for entry in read_dir.flatten() {
-            if results.len() >= limit {
+            if cancel.load(Ordering::Relaxed) || visited >= MAX_VISITED_ENTRIES {
                 break;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == ".git" {
+            visited += 1;
+
+            let file_name_os = entry.file_name();
+            let name_bytes = file_name_os.as_bytes();
+            if name_bytes == b".git" {
                 continue;
             }
-            if !rule.include_hidden && name.starts_with('.') {
+            if !rule.include_hidden && name_bytes.starts_with(b".") {
                 continue;
             }
 
@@ -202,15 +285,24 @@ pub fn run_smart_search(rule: &SmartSearch, limit: usize) -> Vec<FileEntry> {
             }
 
             let path = entry.path();
+            if crate::fs_ops::is_gvfs_path(&path) || is_pseudo_fs_path(&path) {
+                continue;
+            }
+
             if ft.is_dir() {
-                stack.push(path);
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && seen_dir_inodes.insert((meta.dev(), meta.ino()))
+                {
+                    stack.push(path);
+                }
                 continue;
             }
             if !ft.is_file() {
                 continue;
             }
 
-            if !trimmed_pattern.is_empty() && !matches_name_pattern(trimmed_pattern, &name) {
+            let name = file_name_os.to_string_lossy().into_owned();
+            if !pattern.is_empty() && !matches_name_pattern(pattern, &name) {
                 continue;
             }
 
@@ -247,22 +339,37 @@ pub fn run_smart_search(rule: &SmartSearch, limit: usize) -> Vec<FileEntry> {
                 }
             }
 
-            results.push(FileEntry {
-                path,
-                name,
-                is_dir: false,
-                is_symlink: false,
-                size,
-                modified,
-                mode: meta.permissions().mode(),
-            });
+            let name_lower = name.to_lowercase();
+            let candidate = TopKEntry {
+                entry: FileEntry {
+                    path,
+                    name,
+                    is_dir: false,
+                    is_symlink: false,
+                    size,
+                    modified,
+                    mode: meta.permissions().mode(),
+                },
+                name_lower,
+            };
+
+            if top_k.len() < limit {
+                top_k.push(candidate);
+            } else if let Some(worst) = top_k.peek()
+                && candidate < *worst
+            {
+                top_k.pop();
+                top_k.push(candidate);
+            }
         }
     }
 
+    let mut results: Vec<FileEntry> = top_k.into_iter().map(|h| h.entry).collect();
     results.sort_by(|a, b| {
         b.modified
             .cmp(&a.modified)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.path.cmp(&b.path))
     });
     results
 }
@@ -290,6 +397,69 @@ fn sanitize_id(id: &str, idx: usize) -> String {
     } else {
         cleaned
     }
+}
+
+fn escape_ini_os_str(s: &OsStr) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        match std::str::from_utf8(&bytes[idx..]) {
+            Ok(valid) => {
+                out.push_str(&escape_ini(valid));
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    let valid = std::str::from_utf8(&bytes[idx..idx + valid_len]).unwrap();
+                    out.push_str(&escape_ini(valid));
+                    idx += valid_len;
+                }
+                let bad_len = err.error_len().unwrap_or(bytes.len() - idx);
+                for &b in &bytes[idx..idx + bad_len] {
+                    out.push_str(&format!("\\x{b:02x}"));
+                }
+                idx += bad_len;
+            }
+        }
+    }
+    out
+}
+
+fn unescape_ini_os_str(s: &str) -> OsString {
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push(b'\n'),
+                Some('r') => out.push(b'\r'),
+                Some('\\') => out.push(b'\\'),
+                Some('x') => {
+                    let mut look = chars.clone();
+                    if let (Some(h1), Some(h2)) = (look.next(), look.next())
+                        && let (Some(d1), Some(d2)) = (h1.to_digit(16), h2.to_digit(16))
+                    {
+                        out.push(((d1 << 4) | d2) as u8);
+                        chars = look;
+                    } else {
+                        out.extend_from_slice(b"\\x");
+                    }
+                }
+                Some(other) => {
+                    out.push(b'\\');
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                }
+                None => out.push(b'\\'),
+            }
+        } else {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    OsString::from_vec(out)
 }
 
 fn escape_ini(s: &str) -> String {
@@ -441,6 +611,104 @@ mod tests {
             store.save_to(&file).expect("retry should succeed");
             assert!(file.exists());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_k_heap_returns_newest_by_mtime_regardless_of_dfs_order() {
+        let dir = unique_temp_dir("topk");
+        let sub_a = dir.join("a_dir");
+        let sub_z = dir.join("z_dir");
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_z).unwrap();
+
+        let set_mtime = |path: &Path, secs: i64| {
+            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let times = [
+                libc::timespec {
+                    tv_sec: secs,
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: secs,
+                    tv_nsec: 0,
+                },
+            ];
+            let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+            assert_eq!(rc, 0, "utimensat failed for {}", path.display());
+        };
+
+        let f_old1 = dir.join("old1.txt");
+        let f_old2 = sub_a.join("old2.txt");
+        let f_mid = sub_a.join("mid.txt");
+        let f_new1 = sub_z.join("newest_1.txt");
+        let f_new2 = dir.join("newest_2.txt");
+
+        for f in [&f_old1, &f_old2, &f_mid, &f_new1, &f_new2] {
+            fs::write(f, b"data").unwrap();
+        }
+        set_mtime(&f_old1, 1_700_000_100);
+        set_mtime(&f_old2, 1_700_000_200);
+        set_mtime(&f_mid, 1_700_000_300);
+        set_mtime(&f_new2, 1_700_000_400);
+        set_mtime(&f_new1, 1_700_000_500);
+
+        let rule = SmartSearch {
+            id: "recent".into(),
+            name: "Recent".into(),
+            root: dir.clone(),
+            name_pattern: String::new(),
+            extensions: vec!["txt".into()],
+            min_size_bytes: None,
+            max_age_days: None,
+            include_hidden: false,
+        };
+
+        let top2 = run_smart_search(&rule, 2);
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].name, "newest_1.txt");
+        assert_eq!(top2[1].name, "newest_2.txt");
+
+        // Cancellable variant stops immediately when cancelled.
+        let cancelled = run_smart_search_with_cancel(&rule, 10, &AtomicBool::new(true));
+        assert!(cancelled.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ini_roundtrip_preserves_spaces_escapes_extensions_and_non_utf8_root() {
+        let dir = unique_temp_dir("ini-spaces");
+        let ini_path = dir.join("smart_searches.ini");
+
+        let mut store = SmartSearchStore::default();
+        let rule_spaces = SmartSearch {
+            id: "spaced".into(),
+            name: " Spaced Rule ".into(),
+            root: PathBuf::from("/tmp/ dir with spaces "),
+            name_pattern: " report ".into(),
+            extensions: vec!["txt".into(), "log".into()],
+            min_size_bytes: None,
+            max_age_days: None,
+            include_hidden: false,
+        };
+        let rule_non_utf8 = SmartSearch {
+            id: "rawbytes".into(),
+            name: "Raw Bytes".into(),
+            root: PathBuf::from(OsStr::from_bytes(b"/tmp/raw_\xff_\xfe_dir\\x41")),
+            name_pattern: "a\\nb".into(),
+            extensions: vec!["rs".into()],
+            min_size_bytes: Some(128),
+            max_age_days: None,
+            include_hidden: true,
+        };
+        store.add(rule_spaces.clone());
+        store.add(rule_non_utf8.clone());
+
+        store.save_to(&ini_path).unwrap();
+        let loaded = SmartSearchStore::load_from(&ini_path);
+        assert_eq!(loaded.items, vec![rule_spaces, rule_non_utf8]);
 
         let _ = fs::remove_dir_all(&dir);
     }

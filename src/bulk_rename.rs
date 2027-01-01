@@ -3,6 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Local};
 use regex::RegexBuilder;
 
 use crate::fs_ops;
@@ -80,6 +81,10 @@ pub struct BulkRenameConfig {
     pub num_pad: usize,
     pub num_sep: String,
     pub include_extension: bool,
+    /// When `true` and `pattern` is non-empty, applies KRename-style token expansion
+    /// (`[N]`, `[N1-5]`, `[E]`, `[C]`, `[C:03]`, `[D]`, `[P]`).
+    pub use_pattern: bool,
+    pub pattern: String,
 }
 
 impl Default for BulkRenameConfig {
@@ -98,8 +103,23 @@ impl Default for BulkRenameConfig {
             num_pad: 3,
             num_sep: "_".to_owned(),
             include_extension: false,
+            use_pattern: false,
+            pattern: String::new(),
         }
     }
+}
+
+/// Clickable token reference list for KRename-style pattern mode UI.
+pub fn available_pattern_tokens() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("[N]", "Original name (stem)"),
+        ("[N1-5]", "Characters 1–5 of name"),
+        ("[E]", "File extension"),
+        ("[C]", "Counter"),
+        ("[C:03]", "Zero-padded counter (3 digits)"),
+        ("[D]", "Modified date (YYYY-MM-DD)"),
+        ("[P]", "Parent folder name"),
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -122,12 +142,121 @@ fn split_name_ext(name: &str, is_dir: bool) -> (&str, &str) {
     if is_dir {
         return (name, "");
     }
+    // Preserve compound archive extensions (matching fs_ops::split_stem_and_ext).
+    const COMPOUND_EXTS: &[&str] = &[".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tar.lz4"];
+    for compound in COMPOUND_EXTS {
+        if name.len() > compound.len() {
+            let split_at = name.len() - compound.len();
+            if name.is_char_boundary(split_at) {
+                let (stem, tail) = name.split_at(split_at);
+                if !stem.is_empty() && tail.eq_ignore_ascii_case(compound) {
+                    return (stem, tail);
+                }
+            }
+        }
+    }
     if let Some(dot) = name.rfind('.')
         && dot > 0
     {
         return (&name[..dot], &name[dot..]);
     }
     (name, "")
+}
+
+/// Expands KRename-style tokens (`[N]`, `[N1-5]`, `[E]`, `[C]`, `[C:03]`, `[D]`, `[P]`).
+/// Returns `(expanded_string, pattern_referenced_ext)`.
+fn expand_pattern_tokens(
+    pattern: &str,
+    stem: &str,
+    ext_no_dot: &str,
+    parent_name: &str,
+    date_str: &str,
+    seq_val: usize,
+    default_pad: usize,
+) -> (String, bool) {
+    let mut out = String::with_capacity(pattern.len() + stem.len());
+    let mut used_ext = false;
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(rel_close) = pattern[i + 1..].find(']')
+        {
+            let token = &pattern[i + 1..i + 1 + rel_close];
+            if let Some((expanded, is_ext)) =
+                eval_single_token(token, stem, ext_no_dot, parent_name, date_str, seq_val, default_pad)
+            {
+                out.push_str(&expanded);
+                if is_ext {
+                    used_ext = true;
+                }
+                i += rel_close + 2;
+                continue;
+            }
+        }
+        let ch = pattern[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, used_ext)
+}
+
+fn eval_single_token(
+    token: &str,
+    stem: &str,
+    ext_no_dot: &str,
+    parent_name: &str,
+    date_str: &str,
+    seq_val: usize,
+    default_pad: usize,
+) -> Option<(String, bool)> {
+    if token == "N" {
+        return Some((stem.to_owned(), false));
+    }
+    if token == "E" {
+        return Some((ext_no_dot.to_owned(), true));
+    }
+    if token == "D" {
+        return Some((date_str.to_owned(), false));
+    }
+    if token == "P" {
+        return Some((parent_name.to_owned(), false));
+    }
+    if token == "C" {
+        let width = default_pad.clamp(1, 8);
+        return Some((format!("{seq_val:0width$}"), false));
+    }
+    if let Some(spec) = token.strip_prefix("C:") {
+        let spec = spec.trim();
+        let width = if spec.starts_with('0') || spec.chars().all(|c| c.is_ascii_digit()) {
+            spec.parse::<usize>().ok()?.clamp(1, 12)
+        } else {
+            return None;
+        };
+        return Some((format!("{seq_val:0width$}"), false));
+    }
+    if let Some(range) = token.strip_prefix('N')
+        && let Some((start_s, end_s)) = range.split_once('-')
+    {
+        let chars: Vec<char> = stem.chars().collect();
+        let start_1 = if start_s.is_empty() {
+            1usize
+        } else {
+            start_s.parse::<usize>().ok()?
+        };
+        let end_1 = if end_s.is_empty() {
+            chars.len()
+        } else {
+            end_s.parse::<usize>().ok()?
+        };
+        if start_1 == 0 || end_1 < start_1 || start_1 > chars.len() {
+            return Some((String::new(), false));
+        }
+        let slice: String = chars[start_1 - 1..end_1.min(chars.len())].iter().collect();
+        return Some((slice, false));
+    }
+    None
 }
 
 fn apply_case(input: &str, mode: CaseTransform) -> String {
@@ -241,7 +370,8 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         // Use symlink_metadata so a symlink pointing to a directory is NOT treated as a directory.
-        let is_dir = fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
+        let sym_meta = fs::symlink_metadata(src).ok();
+        let is_dir = sym_meta.as_ref().is_some_and(|m| m.is_dir());
 
         let (base_part, ext_part) = if cfg.include_extension {
             (old_name.as_str(), "")
@@ -249,7 +379,37 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
             split_name_ext(&old_name, is_dir)
         };
 
-        let mut stem = base_part.to_owned();
+        let seq_val = cfg
+            .num_start
+            .saturating_add(idx.saturating_mul(cfg.num_step.max(1)));
+        let mut pattern_used_ext = false;
+
+        let mut stem = if cfg.use_pattern && !cfg.pattern.is_empty() {
+            let ext_no_dot = ext_part.strip_prefix('.').unwrap_or(ext_part);
+            let parent_name = src
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let date_str = sym_meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
+            let (expanded, used_ext) = expand_pattern_tokens(
+                &cfg.pattern,
+                base_part,
+                ext_no_dot,
+                &parent_name,
+                &date_str,
+                seq_val,
+                cfg.num_pad,
+            );
+            pattern_used_ext = used_ext;
+            expanded
+        } else {
+            base_part.to_owned()
+        };
 
         // 1. Find & replace
         if !cfg.find.is_empty() {
@@ -267,22 +427,27 @@ pub fn compute_plan(targets: &[PathBuf], cfg: &BulkRenameConfig) -> BulkRenamePl
         // 2. Case transform
         stem = apply_case(&stem, cfg.case_transform);
 
-        // 3. Sequential numbering
-        let seq_val = cfg.num_start.saturating_add(idx.saturating_mul(cfg.num_step.max(1)));
-        let num_str = format!("{:0width$}", seq_val, width = cfg.num_pad.clamp(1, 8));
-        stem = match cfg.numbering {
-            NumberingMode::Off => stem,
-            NumberingMode::Prefix => format!("{num_str}{}{stem}", cfg.num_sep),
-            NumberingMode::Suffix => format!("{stem}{}{num_str}", cfg.num_sep),
-            NumberingMode::ReplaceStem => num_str,
-        };
+        // 3. Sequential numbering (when not in pattern mode, or if user explicitly enabled both)
+        if !(cfg.use_pattern && !cfg.pattern.is_empty()) {
+            let num_str = format!("{:0width$}", seq_val, width = cfg.num_pad.clamp(1, 8));
+            stem = match cfg.numbering {
+                NumberingMode::Off => stem,
+                NumberingMode::Prefix => format!("{num_str}{}{stem}", cfg.num_sep),
+                NumberingMode::Suffix => format!("{stem}{}{num_str}", cfg.num_sep),
+                NumberingMode::ReplaceStem => num_str,
+            };
+        }
 
         // 4. Prefix / Suffix
         if !cfg.prefix.is_empty() || !cfg.suffix.is_empty() {
             stem = format!("{}{stem}{}", cfg.prefix, cfg.suffix);
         }
 
-        let new_name = format!("{stem}{ext_part}");
+        let new_name = if pattern_used_ext {
+            stem
+        } else {
+            format!("{stem}{ext_part}")
+        };
         let changed = new_name != old_name;
 
         let mut conflict = None;
@@ -785,5 +950,57 @@ mod tests {
         assert!(long_plan.rows[0].conflict.as_deref().unwrap().contains("255"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn krename_pattern_tokens_and_compound_extensions() {
+        // Compound extensions preserved cleanly
+        assert_eq!(split_name_ext("backup.tar.gz", false), ("backup", ".tar.gz"));
+        assert_eq!(split_name_ext("pkg.tar.zst", false), ("pkg", ".tar.zst"));
+        assert_eq!(split_name_ext("src.TAR.XZ", false), ("src", ".TAR.XZ"));
+        assert_eq!(split_name_ext("old.tar.bz2", false), ("old", ".tar.bz2"));
+        assert_eq!(split_name_ext(".bashrc", false), (".bashrc", ""));
+        assert_eq!(split_name_ext("my.tar.gz", true), ("my.tar.gz", ""));
+
+        let root = temp_dir("tokens");
+        let parent = root.join("Vacation2026");
+        fs::create_dir_all(&parent).unwrap();
+        let f1 = parent.join("sunrise_photo.tar.gz");
+        let f2 = parent.join("sunset_beach.jpg");
+        fs::write(&f1, "a").unwrap();
+        fs::write(&f2, "b").unwrap();
+
+        // 1. Implicit extension preservation with [P], [N1-6], [C:03]
+        let cfg = BulkRenameConfig {
+            use_pattern: true,
+            pattern: "[P]_[N1-6]_[C:03]".to_owned(),
+            num_start: 5,
+            num_step: 2,
+            ..Default::default()
+        };
+        let plan = compute_plan(&[f1.clone(), f2.clone()], &cfg);
+        assert!(!plan.has_conflicts);
+        assert_eq!(plan.rows[0].new_name, "Vacation2026_sunris_005.tar.gz");
+        assert_eq!(plan.rows[1].new_name, "Vacation2026_sunset_007.jpg");
+
+        // 2. Explicit [E] + [D] + [C] does not double extension
+        let cfg_ext = BulkRenameConfig {
+            use_pattern: true,
+            pattern: "[D]_[N]_[C].[E]".to_owned(),
+            num_start: 1,
+            num_pad: 2,
+            ..Default::default()
+        };
+        let plan2 = compute_plan(&[f1.clone(), f2.clone()], &cfg_ext);
+        assert!(!plan2.has_conflicts);
+        assert!(plan2.rows[0].new_name.ends_with("_sunrise_photo_01.tar.gz"));
+        assert!(plan2.rows[1].new_name.ends_with("_sunset_beach_02.jpg"));
+        // Date prefix YYYY-MM-DD
+        assert_eq!(plan2.rows[0].new_name.as_bytes()[4], b'-');
+        assert_eq!(plan2.rows[0].new_name.as_bytes()[7], b'-');
+
+        assert!(!available_pattern_tokens().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

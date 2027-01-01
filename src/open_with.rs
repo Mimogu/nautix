@@ -1,10 +1,23 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::custom_actions::{
+    expand_shell_template, format_many_var_refs_for_ctx, format_var_ref_for_ctx,
+};
+#[cfg(test)]
+use crate::custom_actions::{format_literal_for_ctx, format_many_literals_for_ctx, shell_quote};
 
 const MAX_DESKTOP_SCAN_DEPTH: usize = 8;
+const OPEN_WITH_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+const SET_DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_GIO_STDOUT_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopApp {
@@ -16,6 +29,7 @@ pub struct DesktopApp {
     pub mime_types: Vec<String>,
     pub is_default: bool,
     pub is_recommended: bool,
+    pub terminal: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -25,14 +39,16 @@ struct GioMimeInfo {
     registered: Vec<String>,
 }
 
-/// Detect the MIME type of `path` using `gio info -a standard::content-type`,
-/// falling back to a comprehensive extension table if `gio` is unavailable or fails.
+/// Detect the MIME type of `path` using `gio info -a standard::content-type` (bounded timeout),
+/// falling back to a comprehensive extension table if `gio` is unavailable, times out, or fails.
 pub fn detect_mime_type(path: &Path) -> String {
     if path.is_dir() {
         return "inode/directory".to_string();
     }
 
-    if let Some(mime) = query_gio_content_type(path) {
+    if !crate::fs_ops::is_gvfs_path(path)
+        && let Some(mime) = query_gio_content_type(path)
+    {
         return mime;
     }
 
@@ -40,19 +56,18 @@ pub fn detect_mime_type(path: &Path) -> String {
 }
 
 fn query_gio_content_type(path: &Path) -> Option<String> {
-    let output = Command::new("gio")
-        .env("LC_ALL", "C")
+    query_gio_content_type_with(Path::new("gio"), path, OPEN_WITH_CMD_TIMEOUT)
+}
+
+fn query_gio_content_type_with(gio_bin: &Path, path: &Path, timeout: Duration) -> Option<String> {
+    let mut cmd = Command::new(gio_bin);
+    cmd.env("LC_ALL", "C")
         .args(["info", "-a", "standard::content-type", "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+        .arg(path);
 
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout_bytes =
+        crate::fs_ops::run_command_output_with_timeout(&mut cmd, timeout, MAX_GIO_STDOUT_BYTES)?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     parse_gio_info_content_type(&stdout)
 }
 
@@ -160,7 +175,7 @@ pub fn detect_mime_type_from_extension(path: &Path) -> String {
         "sh" | "bash" | "zsh" | "fish" => "application/x-shellscript",
         "sql" => "application/sql",
         "lua" => "text/x-lua",
-        "rb" => "application/x-ruby",
+        "rb" => "text/x-ruby",
         "php" => "application/x-php",
 
         _ => "application/octet-stream",
@@ -193,19 +208,70 @@ pub fn current_default_app(mime: &str) -> Option<String> {
         return Some(id);
     }
 
-    let output = Command::new("xdg-mime")
-        .env("LC_ALL", "C")
-        .args(["query", "default", mime])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("xdg-mime");
+    cmd.env("LC_ALL", "C").args(["query", "default", mime]);
+    let stdout = crate::fs_ops::run_command_output_with_timeout(
+        &mut cmd,
+        OPEN_WITH_CMD_TIMEOUT,
+        MAX_GIO_STDOUT_BYTES,
+    )?;
 
-    if !output.status.success() {
-        return None;
-    }
-
-    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let id = String::from_utf8_lossy(&stdout).trim().to_string();
     if id.is_empty() { None } else { Some(id) }
+}
+
+/// Run a short control command (`gio mime` / `xdg-mime default`) with a strict process-group
+/// timeout so a stalled D-Bus or filesystem call never freezes the UI thread.
+fn run_status_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("{e}"))?;
+
+    let pid = child.id() as libc::pid_t;
+    let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 5u64;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "exited with status {}",
+                        status
+                            .code()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "signal".to_owned())
+                    ))
+                };
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    if pid > 0 {
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("command timed out".to_owned());
+                }
+                let rem = deadline.saturating_duration_since(now);
+                thread::sleep(Duration::from_millis(sleep_ms).min(rem));
+                sleep_ms = (sleep_ms + 5).min(25);
+            }
+            Err(e) => return Err(format!("{e}")),
+        }
+    }
 }
 
 /// Persist the default application for `mime` via `gio mime`, with `xdg-mime default` fallback.
@@ -219,34 +285,18 @@ pub fn set_default_app(mime: &str, desktop_id: &str) -> Result<(), String> {
         return Err("Desktop application ID is empty or invalid".to_string());
     }
 
-    let gio_res = Command::new("gio")
-        .env("LC_ALL", "C")
-        .args(["mime", "--", mime, desktop_id])
-        .stdin(Stdio::null())
-        .output();
-
-    match gio_res {
-        Ok(out) if out.status.success() => return Ok(()),
-        _ => {}
+    let mut gio_cmd = Command::new("gio");
+    gio_cmd.env("LC_ALL", "C").args(["mime", "--", mime, desktop_id]);
+    if run_status_cmd_with_timeout(&mut gio_cmd, SET_DEFAULT_CMD_TIMEOUT).is_ok() {
+        return Ok(());
     }
 
-    let xdg_res = Command::new("xdg-mime")
+    let mut xdg_cmd = Command::new("xdg-mime");
+    xdg_cmd
         .env("LC_ALL", "C")
-        .args(["default", desktop_id, mime])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to run gio/xdg-mime: {e}"))?;
-
-    if xdg_res.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&xdg_res.stderr).trim().to_string();
-        Err(if stderr.is_empty() {
-            format!("Failed to set default app {desktop_id} for {mime}")
-        } else {
-            format!("Failed to set default app: {stderr}")
-        })
-    }
+        .args(["default", desktop_id, mime]);
+    run_status_cmd_with_timeout(&mut xdg_cmd, SET_DEFAULT_CMD_TIMEOUT)
+        .map_err(|e| format!("Failed to set default app {desktop_id} for {mime}: {e}"))
 }
 
 /// Discover installed desktop applications for `mime`.
@@ -262,13 +312,43 @@ pub fn discover_apps_for_mime(mime: &str) -> Vec<DesktopApp> {
 
 fn application_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        dirs.push(home.join(".local/share/applications"));
-        dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    // Respect XDG_DATA_HOME (default ~/.local/share).
+    if let Some(xdg_home) = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        push_unique(xdg_home.join("applications"));
+    } else if let Some(home) = dirs::home_dir() {
+        push_unique(home.join(".local/share/applications"));
     }
-    dirs.push(PathBuf::from("/usr/local/share/applications"));
-    dirs.push(PathBuf::from("/usr/share/applications"));
-    dirs.push(PathBuf::from(
+
+    if let Some(home) = dirs::home_dir() {
+        push_unique(home.join(".local/share/flatpak/exports/share/applications"));
+    }
+
+    // Respect XDG_DATA_DIRS (default /usr/local/share:/usr/share).
+    let xdg_data_dirs = std::env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty());
+    let mut added_from_env = false;
+    if let Some(raw_dirs) = xdg_data_dirs {
+        for base in std::env::split_paths(&raw_dirs) {
+            if base.is_absolute() {
+                push_unique(base.join("applications"));
+                added_from_env = true;
+            }
+        }
+    }
+    if !added_from_env {
+        push_unique(PathBuf::from("/usr/local/share/applications"));
+        push_unique(PathBuf::from("/usr/share/applications"));
+    }
+    push_unique(PathBuf::from(
         "/var/lib/flatpak/exports/share/applications",
     ));
     dirs
@@ -354,15 +434,42 @@ fn desktop_id_from_path(root: &Path, path: &Path) -> Option<String> {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+fn try_exec_available(try_exec: &str) -> bool {
+    let trimmed = try_exec.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let p = Path::new(trimmed);
+    if p.components().count() > 1 || p.is_absolute() {
+        return is_executable_file(p);
+    }
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            if is_executable_file(&dir.join(trimmed)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn parse_desktop_entry(content: &str, desktop_id: &str, desktop_path: &Path) -> Option<DesktopApp> {
     let mut in_desktop_entry = false;
     let mut entry_type: Option<String> = None;
     let mut name: Option<String> = None;
     let mut generic_name = String::new();
     let mut exec: Option<String> = None;
+    let mut try_exec: Option<String> = None;
     let mut mime_types = Vec::new();
     let mut no_display = false;
     let mut hidden = false;
+    let mut terminal = false;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -394,8 +501,10 @@ fn parse_desktop_entry(content: &str, desktop_id: &str, desktop_path: &Path) -> 
             "Name" => name = Some(value.to_string()),
             "GenericName" => generic_name = value.to_string(),
             "Exec" => exec = Some(value.to_string()),
+            "TryExec" => try_exec = Some(value.to_string()),
             "NoDisplay" => no_display = value.eq_ignore_ascii_case("true"),
             "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
+            "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
             "MimeType" => {
                 mime_types = value
                     .split(';')
@@ -418,6 +527,12 @@ fn parse_desktop_entry(content: &str, desktop_id: &str, desktop_path: &Path) -> 
         return None;
     }
 
+    if let Some(ref te) = try_exec
+        && !try_exec_available(te)
+    {
+        return None;
+    }
+
     let name = name.filter(|s| !s.is_empty())?;
     let exec = exec.filter(|s| !s.is_empty())?;
 
@@ -430,6 +545,7 @@ fn parse_desktop_entry(content: &str, desktop_id: &str, desktop_path: &Path) -> 
         mime_types,
         is_default: false,
         is_recommended: false,
+        terminal,
     })
 }
 
@@ -439,20 +555,17 @@ fn query_gio_mime(mime: &str) -> GioMimeInfo {
         return GioMimeInfo::default();
     }
 
-    let Ok(output) = Command::new("gio")
-        .env("LC_ALL", "C")
-        .args(["mime", "--", mime])
-        .stdin(Stdio::null())
-        .output()
-    else {
+    let mut cmd = Command::new("gio");
+    cmd.env("LC_ALL", "C").args(["mime", "--", mime]);
+    let Some(stdout_bytes) = crate::fs_ops::run_command_output_with_timeout(
+        &mut cmd,
+        OPEN_WITH_CMD_TIMEOUT,
+        MAX_GIO_STDOUT_BYTES,
+    ) else {
         return GioMimeInfo::default();
     };
 
-    if !output.status.success() {
-        return GioMimeInfo::default();
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     parse_gio_mime_output(&stdout)
 }
 
@@ -549,12 +662,63 @@ fn classify_and_sort_apps(apps: &mut [DesktopApp], mime: &str, gio_info: &GioMim
     });
 }
 
+fn find_terminal_wrapper() -> Option<(&'static str, &'static [&'static str])> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("x-terminal-emulator", &["-e"]),
+        ("kitty", &["--"]),
+        ("alacritty", &["-e"]),
+        ("wezterm", &["start", "--"]),
+        ("foot", &["--"]),
+        ("konsole", &["-e"]),
+        ("gnome-terminal", &["--"]),
+        ("xfce4-terminal", &["-x"]),
+        ("xterm", &["-e"]),
+    ];
+    for &(bin, flags) in candidates {
+        if try_exec_available(bin) {
+            return Some((bin, flags));
+        }
+    }
+    None
+}
+
+fn spawn_exec_fallback(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), String> {
+    let args = build_exec_fallback_os_args(app, paths)?;
+    let (program, rest) = args
+        .split_first()
+        .ok_or_else(|| format!("Empty Exec command for {}", app.name))?;
+
+    let mut fallback = if app.terminal
+        && let Some((term_bin, term_flags)) = find_terminal_wrapper()
+    {
+        let mut c = Command::new(term_bin);
+        c.args(term_flags).arg(program).args(rest);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.args(rest);
+        c
+    };
+
+    if let Some(cwd) = first_target_parent_dir(paths) {
+        fallback.current_dir(cwd);
+    }
+
+    fallback
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::fs_ops::spawn_detached(&mut fallback)
+        .map_err(|e| format!("Failed to launch {}: {e}", app.name))?;
+
+    Ok(())
+}
+
 /// Launch `paths` with `app`, preferring `gio launch <desktop_path> <paths...>`
 /// (which natively handles Flatpak `--file-forwarding @@u %U @@` and paths with spaces),
-/// falling back to direct `Exec=` tokenization if `gio` cannot be spawned.
+/// falling back to direct `Exec=` tokenization if `gio` cannot be spawned OR exits non-zero.
 ///
-/// Always launches detached via `fs_ops::spawn_detached` so external apps or slow
-/// D-Bus activations never block the UI thread or accumulate zombies.
+/// Always returns immediately without blocking the UI thread.
 pub fn launch_with_desktop_app(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), String> {
     launch_with_desktop_app_using(Path::new("gio"), app, paths)
 }
@@ -573,40 +737,51 @@ fn launch_with_desktop_app_using(
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        if crate::fs_ops::spawn_detached(&mut cmd).is_ok() {
+        if let Some(cwd) = first_target_parent_dir(paths) {
+            cmd.current_dir(cwd);
+        }
+
+        if let Ok(mut child) = cmd.spawn() {
+            // Monitor `gio launch` off-thread: reap it cleanly and automatically fall back
+            // to `Exec=` if `gio launch` exits non-zero.
+            let app_clone = app.clone();
+            let paths_clone = paths.to_vec();
+            let _ = thread::Builder::new()
+                .name("rust-fm-gio-launch".to_owned())
+                .spawn(move || {
+                    if let Ok(status) = child.wait()
+                        && !status.success()
+                    {
+                        let _ = spawn_exec_fallback(&app_clone, &paths_clone);
+                    }
+                });
             return Ok(());
         }
     }
 
-    let args = build_exec_fallback_args(app, paths)?;
-    let (program, rest) = args
-        .split_first()
-        .ok_or_else(|| format!("Empty Exec command for {}", app.name))?;
-
-    let mut fallback = Command::new(program);
-    fallback
-        .args(rest)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::fs_ops::spawn_detached(&mut fallback)
-        .map_err(|e| format!("Failed to launch {}: {e}", app.name))?;
-
-    Ok(())
+    spawn_exec_fallback(app, paths)
 }
 
-fn build_exec_fallback_args(app: &DesktopApp, paths: &[PathBuf]) -> Result<Vec<String>, String> {
+fn build_exec_fallback_os_args(
+    app: &DesktopApp,
+    paths: &[PathBuf],
+) -> Result<Vec<OsString>, String> {
     let tokens = tokenize_desktop_exec(&app.exec);
     if tokens.is_empty() {
         return Err(format!("Invalid Exec line for {}", app.name));
     }
 
-    let mut out = Vec::new();
+    let has_file_forwarding = tokens.iter().any(|t| t == "--file-forwarding");
+    let mut out: Vec<OsString> = Vec::new();
     let mut consumed_paths = false;
 
     for token in tokens {
-        // Strip Flatpak file-forwarding delimiters on fallback.
+        // Preserve Flatpak `--file-forwarding` `@@`/`@@u` delimiters when forwarding paths;
+        // drop them only when `--file-forwarding` is absent or there are no paths to forward.
         if token == "@@" || token == "@@u" {
+            if has_file_forwarding && !paths.is_empty() {
+                out.push(OsString::from(token));
+            }
             continue;
         }
 
@@ -614,34 +789,35 @@ fn build_exec_fallback_args(app: &DesktopApp, paths: &[PathBuf]) -> Result<Vec<S
             "%f" => {
                 consumed_paths = true;
                 if let Some(first) = paths.first() {
-                    out.push(first.to_string_lossy().into_owned());
+                    out.push(first.as_os_str().to_os_string());
                 }
             }
             "%F" => {
                 consumed_paths = true;
                 for p in paths {
-                    out.push(p.to_string_lossy().into_owned());
+                    out.push(p.as_os_str().to_os_string());
                 }
             }
             "%u" => {
                 consumed_paths = true;
                 if let Some(first) = paths.first() {
-                    out.push(path_to_file_uri(first));
+                    out.push(OsString::from(path_to_file_uri(first)));
                 }
             }
             "%U" => {
                 consumed_paths = true;
                 for p in paths {
-                    out.push(path_to_file_uri(p));
+                    out.push(OsString::from(path_to_file_uri(p)));
                 }
             }
-            "%c" => out.push(app.name.clone()),
-            "%k" => out.push(app.desktop_path.to_string_lossy().into_owned()),
+            "%c" => out.push(OsString::from(&app.name)),
+            "%k" => out.push(app.desktop_path.as_os_str().to_os_string()),
             "%i" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
             _ => {
-                let expanded = expand_inline_desktop_codes(&token, app, paths, &mut consumed_paths);
+                let expanded =
+                    expand_inline_desktop_codes(&token, app, paths, &mut consumed_paths);
                 if !expanded.is_empty() {
-                    out.push(expanded);
+                    out.push(OsString::from(expanded));
                 }
             }
         }
@@ -649,7 +825,7 @@ fn build_exec_fallback_args(app: &DesktopApp, paths: &[PathBuf]) -> Result<Vec<S
 
     if !consumed_paths {
         for p in paths {
-            out.push(p.to_string_lossy().into_owned());
+            out.push(p.as_os_str().to_os_string());
         }
     }
 
@@ -751,13 +927,14 @@ fn tokenize_desktop_exec(exec: &str) -> Vec<String> {
     tokens
 }
 
+/// Convert `path` to an RFC 8089 `file://` URI using raw OS bytes (preserving non-UTF-8 paths).
 fn path_to_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    let bytes = path.as_os_str().as_bytes();
     let mut encoded = String::from("file://");
-    for byte in raw.as_bytes() {
+    for &byte in bytes {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                encoded.push(*byte as char);
+                encoded.push(byte as char);
             }
             b => encoded.push_str(&format!("%{b:02X}")),
         }
@@ -765,156 +942,99 @@ fn path_to_file_uri(path: &Path) -> String {
     encoded
 }
 
-use crate::custom_actions::{shell_quote, shell_quote_inner};
-
-fn format_custom_placeholder(
-    code: char,
-    paths: &[PathBuf],
-    in_single: bool,
-    in_double: bool,
-) -> String {
-    let quote_one = |val: &str| -> String {
-        if in_single {
-            shell_quote_inner(val)
-        } else if in_double {
-            format!("\"{}\"", shell_quote(val))
-        } else {
-            shell_quote(val)
-        }
-    };
-    let quote_many = |vals: Vec<String>| -> String {
-        if in_single {
-            vals.iter()
-                .map(|v| shell_quote_inner(v))
-                .collect::<Vec<_>>()
-                .join("' '")
-        } else if in_double {
-            let joined = vals
-                .iter()
-                .map(|v| shell_quote(v))
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("\"{joined}\"")
-        } else {
-            vals.iter()
-                .map(|v| shell_quote(v))
-                .collect::<Vec<_>>()
-                .join(" ")
-        }
-    };
-
-    match code {
-        'f' => paths
-            .first()
-            .map(|p| quote_one(&p.to_string_lossy()))
-            .unwrap_or_default(),
-        'F' => quote_many(
-            paths
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect(),
-        ),
-        'u' => paths
-            .first()
-            .map(|p| quote_one(&path_to_file_uri(p)))
-            .unwrap_or_default(),
-        'U' => quote_many(paths.iter().map(|p| path_to_file_uri(p)).collect()),
-        _ => String::new(),
+fn first_target_parent_dir(paths: &[PathBuf]) -> Option<PathBuf> {
+    let first = paths.first()?;
+    if let Some(parent) = first.parent()
+        && !parent.as_os_str().is_empty()
+        && parent.is_dir()
+    {
+        return Some(parent.to_path_buf());
     }
+    if first.is_dir() {
+        return Some(first.clone());
+    }
+    None
 }
 
-fn expand_custom_command(cmd_template: &str, paths: &[PathBuf]) -> String {
-    let mut out = String::with_capacity(cmd_template.len() + 32);
-    let chars: Vec<char> = cmd_template.chars().collect();
-    let mut i = 0usize;
-    let mut used_placeholder = false;
-    let mut in_single = false;
-    let mut in_double = false;
+/// Build an injection-proof `sh -c` `Command` for `launch_with_custom_command`, passing paths
+/// and URIs via positional args (`"$@"`) and `OsString` environment variables rather than
+/// interpolating untrusted path bytes into the shell script.
+fn build_custom_sh_command(cmd_template: &str, paths: &[PathBuf]) -> Command {
+    let mut uri_vars = Vec::with_capacity(paths.len());
+    let mut envs: Vec<(String, OsString)> = Vec::new();
 
-    while i < chars.len() {
-        let ch = chars[i];
+    if let Some(first) = paths.first() {
+        envs.push(("_RUST_FM_F".to_owned(), first.as_os_str().to_os_string()));
+        envs.push((
+            "_RUST_FM_U".to_owned(),
+            OsString::from(path_to_file_uri(first)),
+        ));
+    }
 
-        if !in_single
-            && !in_double
-            && (ch == '"' || ch == '\'')
-            && i + 3 < chars.len()
-            && chars[i + 1] == '%'
-            && matches!(chars[i + 2], 'f' | 'F' | 'u' | 'U')
-            && chars[i + 3] == ch
-        {
-            used_placeholder = true;
-            out.push_str(&format_custom_placeholder(chars[i + 2], paths, false, false));
-            i += 4;
-            continue;
-        }
+    for (idx, p) in paths.iter().enumerate() {
+        let var = format!("_RUST_FM_U_{idx}");
+        uri_vars.push(var.clone());
+        envs.push((var, OsString::from(path_to_file_uri(p))));
+    }
 
-        if ch == '\\' && !in_single && i + 1 < chars.len() {
-            out.push(ch);
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-
-        if ch == '%' && i + 1 < chars.len() {
-            let next = chars[i + 1];
-            match next {
-                '%' => {
-                    out.push('%');
-                    i += 2;
-                    continue;
+    let has_first = !paths.is_empty();
+    let (mut script, used_placeholder) =
+        expand_shell_template(cmd_template, &['f', 'F', 'u', 'U'], |code, ctx| match code {
+            'f' => {
+                if has_first {
+                    format_var_ref_for_ctx("_RUST_FM_F", ctx)
+                } else {
+                    String::new()
                 }
-                'f' | 'F' | 'u' | 'U' => {
-                    used_placeholder = true;
-                    out.push_str(&format_custom_placeholder(next, paths, in_single, in_double));
-                    i += 2;
-                    continue;
-                }
-                _ => {}
             }
-        }
+            'F' => {
+                if has_first {
+                    format_many_var_refs_for_ctx(&[], true, ctx)
+                } else {
+                    String::new()
+                }
+            }
+            'u' => {
+                if has_first {
+                    format_var_ref_for_ctx("_RUST_FM_U", ctx)
+                } else {
+                    String::new()
+                }
+            }
+            'U' => format_many_var_refs_for_ctx(&uri_vars, false, ctx),
+            _ => String::new(),
+        });
 
-        out.push(ch);
-        i += 1;
+    if !used_placeholder && has_first {
+        script.push_str(" \"$@\"");
     }
 
-    if !used_placeholder && !paths.is_empty() {
-        for p in paths {
-            out.push(' ');
-            out.push_str(&shell_quote(&p.to_string_lossy()));
-        }
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(&script)
+        .arg("rust-fm-open-with")
+        .args(paths)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
     }
-
-    out
+    if let Some(cwd) = first_target_parent_dir(paths) {
+        cmd.current_dir(cwd);
+    }
+    cmd
 }
 
-/// Launch `paths` using a user-supplied command template (supporting `%f`/`%F` or appending paths).
+/// Launch `paths` using a user-supplied command template (supporting `%f`/`%F`/`%u`/`%U`
+/// or appending paths safely via positional arguments).
 pub fn launch_with_custom_command(cmd_template: &str, paths: &[PathBuf]) -> Result<(), String> {
     let trimmed = cmd_template.trim();
     if trimmed.is_empty() {
         return Err("Custom command cannot be empty".to_string());
     }
 
-    let expanded = expand_custom_command(trimmed, paths);
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(&expanded)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut cmd = build_custom_sh_command(trimmed, paths);
     crate::fs_ops::spawn_detached(&mut cmd)
         .map_err(|e| format!("Failed to launch custom command: {e}"))?;
 
@@ -924,6 +1044,50 @@ pub fn launch_with_custom_command(cmd_template: &str, paths: &[PathBuf]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    fn build_exec_fallback_args(app: &DesktopApp, paths: &[PathBuf]) -> Result<Vec<String>, String> {
+        let os_args = build_exec_fallback_os_args(app, paths)?;
+        Ok(os_args
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect())
+    }
+
+    fn expand_custom_command(cmd_template: &str, paths: &[PathBuf]) -> String {
+        let (mut out, used_placeholder) =
+            expand_shell_template(cmd_template, &['f', 'F', 'u', 'U'], |code, ctx| match code {
+                'f' => paths
+                    .first()
+                    .map(|p| format_literal_for_ctx(&p.to_string_lossy(), ctx))
+                    .unwrap_or_default(),
+                'F' => {
+                    let vals: Vec<String> = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    format_many_literals_for_ctx(&vals, ctx)
+                }
+                'u' => paths
+                    .first()
+                    .map(|p| format_literal_for_ctx(&path_to_file_uri(p), ctx))
+                    .unwrap_or_default(),
+                'U' => {
+                    let vals: Vec<String> = paths.iter().map(|p| path_to_file_uri(p)).collect();
+                    format_many_literals_for_ctx(&vals, ctx)
+                }
+                _ => String::new(),
+            });
+
+        if !used_placeholder && !paths.is_empty() {
+            for p in paths {
+                out.push(' ');
+                out.push_str(&shell_quote(&p.to_string_lossy()));
+            }
+        }
+
+        out
+    }
 
     #[test]
     fn mime_extension_fallback_covers_common_types() {
@@ -980,6 +1144,37 @@ attributes:
     }
 
     #[test]
+    fn query_gio_content_type_times_out_cleanly() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rust-fm-openwith-timeout-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let hung_gio = dir.join("hung-gio.sh");
+        fs::write(&hung_gio, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&hung_gio, fs::Permissions::from_mode(0o755)).unwrap();
+        let sample = dir.join("doc.txt");
+        fs::write(&sample, b"hi").unwrap();
+
+        let t0 = Instant::now();
+        let res = query_gio_content_type_with(&hung_gio, &sample, Duration::from_millis(120));
+        assert!(res.is_none());
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "hung gio must time out quickly, took {:?}",
+            t0.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn parse_gio_mime_handles_default_registered_and_recommended() {
         let sample = "\
 Default application for \u{201c}text/plain\u{201d}: geany.desktop
@@ -997,7 +1192,7 @@ Recommended applications:
     }
 
     #[test]
-    fn parse_desktop_entry_extracts_fields_and_stops_at_next_section() {
+    fn parse_desktop_entry_extracts_fields_respects_tryexec_and_terminal() {
         let content = "\
 [Desktop Entry]
 Type=Application
@@ -1006,6 +1201,7 @@ GenericName=Text Editor
 Exec=/usr/bin/code --new-window %F
 MimeType=text/plain;inode/directory;
 NoDisplay=false
+Terminal=true
 
 [Desktop Action new-empty-window]
 Name=New Empty Window
@@ -1023,12 +1219,50 @@ Exec=/usr/bin/code --new-window
         assert_eq!(app.generic_name, "Text Editor");
         assert_eq!(app.exec, "/usr/bin/code --new-window %F");
         assert_eq!(app.mime_types, vec!["text/plain", "inode/directory"]);
+        assert!(app.terminal);
+
+        // Missing TryExec must filter out the desktop entry.
+        let missing_try = "\
+[Desktop Entry]
+Type=Application
+Name=GhostApp
+TryExec=/definitely/missing/binary/rust_fm_nope
+Exec=/definitely/missing/binary/rust_fm_nope %f
+";
+        assert!(
+            parse_desktop_entry(
+                missing_try,
+                "ghost.desktop",
+                Path::new("/tmp/ghost.desktop")
+            )
+            .is_none()
+        );
+
+        // Present TryExec (e.g. `sh`) keeps the entry.
+        let present_try = "\
+[Desktop Entry]
+Type=Application
+Name=ShellApp
+TryExec=sh
+Exec=sh -c true
+";
+        assert!(
+            parse_desktop_entry(
+                present_try,
+                "shell.desktop",
+                Path::new("/tmp/shell.desktop")
+            )
+            .is_some()
+        );
     }
 
     #[test]
     fn parse_desktop_entry_skips_nodisplay_and_hidden() {
-        let nodisplay = "[Desktop Entry]\nType=Application\nName=Helper\nExec=helper %f\nNoDisplay=true\n";
-        assert!(parse_desktop_entry(nodisplay, "h.desktop", Path::new("/tmp/h.desktop")).is_none());
+        let nodisplay =
+            "[Desktop Entry]\nType=Application\nName=Helper\nExec=helper %f\nNoDisplay=true\n";
+        assert!(
+            parse_desktop_entry(nodisplay, "h.desktop", Path::new("/tmp/h.desktop")).is_none()
+        );
 
         let hidden = "[Desktop Entry]\nType=Application\nName=Hidden\nExec=hidden\nHidden=true\n";
         assert!(parse_desktop_entry(hidden, "x.desktop", Path::new("/tmp/x.desktop")).is_none());
@@ -1046,6 +1280,7 @@ Exec=/usr/bin/code --new-window
                 mime_types: vec![],
                 is_default: false,
                 is_recommended: false,
+                terminal: false,
             },
             DesktopApp {
                 desktop_id: "alpha.desktop".into(),
@@ -1056,6 +1291,7 @@ Exec=/usr/bin/code --new-window
                 mime_types: vec![],
                 is_default: false,
                 is_recommended: false,
+                terminal: false,
             },
             DesktopApp {
                 desktop_id: "rec.desktop".into(),
@@ -1066,6 +1302,7 @@ Exec=/usr/bin/code --new-window
                 mime_types: vec!["image/*".into()],
                 is_default: false,
                 is_recommended: false,
+                terminal: false,
             },
             DesktopApp {
                 desktop_id: "def.desktop".into(),
@@ -1076,6 +1313,7 @@ Exec=/usr/bin/code --new-window
                 mime_types: vec!["image/png".into()],
                 is_default: false,
                 is_recommended: false,
+                terminal: false,
             },
         ];
 
@@ -1098,17 +1336,21 @@ Exec=/usr/bin/code --new-window
     }
 
     #[test]
-    fn exec_fallback_handles_flatpak_and_spaces() {
+    fn exec_fallback_preserves_flatpak_file_forwarding_delimiters() {
         let app = DesktopApp {
             desktop_id: "org.videolan.VLC.desktop".into(),
             name: "VLC".into(),
             generic_name: "Media Player".into(),
-            exec: "/usr/bin/flatpak run --branch=stable --file-forwarding org.videolan.VLC @@u %U @@"
-                .into(),
-            desktop_path: PathBuf::from("/var/lib/flatpak/exports/share/applications/org.videolan.VLC.desktop"),
+            exec:
+                "/usr/bin/flatpak run --branch=stable --file-forwarding org.videolan.VLC @@u %U @@"
+                    .into(),
+            desktop_path: PathBuf::from(
+                "/var/lib/flatpak/exports/share/applications/org.videolan.VLC.desktop",
+            ),
             mime_types: vec!["video/mp4".into()],
             is_default: false,
             is_recommended: true,
+            terminal: false,
         };
 
         let args = build_exec_fallback_args(&app, &[PathBuf::from("/media/My USB/movie 1.mp4")])
@@ -1122,9 +1364,30 @@ Exec=/usr/bin/code --new-window
                 "--branch=stable",
                 "--file-forwarding",
                 "org.videolan.VLC",
+                "@@u",
                 "file:///media/My%20USB/movie%201.mp4",
+                "@@",
             ]
         );
+
+        // When no paths are passed, drop `@@u` / `@@`.
+        let empty_args = build_exec_fallback_args(&app, &[]).expect("should build empty args");
+        assert_eq!(
+            empty_args,
+            vec![
+                "/usr/bin/flatpak",
+                "run",
+                "--branch=stable",
+                "--file-forwarding",
+                "org.videolan.VLC",
+            ]
+        );
+    }
+
+    #[test]
+    fn path_to_file_uri_preserves_non_utf8_bytes() {
+        let raw_path = Path::new(OsStr::from_bytes(b"/tmp/raw\xffbyte.txt"));
+        assert_eq!(path_to_file_uri(raw_path), "file:///tmp/raw%FFbyte.txt");
     }
 
     #[test]
@@ -1157,7 +1420,9 @@ Exec=/usr/bin/code --new-window
     }
 
     #[test]
-    fn custom_command_quoted_placeholders_block_injection() {
+    fn custom_command_quoted_and_subshell_placeholders_block_injection_and_set_cwd() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         let paths = vec![PathBuf::from("/tmp/$(id).txt")];
         let expanded = expand_custom_command(r#"echo "%f" '%f' "%u" "%U""#, &paths);
         assert_eq!(
@@ -1165,12 +1430,47 @@ Exec=/usr/bin/code --new-window
             "echo '/tmp/$(id).txt' '/tmp/$(id).txt' 'file:///tmp/%24%28id%29.txt' 'file:///tmp/%24%28id%29.txt'"
         );
 
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg(expand_custom_command(r#"printf '%s' "%f""#, &paths))
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "/tmp/$(id).txt");
+        let cases: &[(&str, &str)] = &[
+            (r#"printf '%s' "%f""#, "/tmp/$(id).txt"),
+            (r#"printf '%s' "$(basename %f)""#, "$(id).txt"),
+            (r#"printf '%s' "$(basename "%f")""#, "$(id).txt"),
+            (r#"printf '%s' "${UNSET:-%f}""#, "/tmp/$(id).txt"),
+            ("printf '%s' \"`basename %f`\"", "$(id).txt"),
+        ];
+        for &(tpl, expected) in cases {
+            let mut cmd = build_custom_sh_command(tpl, &paths);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let out = cmd.output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                expected,
+                "custom command injection check failed for `{tpl}`"
+            );
+        }
+
+        // Verify `build_custom_sh_command` sets current_dir to first target's parent directory.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rust-fm-openwith-cwd-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("item.txt");
+        fs::write(&file, b"ok").unwrap();
+
+        let mut cwd_cmd = build_custom_sh_command("pwd", std::slice::from_ref(&file));
+        cwd_cmd.stdout(Stdio::piped());
+        let out = cwd_cmd.output().unwrap();
+        let canon = fs::canonicalize(&dir).unwrap_or(dir.clone());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            canon.to_string_lossy()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1202,9 +1502,8 @@ Exec=/usr/bin/code --new-window
     }
 
     #[test]
-    fn launch_with_desktop_app_is_non_blocking_and_falls_back_when_gio_missing() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    fn launch_with_desktop_app_is_non_blocking_and_falls_back_on_missing_or_failing_gio() {
+        use std::time::{SystemTime, UNIX_EPOCH};
 
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1223,13 +1522,13 @@ Exec=/usr/bin/code --new-window
         )
         .unwrap();
 
-        // Fake `gio` that takes 2s before exiting: launch must return immediately (non-blocking).
+        // Fake `gio` that takes 1s before exiting 0: launch must return immediately (non-blocking).
         let slow_gio = dir.join("fake-gio.sh");
         let gio_marker = dir.join("gio-called");
         fs::write(
             &slow_gio,
             format!(
-                "#!/bin/sh\necho \"$@\" > '{}'\nsleep 2\n",
+                "#!/bin/sh\necho \"$@\" > '{}'\nsleep 1\nexit 0\n",
                 gio_marker.display()
             ),
         )
@@ -1245,6 +1544,7 @@ Exec=/usr/bin/code --new-window
             mime_types: Vec::new(),
             is_default: false,
             is_recommended: false,
+            terminal: false,
         };
         let target = dir.join("sample.txt");
         fs::write(&target, b"hello").unwrap();
@@ -1258,12 +1558,47 @@ Exec=/usr/bin/code --new-window
             "launch_with_desktop_app must not block UI thread; took {elapsed:?}"
         );
 
-        // Wait briefly for the detached fake `gio` to write its marker so we know it ran.
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && !gio_marker.exists() {
-            std::thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(15));
         }
         assert!(gio_marker.exists(), "detached gio launch should have executed");
+
+        // When `gio` exits non-zero, background watcher must fall back to Exec= tokenization!
+        let failing_gio = dir.join("fail-gio.sh");
+        fs::write(&failing_gio, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&failing_gio, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fail_fallback_marker = dir.join("fail-fallback-called");
+        let fail_fallback_app = DesktopApp {
+            desktop_id: "fail-fallback.desktop".into(),
+            desktop_path: desktop_file.clone(),
+            name: "FailFallbackApp".into(),
+            generic_name: String::new(),
+            exec: format!(
+                "sh -c 'echo \"$1\" > \"{}\"' sh %f",
+                fail_fallback_marker.display()
+            ),
+            mime_types: Vec::new(),
+            is_default: false,
+            is_recommended: false,
+            terminal: false,
+        };
+        launch_with_desktop_app_using(
+            &failing_gio,
+            &fail_fallback_app,
+            std::slice::from_ref(&target),
+        )
+        .expect("launch with failing gio should succeed and fall back");
+
+        let deadline_fail = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline_fail && !fail_fallback_marker.exists() {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            fail_fallback_marker.exists(),
+            "Exec fallback should have executed when gio exited non-zero"
+        );
 
         // When `gio` binary is missing, falls back cleanly to Exec= tokenization (non-blocking).
         let fallback_marker = dir.join("fallback-called");
@@ -1272,10 +1607,14 @@ Exec=/usr/bin/code --new-window
             desktop_path: desktop_file,
             name: "FallbackApp".into(),
             generic_name: String::new(),
-            exec: format!("sh -c 'echo \"$1\" > \"{}\"' sh %f", fallback_marker.display()),
+            exec: format!(
+                "sh -c 'echo \"$1\" > \"{}\"' sh %f",
+                fallback_marker.display()
+            ),
             mime_types: Vec::new(),
             is_default: false,
             is_recommended: false,
+            terminal: false,
         };
         let missing_gio = dir.join("does-not-exist-gio");
         launch_with_desktop_app_using(&missing_gio, &fallback_app, std::slice::from_ref(&target))
@@ -1283,7 +1622,7 @@ Exec=/usr/bin/code --new-window
 
         let deadline2 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline2 && !fallback_marker.exists() {
-            std::thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(15));
         }
         assert!(
             fallback_marker.exists(),

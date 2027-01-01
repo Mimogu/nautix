@@ -1,16 +1,19 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, Read};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_DRAWER_LINES: usize = 500;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const EVENT_CHANNEL_CAP: usize = 1024;
+const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(150);
+const FINISHED_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CmdOutputLine {
@@ -42,21 +45,32 @@ pub fn push_bounded_line(
 }
 
 struct CmdJob {
+    id: u64,
     dir: PathBuf,
     command: String,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct ActiveJobState {
+    job_id: u64,
+    pgid: Option<u32>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 pub struct CmdRunner {
     cmd_tx: Option<Sender<CmdJob>>,
-    ev_rx: Option<Receiver<CmdEvent>>,
-    active_pid: Arc<Mutex<Option<u32>>>,
-    job_cancel: Arc<AtomicBool>,
+    ev_rx: Option<Receiver<(u64, CmdEvent)>>,
+    active_job: Arc<Mutex<ActiveJobState>>,
+    latest_job_id: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for CmdRunner {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
         self.cancel();
         self.cmd_tx.take();
         // Drop receiver before joining worker so bounded sync_channel sends unblock immediately.
@@ -70,14 +84,16 @@ impl Drop for CmdRunner {
 impl CmdRunner {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<CmdJob>();
-        let (ev_tx, ev_rx) = mpsc::sync_channel::<CmdEvent>(EVENT_CHANNEL_CAP);
-        let active_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-        let job_cancel = Arc::new(AtomicBool::new(false));
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<(u64, CmdEvent)>(EVENT_CHANNEL_CAP);
+        let active_job = Arc::new(Mutex::new(ActiveJobState::default()));
+        let latest_job_id = Arc::new(AtomicU64::new(0));
         let running = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
 
-        let pid_ref = Arc::clone(&active_pid);
-        let cancel_ref = Arc::clone(&job_cancel);
+        let active_ref = Arc::clone(&active_job);
+        let latest_ref = Arc::clone(&latest_job_id);
         let run_ref = Arc::clone(&running);
+        let shutdown_ref = Arc::clone(&shutdown);
 
         let handle = thread::Builder::new()
             .name("rust-fm-cmd-drawer".to_owned())
@@ -86,12 +102,34 @@ impl CmdRunner {
                     while let Ok(newer) = cmd_rx.try_recv() {
                         job = newer;
                     }
-                    let trimmed = job.command.trim();
-                    if trimmed.is_empty() {
+                    if shutdown_ref.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if job.cancel.load(Ordering::SeqCst)
+                        || latest_ref.load(Ordering::SeqCst) != job.id
+                    {
+                        if latest_ref.load(Ordering::SeqCst) == job.id {
+                            run_ref.store(false, Ordering::SeqCst);
+                            let _ = send_finished_bounded(
+                                &ev_tx,
+                                job.id,
+                                CmdEvent::Finished(None),
+                                &repaint_ctx,
+                                &shutdown_ref,
+                                &latest_ref,
+                            );
+                        }
                         continue;
                     }
 
-                    cancel_ref.store(false, Ordering::SeqCst);
+                    let trimmed = job.command.trim();
+                    if trimmed.is_empty() {
+                        if latest_ref.load(Ordering::SeqCst) == job.id {
+                            run_ref.store(false, Ordering::SeqCst);
+                        }
+                        continue;
+                    }
+
                     run_ref.store(true, Ordering::SeqCst);
                     let spawn_res = Command::new("sh")
                         .arg("-c")
@@ -105,56 +143,235 @@ impl CmdRunner {
 
                     match spawn_res {
                         Err(e) => {
-                            run_ref.store(false, Ordering::SeqCst);
-                            let _ = ev_tx.try_send(CmdEvent::Error(format!(
-                                "Failed to start command: {e}"
-                            )));
-                            repaint_ctx.request_repaint();
+                            if latest_ref.load(Ordering::SeqCst) == job.id {
+                                run_ref.store(false, Ordering::SeqCst);
+                            }
+                            let _ = send_event_bounded(
+                                &ev_tx,
+                                job.id,
+                                CmdEvent::Error(format!("Failed to start command: {e}")),
+                                &repaint_ctx,
+                                &job.cancel,
+                                &shutdown_ref,
+                                &latest_ref,
+                            );
                         }
                         Ok(mut child) => {
                             let pid = child.id();
-                            if let Ok(mut guard) = pid_ref.lock() {
-                                *guard = Some(pid);
+
+                            // Atomically register PGID and check for cancel/supersede race
+                            // while holding `active_job` lock so `cancel()`/`run()` can never
+                            // miss a just-spawned child.
+                            let aborted_at_spawn = {
+                                if let Ok(mut guard) = active_ref.lock() {
+                                    if job.cancel.load(Ordering::SeqCst)
+                                        || shutdown_ref.load(Ordering::SeqCst)
+                                        || latest_ref.load(Ordering::SeqCst) != job.id
+                                    {
+                                        true
+                                    } else {
+                                        guard.job_id = job.id;
+                                        guard.pgid = Some(pid);
+                                        false
+                                    }
+                                } else {
+                                    true
+                                }
+                            };
+
+                            if aborted_at_spawn {
+                                kill_process_group(pid);
+                                let _ = child.wait();
+                                if latest_ref.load(Ordering::SeqCst) == job.id {
+                                    run_ref.store(false, Ordering::SeqCst);
+                                    let _ = send_finished_bounded(
+                                        &ev_tx,
+                                        job.id,
+                                        CmdEvent::Finished(None),
+                                        &repaint_ctx,
+                                        &shutdown_ref,
+                                        &latest_ref,
+                                    );
+                                }
+                                continue;
                             }
 
-                            let out_handle = child.stdout.take().map(|stdout| {
-                                let tx = ev_tx.clone();
-                                let ctx = repaint_ctx.clone();
-                                let cancel = Arc::clone(&cancel_ref);
-                                thread::spawn(move || {
-                                    read_stream_lossy(stdout, false, &tx, &ctx, &cancel);
-                                })
-                            });
+                            let mut stdout = child.stdout.take();
+                            let mut stderr = child.stderr.take();
+                            if let Some(ref f) = stdout {
+                                set_nonblocking(f.as_raw_fd());
+                            }
+                            if let Some(ref f) = stderr {
+                                set_nonblocking(f.as_raw_fd());
+                            }
 
-                            let err_handle = child.stderr.take().map(|stderr| {
-                                let tx = ev_tx.clone();
-                                let ctx = repaint_ctx.clone();
-                                let cancel = Arc::clone(&cancel_ref);
-                                thread::spawn(move || {
-                                    read_stream_lossy(stderr, true, &tx, &ctx, &cancel);
-                                })
-                            });
+                            let mut out_acc = LineAccumulator::new(false);
+                            let mut err_acc = LineAccumulator::new(true);
+                            let mut exited_at: Option<Instant> = None;
 
-                            // Wait for child exit WITHOUT reaping yet (`WNOWAIT`) so its PID stays
-                            // pinned and cannot be reused, then clear `active_pid` BEFORE `child.wait()`
-                            // reaps it — eliminating any PID-reuse wrong-process SIGKILL race!
-                            wait_unreaped(pid);
-                            if let Ok(mut guard) = pid_ref.lock() {
-                                *guard = None;
+                            // Single-thread poll loop:
+                            // - Keeps PGID active (unreaped via `WNOWAIT`) until pipe drain finishes
+                            //   so `cancel()`/`Drop` can always kill background grandchildren.
+                            // - Bounds post-exit pipe drain to `POST_EXIT_DRAIN_GRACE` so detached
+                            //   grandchildren holding stdout/stderr never hang `is_running()` or `Drop`.
+                            loop {
+                                if job.cancel.load(Ordering::SeqCst)
+                                    || shutdown_ref.load(Ordering::SeqCst)
+                                    || latest_ref.load(Ordering::SeqCst) != job.id
+                                {
+                                    kill_process_group(pid);
+                                    break;
+                                }
+
+                                if exited_at.is_none() {
+                                    match child_exited_unreaped(pid) {
+                                        Ok(true) | Err(_) => exited_at = Some(Instant::now()),
+                                        Ok(false) => {}
+                                    }
+                                }
+
+                                let has_out = stdout.is_some();
+                                let has_err = stderr.is_some();
+                                if !has_out && !has_err {
+                                    if exited_at.is_some() {
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(15));
+                                    continue;
+                                }
+
+                                let poll_ms = if let Some(t) = exited_at {
+                                    let elapsed = t.elapsed();
+                                    if elapsed >= POST_EXIT_DRAIN_GRACE {
+                                        break;
+                                    }
+                                    POST_EXIT_DRAIN_GRACE
+                                        .saturating_sub(elapsed)
+                                        .as_millis()
+                                        .min(25) as i32
+                                } else {
+                                    25
+                                };
+
+                                let mut fds = [
+                                    libc::pollfd {
+                                        fd: stdout.as_ref().map_or(-1, |f| f.as_raw_fd()),
+                                        events: libc::POLLIN,
+                                        revents: 0,
+                                    },
+                                    libc::pollfd {
+                                        fd: stderr.as_ref().map_or(-1, |f| f.as_raw_fd()),
+                                        events: libc::POLLIN,
+                                        revents: 0,
+                                    },
+                                ];
+
+                                let rc = unsafe {
+                                    libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms)
+                                };
+                                if rc < 0 {
+                                    let err = io::Error::last_os_error();
+                                    if err.raw_os_error() == Some(libc::EINTR) {
+                                        continue;
+                                    }
+                                    break;
+                                }
+
+                                if fds[0].revents != 0
+                                    && let Some(ref mut f) = stdout
+                                {
+                                    let eof = drain_pipe_nonblocking(
+                                        f,
+                                        &mut out_acc,
+                                        job.id,
+                                        &ev_tx,
+                                        &repaint_ctx,
+                                        &job.cancel,
+                                        &shutdown_ref,
+                                        &latest_ref,
+                                    );
+                                    if eof {
+                                        stdout = None;
+                                    }
+                                }
+
+                                if fds[1].revents != 0
+                                    && let Some(ref mut f) = stderr
+                                {
+                                    let eof = drain_pipe_nonblocking(
+                                        f,
+                                        &mut err_acc,
+                                        job.id,
+                                        &ev_tx,
+                                        &repaint_ctx,
+                                        &job.cancel,
+                                        &shutdown_ref,
+                                        &latest_ref,
+                                    );
+                                    if eof {
+                                        stderr = None;
+                                    }
+                                }
+                            }
+
+                            // Drop pipe read ends before reaping so any detached grandchild receives
+                            // SIGPIPE if it writes later instead of stalling.
+                            drop(stdout);
+                            drop(stderr);
+
+                            // Clear PGID BEFORE reaping `child.wait()` so the OS cannot recycle
+                            // `pid` while `cancel()` still holds it.
+                            if let Ok(mut guard) = active_ref.lock()
+                                && guard.job_id == job.id
+                            {
+                                guard.pgid = None;
                             }
                             let exit_code = child.wait().ok().and_then(|s| s.code());
 
-                            if let Some(h) = out_handle {
-                                let _ = h.join();
-                            }
-                            if let Some(h) = err_handle {
-                                let _ = h.join();
+                            // Flush any trailing partial lines when not superseded/shutting down.
+                            if !shutdown_ref.load(Ordering::SeqCst)
+                                && latest_ref.load(Ordering::SeqCst) == job.id
+                            {
+                                if let Some(line) = out_acc.finish() {
+                                    let _ = send_event_bounded(
+                                        &ev_tx,
+                                        job.id,
+                                        CmdEvent::Line(line),
+                                        &repaint_ctx,
+                                        &job.cancel,
+                                        &shutdown_ref,
+                                        &latest_ref,
+                                    );
+                                }
+                                if let Some(line) = err_acc.finish() {
+                                    let _ = send_event_bounded(
+                                        &ev_tx,
+                                        job.id,
+                                        CmdEvent::Line(line),
+                                        &repaint_ctx,
+                                        &job.cancel,
+                                        &shutdown_ref,
+                                        &latest_ref,
+                                    );
+                                }
                             }
 
-                            run_ref.store(false, Ordering::SeqCst);
+                            if latest_ref.load(Ordering::SeqCst) == job.id {
+                                run_ref.store(false, Ordering::SeqCst);
+                            }
 
-                            let _ = ev_tx.send(CmdEvent::Finished(exit_code));
-                            repaint_ctx.request_repaint();
+                            if !shutdown_ref.load(Ordering::SeqCst)
+                                && latest_ref.load(Ordering::SeqCst) == job.id
+                            {
+                                let _ = send_finished_bounded(
+                                    &ev_tx,
+                                    job.id,
+                                    CmdEvent::Finished(exit_code),
+                                    &repaint_ctx,
+                                    &shutdown_ref,
+                                    &latest_ref,
+                                );
+                            }
                         }
                     }
                 }
@@ -164,26 +381,55 @@ impl CmdRunner {
         Self {
             cmd_tx: Some(cmd_tx),
             ev_rx: Some(ev_rx),
-            active_pid,
-            job_cancel,
+            active_job,
+            latest_job_id,
             running,
+            shutdown,
             handle: Some(handle),
         }
     }
 
     pub fn run(&self, dir: PathBuf, command: String) {
-        self.cancel();
+        if command.trim().is_empty() {
+            return;
+        }
+        let job_cancel = Arc::new(AtomicBool::new(false));
+        let job_id = {
+            let mut guard = self
+                .active_job
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev_cancel) = &guard.cancel {
+                prev_cancel.store(true, Ordering::SeqCst);
+            }
+            if let Some(pid) = guard.pgid {
+                kill_process_group(pid);
+            }
+            let next_id = self.latest_job_id.fetch_add(1, Ordering::SeqCst) + 1;
+            guard.job_id = next_id;
+            guard.cancel = Some(Arc::clone(&job_cancel));
+            self.running.store(true, Ordering::SeqCst);
+            next_id
+        };
+
         if let Some(tx) = &self.cmd_tx {
-            let _ = tx.send(CmdJob { dir, command });
+            let _ = tx.send(CmdJob {
+                id: job_id,
+                dir,
+                command,
+                cancel: job_cancel,
+            });
         }
     }
 
     pub fn cancel(&self) {
-        self.job_cancel.store(true, Ordering::SeqCst);
-        if let Ok(guard) = self.active_pid.lock()
-            && let Some(pid) = *guard
-        {
-            kill_process_group(pid);
+        if let Ok(guard) = self.active_job.lock() {
+            if let Some(cancel) = &guard.cancel {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            if let Some(pid) = guard.pgid {
+                kill_process_group(pid);
+            }
         }
     }
 
@@ -192,114 +438,255 @@ impl CmdRunner {
     }
 
     pub fn drain(&self) -> Vec<CmdEvent> {
+        let current = self.latest_job_id.load(Ordering::SeqCst);
         let mut out = Vec::new();
         if let Some(rx) = &self.ev_rx {
-            while let Ok(ev) = rx.try_recv() {
-                out.push(ev);
+            while let Ok((job_id, ev)) = rx.try_recv() {
+                if job_id == current {
+                    out.push(ev);
+                }
             }
         }
         out
     }
 }
 
-/// Waits until child `pid` has exited while leaving it unreaped (`WNOWAIT`) so the OS
-/// cannot recycle `pid` before `active_pid` is cleared.
-fn wait_unreaped(pid: u32) {
+/// Non-blocking check whether direct child `pid` has exited, leaving it unreaped (`WNOWAIT`)
+/// so the OS cannot recycle `pid` before `active_job.pgid` is cleared.
+fn child_exited_unreaped(pid: u32) -> io::Result<bool> {
     if pid == 0 {
-        return;
+        return Ok(true);
     }
     loop {
-        // SAFETY: `siginfo_t` is zero-initialized and `waitid` writes to it for our direct child.
+        let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let rc = unsafe {
-            let mut si: libc::siginfo_t = std::mem::zeroed();
             libc::waitid(
                 libc::P_PID,
                 pid as libc::id_t,
                 &mut si,
-                libc::WEXITED | libc::WNOWAIT,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
             )
         };
         if rc == 0 {
-            break;
+            let exited_pid = unsafe { si.si_pid() };
+            return Ok(exited_pid != 0);
         }
-        let err = std::io::Error::last_os_error();
+        let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EINTR) {
             continue;
         }
-        break;
+        return Err(err);
     }
 }
 
-fn read_stream_lossy<R: Read>(
-    stream: R,
-    is_stderr: bool,
-    tx: &SyncSender<CmdEvent>,
-    ctx: &egui::Context,
-    cancel: &AtomicBool,
-) {
-    let mut reader = BufReader::new(stream);
-    let mut raw = Vec::new();
-
-    loop {
-        raw.clear();
-        let read_res = reader
-            .by_ref()
-            .take((MAX_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut raw);
-        let Ok(n) = read_res else {
-            break;
-        };
-        if n == 0 {
-            break;
+fn set_nonblocking(fd: libc::c_int) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
+    }
+}
 
-        let truncated = if !raw.ends_with(b"\n") && raw.len() > MAX_LINE_BYTES {
-            raw.truncate(MAX_LINE_BYTES);
-            // Discard remaining bytes of this oversized line until the next '\n' or EOF.
-            loop {
-                match reader.fill_buf() {
-                    Ok([]) | Err(_) => break,
-                    Ok(avail) => {
-                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-                            reader.consume(pos + 1);
-                            break;
-                        }
-                        let len = avail.len();
-                        reader.consume(len);
-                    }
+/// Truncate `raw` to at most `max_bytes` without slicing in the middle of a valid UTF-8 codepoint.
+fn truncate_utf8_safe(raw: &mut Vec<u8>, max_bytes: usize) {
+    if raw.len() <= max_bytes {
+        return;
+    }
+    let mut cut = max_bytes;
+    // Walk back across UTF-8 continuation bytes (`10xxxxxx`), up to 3 bytes, to find the
+    // start byte of any character straddling `max_bytes`.
+    let mut lead = cut;
+    let mut back = 0usize;
+    while lead > 0 && back < 4 && (raw[lead - 1] & 0b1100_0000) == 0b1000_0000 {
+        lead -= 1;
+        back += 1;
+    }
+    if lead > 0 {
+        let first = raw[lead - 1];
+        let expected_len = if first < 0x80 {
+            1
+        } else if (first & 0b1110_0000) == 0b1100_0000 {
+            2
+        } else if (first & 0b1111_0000) == 0b1110_0000 {
+            3
+        } else if (first & 0b1111_1000) == 0b1111_0000 {
+            4
+        } else {
+            // Invalid leading byte; keep original byte cut.
+            0
+        };
+        let char_start = lead - 1;
+        if expected_len > 1 && char_start + expected_len > cut {
+            cut = char_start;
+        }
+    }
+    raw.truncate(cut);
+}
+
+struct LineAccumulator {
+    is_stderr: bool,
+    buf: Vec<u8>,
+    truncated: bool,
+}
+
+impl LineAccumulator {
+    fn new(is_stderr: bool) -> Self {
+        Self {
+            is_stderr,
+            buf: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn push_bytes(&mut self, data: &[u8], out: &mut Vec<CmdOutputLine>) {
+        for &b in data {
+            if b == b'\n' {
+                if !self.truncated && self.buf.last() == Some(&b'\r') {
+                    self.buf.pop();
+                }
+                out.push(self.take_line());
+            } else if !self.truncated {
+                if self.buf.len() < MAX_LINE_BYTES {
+                    self.buf.push(b);
+                } else {
+                    // Check if adding one more byte would split a trailing UTF-8 char at boundary.
+                    self.buf.push(b);
+                    truncate_utf8_safe(&mut self.buf, MAX_LINE_BYTES);
+                    self.truncated = true;
                 }
             }
-            true
-        } else {
-            if raw.last() == Some(&b'\n') {
-                raw.pop();
-            }
-            if raw.last() == Some(&b'\r') {
-                raw.pop();
-            }
-            false
-        };
+        }
+    }
 
-        let mut text = String::from_utf8_lossy(&raw).into_owned();
-        if truncated {
+    fn take_line(&mut self) -> CmdOutputLine {
+        let mut text = String::from_utf8_lossy(&self.buf).into_owned();
+        if self.truncated {
             text.push_str("… [truncated]");
         }
+        self.buf.clear();
+        self.truncated = false;
+        CmdOutputLine {
+            text,
+            is_stderr: self.is_stderr,
+        }
+    }
 
-        let mut event = CmdEvent::Line(CmdOutputLine { text, is_stderr });
-        loop {
-            match tx.try_send(event) {
-                Ok(()) => {
-                    ctx.request_repaint();
-                    break;
-                }
-                Err(TrySendError::Disconnected(_)) => return,
-                Err(TrySendError::Full(returned)) => {
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
+    fn finish(&mut self) -> Option<CmdOutputLine> {
+        if self.buf.is_empty() && !self.truncated {
+            return None;
+        }
+        if !self.truncated && self.buf.last() == Some(&b'\r') {
+            self.buf.pop();
+        }
+        Some(self.take_line())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_pipe_nonblocking<R: Read>(
+    stream: &mut R,
+    acc: &mut LineAccumulator,
+    job_id: u64,
+    tx: &SyncSender<(u64, CmdEvent)>,
+    ctx: &egui::Context,
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+    latest_job_id: &AtomicU64,
+) -> bool {
+    let mut chunk = [0u8; 8192];
+    let mut lines = Vec::new();
+    let mut eof = false;
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(n) => {
+                acc.push_bytes(&chunk[..n], &mut lines);
+                for line in lines.drain(..) {
+                    if !send_event_bounded(
+                        tx,
+                        job_id,
+                        CmdEvent::Line(line),
+                        ctx,
+                        cancel,
+                        shutdown,
+                        latest_job_id,
+                    ) {
+                        return true;
                     }
-                    event = returned;
-                    thread::sleep(Duration::from_millis(5));
                 }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                eof = true;
+                break;
+            }
+        }
+    }
+
+    eof
+}
+
+fn send_event_bounded(
+    tx: &SyncSender<(u64, CmdEvent)>,
+    job_id: u64,
+    mut event: CmdEvent,
+    ctx: &egui::Context,
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+    latest_job_id: &AtomicU64,
+) -> bool {
+    loop {
+        match tx.try_send((job_id, event)) {
+            Ok(()) => {
+                ctx.request_repaint();
+                return true;
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full((_, returned))) => {
+                if cancel.load(Ordering::Relaxed)
+                    || shutdown.load(Ordering::Relaxed)
+                    || latest_job_id.load(Ordering::Relaxed) != job_id
+                {
+                    return false;
+                }
+                event = returned;
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+fn send_finished_bounded(
+    tx: &SyncSender<(u64, CmdEvent)>,
+    job_id: u64,
+    mut event: CmdEvent,
+    ctx: &egui::Context,
+    shutdown: &AtomicBool,
+    latest_job_id: &AtomicU64,
+) -> bool {
+    let deadline = Instant::now() + FINISHED_SEND_TIMEOUT;
+    loop {
+        match tx.try_send((job_id, event)) {
+            Ok(()) => {
+                ctx.request_repaint();
+                return true;
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full((_, returned))) => {
+                if shutdown.load(Ordering::Relaxed)
+                    || latest_job_id.load(Ordering::Relaxed) != job_id
+                    || Instant::now() >= deadline
+                {
+                    return false;
+                }
+                event = returned;
+                thread::sleep(Duration::from_millis(5));
             }
         }
     }
@@ -413,6 +800,128 @@ mod tests {
     }
 
     #[test]
+    fn background_grandchild_does_not_hang_or_deadlock_drop() {
+        let dir = unique_temp_dir("grandchild");
+        let pidfile = dir.join("bg.pid");
+        let runner = CmdRunner::spawn(egui::Context::default());
+        runner.run(
+            dir.clone(),
+            format!(
+                "echo started; sleep 30 & echo $! > '{}'",
+                pidfile.display()
+            ),
+        );
+
+        let mut lines = Vec::new();
+        let mut finished = None;
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(3);
+        while Instant::now() < deadline && finished.is_none() {
+            for ev in runner.drain() {
+                match ev {
+                    CmdEvent::Line(l) => lines.push(l),
+                    CmdEvent::Finished(code) => finished = Some(code),
+                    CmdEvent::Error(e) => panic!("unexpected error: {e}"),
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        assert_eq!(finished, Some(Some(0)), "command with background grandchild must finish promptly");
+        assert!(!runner.is_running(), "is_running must clear after sh exits");
+        assert!(lines.iter().any(|l| l.text == "started"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let drop_start = Instant::now();
+        drop(runner);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "CmdRunner::drop must not deadlock on background grandchild"
+        );
+
+        // Clean up the spawned sleep grandchild.
+        if let Ok(pid_str) = std::fs::read_to_string(&pidfile)
+            && let Ok(bg_pid) = pid_str.trim().parse::<i32>()
+            && bg_pid > 0
+        {
+            unsafe {
+                libc::kill(bg_pid, libc::SIGKILL);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_events_from_superseded_job_do_not_leak_into_new_job() {
+        let dir = unique_temp_dir("stale");
+        let runner = CmdRunner::spawn(egui::Context::default());
+        runner.run(dir.clone(), "echo stale_a; sleep 10".to_owned());
+        thread::sleep(Duration::from_millis(40));
+        runner.run(dir.clone(), "echo fresh_b".to_owned());
+
+        let mut lines = Vec::new();
+        let mut finished = None;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && finished.is_none() {
+            for ev in runner.drain() {
+                match ev {
+                    CmdEvent::Line(l) => lines.push(l),
+                    CmdEvent::Finished(code) => finished = Some(code),
+                    CmdEvent::Error(e) => panic!("unexpected error: {e}"),
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        assert_eq!(finished, Some(Some(0)));
+        assert!(lines.iter().any(|l| l.text == "fresh_b"));
+        assert!(
+            !lines.iter().any(|l| l.text.contains("stale_a")),
+            "stale events from cancelled job must not leak: {lines:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_unpolled_channel_does_not_deadlock_drop() {
+        let dir = unique_temp_dir("fullchan");
+        let runner = CmdRunner::spawn(egui::Context::default());
+        runner.run(
+            dir.clone(),
+            "i=0; while [ $i -lt 1500 ]; do echo line_$i; i=$((i+1)); done".to_owned(),
+        );
+        thread::sleep(Duration::from_millis(100));
+
+        let t0 = Instant::now();
+        drop(runner);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "CmdRunner::drop must not wedge on full event channel"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf8_safe_truncation_never_splits_multibyte_codepoints() {
+        let mut acc = LineAccumulator::new(false);
+        // Fill just before MAX_LINE_BYTES with ASCII, then place a 4-byte emoji straddling the boundary.
+        let mut payload = vec![b'a'; MAX_LINE_BYTES - 2];
+        payload.extend_from_slice("🚀".as_bytes()); // 4 bytes: straddles MAX_LINE_BYTES
+        payload.extend_from_slice(b"tail\n");
+
+        let mut out = Vec::new();
+        acc.push_bytes(&payload, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].text.ends_with("… [truncated]"));
+        assert!(
+            !out[0].text.contains('\u{FFFD}'),
+            "UTF-8 truncation must not emit replacement char: {:?}",
+            &out[0].text[out[0].text.len().saturating_sub(32)..]
+        );
+    }
+
+    #[test]
     fn push_bounded_line_enforces_ring_buffer_cap() {
         let mut lines = Vec::new();
         for i in 0..600 {
@@ -457,7 +966,11 @@ mod tests {
 
         assert_eq!(finished, Some(Some(0)));
         assert!(lines.iter().any(|l| l.text.contains("bad") && l.text.contains("byte")));
-        assert!(lines.iter().any(|l| l.text.ends_with("[truncated]") && l.text.len() <= MAX_LINE_BYTES + 32));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.text.ends_with("[truncated]") && l.text.len() <= MAX_LINE_BYTES + 32)
+        );
         assert!(lines.iter().any(|l| l.text == "after_ok"));
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,11 +1,48 @@
+use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+fn unreadable_places_registry() -> &'static Mutex<HashSet<PathBuf>> {
+    static REGISTRY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn mark_unreadable(path: &Path, unreadable: bool) {
+    if let Ok(mut guard) = unreadable_places_registry().lock() {
+        if unreadable {
+            guard.insert(path.to_path_buf());
+        } else {
+            guard.remove(path);
+        }
+    }
+}
+
+fn is_marked_unreadable(path: &Path) -> bool {
+    unreadable_places_registry()
+        .lock()
+        .map(|g| g.contains(path))
+        .unwrap_or(false)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaceItem {
     pub label: String,
     pub path: PathBuf,
     pub icon_hint: String,
+    pub hidden: bool,
+    pub icon_key: Option<String>,
+}
+
+impl PlaceItem {
+    /// Returns the effective icon key: explicit custom `icon_key` if set, otherwise `icon_hint`.
+    pub fn effective_icon_key(&self) -> &str {
+        self.icon_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or(self.icon_hint.as_str())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,6 +75,8 @@ impl PlacesStore {
                     label: label.to_string(),
                     path,
                     icon_hint: icon_hint.to_string(),
+                    hidden: false,
+                    icon_key: None,
                 });
             }
         }
@@ -47,23 +86,62 @@ impl PlacesStore {
 
     /// Loads `places.ini` if it exists; otherwise seeds `default_system_places()` and
     /// migrates any `legacy_bookmarks` not already present.
+    ///
+    /// If `path` exists but cannot be read (e.g. permission denied or non-UTF-8), marks the
+    /// path as unreadable so subsequent `save_to(path)` calls refuse to silently wipe the file.
     pub fn load_from_or_migrate(path: &Path, legacy_bookmarks: &[PathBuf]) -> Self {
-        if path.exists()
-            && let Ok(content) = fs::read_to_string(path)
-        {
-            return parse_places_ini(&content);
+        match Self::try_load_from_or_migrate(path, legacy_bookmarks) {
+            Ok(store) => store,
+            Err(_) => {
+                let mut store = Self {
+                    items: Self::default_system_places(),
+                };
+                for bm in legacy_bookmarks {
+                    store.insert_folder(bm, None);
+                }
+                store
+            }
         }
+    }
 
-        let mut store = Self {
-            items: Self::default_system_places(),
-        };
-        for bm in legacy_bookmarks {
-            store.insert_folder(bm, None);
+    /// Like `load_from_or_migrate`, but surfaces I/O or UTF-8 errors when an existing `places.ini`
+    /// cannot be read instead of silently falling back.
+    pub fn try_load_from_or_migrate(
+        path: &Path,
+        legacy_bookmarks: &[PathBuf],
+    ) -> Result<Self, String> {
+        match fs::read_to_string(path) {
+            Ok(content) => {
+                mark_unreadable(path, false);
+                Ok(parse_places_ini(&content))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                mark_unreadable(path, false);
+                let mut store = Self {
+                    items: Self::default_system_places(),
+                };
+                for bm in legacy_bookmarks {
+                    store.insert_folder(bm, None);
+                }
+                Ok(store)
+            }
+            Err(e) => {
+                mark_unreadable(path, true);
+                Err(format!(
+                    "Failed to read existing places file {}: {e}",
+                    path.display()
+                ))
+            }
         }
-        store
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if is_marked_unreadable(path) && fs::symlink_metadata(path).is_ok() {
+            return Err(format!(
+                "Refusing to overwrite unreadable places file {} (fix permissions or remove it first)",
+                path.display()
+            ));
+        }
         let mut out = String::from("# rust-fm customizable places\n\n");
         for (idx, item) in self.items.iter().enumerate() {
             out.push_str(&format!("[place-{}]\n", idx + 1));
@@ -75,11 +153,24 @@ impl PlacesStore {
             out.push('\n');
             out.push_str("icon_hint=");
             out.push_str(&escape_ini(&item.icon_hint));
-            out.push_str("\n\n");
+            out.push('\n');
+            if item.hidden {
+                out.push_str("hidden=true\n");
+            }
+            if let Some(ref icon_key) = item.icon_key
+                && !icon_key.trim().is_empty()
+            {
+                out.push_str("icon_key=");
+                out.push_str(&escape_ini(icon_key));
+                out.push('\n');
+            }
+            out.push('\n');
         }
 
         crate::fs_ops::atomic_write_file(path, out.as_bytes())
-            .map_err(|e| format!("Failed to write places file {}: {e}", path.display()))
+            .map_err(|e| format!("Failed to write places file {}: {e}", path.display()))?;
+        mark_unreadable(path, false);
+        Ok(())
     }
 
     pub fn contains(&self, path: &Path) -> bool {
@@ -107,6 +198,8 @@ impl PlacesStore {
             label: default_label_for_path(path),
             path: path.to_path_buf(),
             icon_hint: infer_icon_hint(path).to_string(),
+            hidden: false,
+            icon_key: None,
         };
         match index {
             Some(idx) if idx <= self.items.len() => self.items.insert(idx, item),
@@ -143,6 +236,54 @@ impl PlacesStore {
         let item = self.items.remove(from);
         self.items.insert(to, item);
         true
+    }
+
+    pub fn set_hidden(&mut self, idx: usize, hidden: bool) -> bool {
+        if let Some(item) = self.items.get_mut(idx) {
+            item.hidden = hidden;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn edit_at(
+        &mut self,
+        idx: usize,
+        label: &str,
+        path: PathBuf,
+        icon_key: Option<String>,
+    ) -> bool {
+        let trimmed_label = label.trim();
+        if trimmed_label.is_empty() || path.as_os_str().is_empty() || idx >= self.items.len() {
+            return false;
+        }
+        // Reject colliding with another place's path.
+        if self
+            .items
+            .iter()
+            .enumerate()
+            .any(|(i, it)| i != idx && it.path == path)
+        {
+            return false;
+        }
+        let cleaned_icon_key = icon_key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty());
+        let new_hint = infer_icon_hint(&path).to_string();
+        if let Some(item) = self.items.get_mut(idx) {
+            item.label = trimmed_label.to_string();
+            item.path = path;
+            item.icon_hint = new_hint;
+            item.icon_key = cleaned_icon_key;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn hidden_count(&self) -> usize {
+        self.items.iter().filter(|i| i.hidden).count()
     }
 
     pub fn restore_defaults(&mut self) {
@@ -185,11 +326,12 @@ fn parse_places_ini(content: &str) -> PlacesStore {
     let mut current: Option<PlaceItem> = None;
 
     for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        let line_no_eol = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line_no_eol.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') && line.len() > 2 {
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
             if let Some(item) = current.take()
                 && !item.path.as_os_str().is_empty()
                 && !items.iter().any(|existing: &PlaceItem| existing.path == item.path)
@@ -200,19 +342,36 @@ fn parse_places_ini(content: &str) -> PlacesStore {
                 label: String::new(),
                 path: PathBuf::new(),
                 icon_hint: "folder".to_string(),
+                hidden: false,
+                icon_key: None,
             });
             continue;
         }
 
         if let Some(ref mut item) = current
-            && let Some((key, val)) = line.split_once('=')
+            && let Some((key, raw_val)) = line_no_eol.split_once('=')
         {
             let key = key.trim().to_ascii_lowercase();
-            let val = unescape_ini(val.trim());
             match key.as_str() {
-                "label" => item.label = val,
-                "path" => item.path = PathBuf::from(val),
-                "icon_hint" if !val.is_empty() => item.icon_hint = val,
+                "label" => item.label = unescape_ini(raw_val),
+                // Preserve leading/trailing spaces in directory paths verbatim!
+                "path" => item.path = PathBuf::from(unescape_ini(raw_val)),
+                "icon_hint" => {
+                    let v = unescape_ini(raw_val.trim());
+                    if !v.is_empty() {
+                        item.icon_hint = v;
+                    }
+                }
+                "hidden" => {
+                    item.hidden = matches!(
+                        raw_val.trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes"
+                    );
+                }
+                "icon_key" => {
+                    let v = unescape_ini(raw_val.trim());
+                    item.icon_key = (!v.is_empty()).then_some(v);
+                }
                 _ => {}
             }
         }
@@ -316,11 +475,15 @@ mod tests {
                     label: "Home".into(),
                     path: PathBuf::from("/home/user"),
                     icon_hint: "home".into(),
+                    hidden: false,
+                    icon_key: None,
                 },
                 PlaceItem {
                     label: "日本語 = Docs".into(),
-                    path: PathBuf::from("/home/user/My Docs/a=b"),
+                    path: PathBuf::from("/home/user/My Docs/a=b "),
                     icon_hint: "folder".into(),
+                    hidden: true,
+                    icon_key: Some("star".into()),
                 },
             ],
         };
@@ -328,6 +491,53 @@ mod tests {
         store.save_to(&path).expect("save places.ini");
         let loaded = PlacesStore::load_from_or_migrate(&path, &[]);
         assert_eq!(loaded, store);
+        assert_eq!(loaded.items[1].effective_icon_key(), "star");
+        assert_eq!(loaded.items.iter().filter(|i| !i.hidden).count(), 1);
+        assert_eq!(loaded.hidden_count(), 1);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn places_hidden_edit_at_and_unreadable_ini_protection() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut store = PlacesStore::default();
+        let a = PathBuf::from("/tmp/alpha_place");
+        let b = PathBuf::from("/tmp/beta_place ");
+        assert!(store.insert_folder(&a, None));
+        assert!(store.insert_folder(&b, None));
+
+        assert!(store.set_hidden(0, true));
+        assert!(store.items[0].hidden);
+        assert!(store.edit_at(0, "Renamed Alpha", PathBuf::from("/tmp/gamma_place "), Some("terminal".into())));
+        assert_eq!(store.items[0].label, "Renamed Alpha");
+        assert_eq!(store.items[0].path, PathBuf::from("/tmp/gamma_place "));
+        assert_eq!(store.items[0].icon_key.as_deref(), Some("terminal"));
+        // Reject colliding edit_at with index 1's path
+        assert!(!store.edit_at(0, "Dup", b.clone(), None));
+
+        // Unreadable INI must NOT be silently wiped on next save_to
+        let path = unique_temp_path("unreadable.ini");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "[place-1]\nlabel=KeepMe\npath=/tmp/keep \nicon_hint=folder\n";
+        fs::write(&path, original).unwrap();
+
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(PlacesStore::try_load_from_or_migrate(&path, &[]).is_err());
+            let fallback = PlacesStore::load_from_or_migrate(&path, &[]);
+            assert!(is_marked_unreadable(&path));
+            // Saving the fallback defaults MUST be refused so the unreadable file isn't wiped!
+            assert!(fallback.save_to(&path).is_err());
+
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            let recovered = PlacesStore::load_from_or_migrate(&path, &[]);
+            assert!(!is_marked_unreadable(&path));
+            assert_eq!(recovered.items.len(), 1);
+            assert_eq!(recovered.items[0].path, PathBuf::from("/tmp/keep "));
+        }
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

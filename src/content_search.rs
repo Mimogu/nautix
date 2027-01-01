@@ -1,13 +1,21 @@
+use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Cursor, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const MAX_MATCHES_PER_FILE: usize = 3;
 const FALLBACK_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const FALLBACK_MAX_VISITED_ENTRIES: usize = 50_000;
 const BINARY_SNIFF_BYTES: usize = 8192;
 const MAX_SNIPPET_CHARS: usize = 200;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+const RG_SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentMatch {
@@ -25,31 +33,224 @@ pub fn search_file_contents(
     include_hidden: bool,
     max_results: usize,
 ) -> Vec<ContentMatch> {
-    let query = query.trim();
-    if query.is_empty() || max_results == 0 || !root.exists() {
-        return Vec::new();
-    }
-
-    if let Some(matches) = search_with_rg(root, query, include_hidden, max_results) {
-        return matches;
-    }
-
-    search_file_contents_fallback(root, query, include_hidden, max_results)
+    search_file_contents_with_cancel(
+        root,
+        query,
+        include_hidden,
+        max_results,
+        &AtomicBool::new(false),
+    )
 }
 
-fn search_with_rg(
+/// Cancellable variant of [`search_file_contents`].
+/// Guards GVFS paths, bounds line buffers to prevent OOM on minified single-line files,
+/// isolates `rg` in its own process group (`process_group(0)`), and kills the process group
+/// on cancellation, timeout, result limit, or drop.
+pub fn search_file_contents_with_cancel(
     root: &Path,
     query: &str,
     include_hidden: bool,
     max_results: usize,
+    cancel: &AtomicBool,
+) -> Vec<ContentMatch> {
+    let query = query.trim();
+    if query.is_empty()
+        || max_results == 0
+        || cancel.load(Ordering::Relaxed)
+        || crate::fs_ops::is_gvfs_path(root)
+        || !root.exists()
+    {
+        return Vec::new();
+    }
+
+    if let Some(matches) = search_with_rg_bin(
+        Path::new("rg"),
+        root,
+        query,
+        include_hidden,
+        max_results,
+        cancel,
+        RG_SEARCH_TIMEOUT,
+    ) {
+        return matches;
+    }
+
+    search_file_contents_fallback_with_cancel(root, query, include_hidden, max_results, cancel)
+}
+
+struct ChildProcessGroupGuard {
+    child: Option<Child>,
+}
+
+impl ChildProcessGroupGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id() as libc::pid_t;
+            if pid > 0 {
+                // SAFETY: child was spawned with `process_group(0)`, so its PGID equals its PID.
+                unsafe {
+                    libc::killpg(pid, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn wait_clean(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.take().and_then(|mut c| c.wait().ok())
+    }
+}
+
+impl Drop for ChildProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+fn set_nonblocking(fd: libc::c_int) -> bool {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return false;
+        }
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    }
+}
+
+enum BoundedReadOutcome {
+    Line,
+    Eof,
+    CancelledOrTimedOut,
+    Error,
+}
+
+fn read_bounded_line_nonblocking<R: BufRead>(
+    reader: &mut R,
+    fd: libc::c_int,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> BoundedReadOutcome {
+    out.clear();
+    let mut total_read = 0usize;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return BoundedReadOutcome::CancelledOrTimedOut;
+        }
+
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline || cancel.load(Ordering::Relaxed) {
+                    return BoundedReadOutcome::CancelledOrTimedOut;
+                }
+                let rem_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .min(50) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let _ = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
+                continue;
+            }
+            Err(_) => return BoundedReadOutcome::Error,
+        };
+
+        if buf.is_empty() {
+            return if total_read == 0 {
+                BoundedReadOutcome::Eof
+            } else {
+                BoundedReadOutcome::Line
+            };
+        }
+
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let take_len = nl_pos + 1;
+            if out.len() < max_bytes {
+                let allowed = (max_bytes - out.len()).min(take_len);
+                out.extend_from_slice(&buf[..allowed]);
+            }
+            reader.consume(take_len);
+            return BoundedReadOutcome::Line;
+        }
+
+        let avail = buf.len();
+        if out.len() < max_bytes {
+            let allowed = (max_bytes - out.len()).min(avail);
+            out.extend_from_slice(&buf[..allowed]);
+        }
+        reader.consume(avail);
+        total_read = total_read.saturating_add(avail);
+    }
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    out.clear();
+    let mut total_read = 0usize;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(total_read);
+        }
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let take_len = nl_pos + 1;
+            if out.len() < max_bytes {
+                let allowed = (max_bytes - out.len()).min(take_len);
+                out.extend_from_slice(&buf[..allowed]);
+            }
+            reader.consume(take_len);
+            total_read = total_read.saturating_add(take_len);
+            return Ok(total_read);
+        }
+        let avail = buf.len();
+        if out.len() < max_bytes {
+            let allowed = (max_bytes - out.len()).min(avail);
+            out.extend_from_slice(&buf[..allowed]);
+        }
+        reader.consume(avail);
+        total_read = total_read.saturating_add(avail);
+    }
+}
+
+fn search_with_rg_bin(
+    rg_bin: &Path,
+    root: &Path,
+    query: &str,
+    include_hidden: bool,
+    max_results: usize,
+    cancel: &AtomicBool,
+    timeout: Duration,
 ) -> Option<Vec<ContentMatch>> {
-    let mut cmd = Command::new("rg");
+    let mut cmd = Command::new(rg_bin);
     cmd.args([
+        "--null",
         "--no-heading",
         "--with-filename",
         "--line-number",
         "--color=never",
         "--max-count=3",
+        "--max-columns=400",
+        "--max-columns-preview",
         "-i",
         "--fixed-strings",
     ]);
@@ -57,6 +258,7 @@ fn search_with_rg(
         cmd.arg("--hidden");
     }
     cmd.arg("--").arg(query).arg(root);
+    cmd.process_group(0);
 
     let mut child = cmd
         .stdin(Stdio::null())
@@ -66,99 +268,135 @@ fn search_with_rg(
         .ok()?;
 
     let stdout = child.stdout.take()?;
+    let stdout_fd = stdout.as_raw_fd();
+    let _ = set_nonblocking(stdout_fd);
+    let mut guard = ChildProcessGroupGuard::new(child);
+
     let mut reader = BufReader::new(stdout);
-    let mut raw_line = Vec::new();
+    let mut raw_line = Vec::with_capacity(512);
     let mut results = Vec::new();
-    let mut hit_limit = false;
+    let deadline = Instant::now() + timeout;
+    let mut stop_early = false;
 
     loop {
-        raw_line.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
-            break;
-        };
-        if n == 0 {
-            break;
-        }
-        if raw_line.last() == Some(&b'\n') {
-            raw_line.pop();
-        }
-        if raw_line.last() == Some(&b'\r') {
-            raw_line.pop();
-        }
-        let line = String::from_utf8_lossy(&raw_line);
-        if let Some(m) = parse_rg_line(&line) {
-            results.push(m);
-            if results.len() >= max_results {
-                hit_limit = true;
+        match read_bounded_line_nonblocking(
+            &mut reader,
+            stdout_fd,
+            &mut raw_line,
+            MAX_LINE_BYTES,
+            cancel,
+            deadline,
+        ) {
+            BoundedReadOutcome::Line => {
+                if raw_line.last() == Some(&b'\n') {
+                    raw_line.pop();
+                }
+                if raw_line.last() == Some(&b'\r') {
+                    raw_line.pop();
+                }
+                if let Some(m) = parse_rg_nul_line(&raw_line) {
+                    results.push(m);
+                    if results.len() >= max_results {
+                        stop_early = true;
+                        break;
+                    }
+                }
+            }
+            BoundedReadOutcome::Eof => break,
+            BoundedReadOutcome::CancelledOrTimedOut => {
+                stop_early = true;
+                break;
+            }
+            BoundedReadOutcome::Error => {
+                stop_early = true;
                 break;
             }
         }
     }
 
-    if hit_limit {
-        let _ = child.kill();
-        let _ = child.wait();
+    if stop_early {
+        guard.kill_and_wait();
+        if cancel.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
         return Some(results);
     }
 
-    let status = child.wait().ok()?;
-    // rg exit codes: 0 = matches found, 1 = no matches, 2 = partial/fatal error.
-    // Preserve valid matches already collected on exit code 2 (e.g. one unreadable subdir).
-    if status.code() == Some(2) && results.is_empty() {
-        return None;
-    }
-
+    // rg exit codes: 0 = matches found, 1 = no matches, 2 = partial/fatal error (e.g. unreadable
+    // subdir). Do NOT fall back to a redundant full pure-Rust walk when rg itself ran.
+    let _ = guard.wait_clean();
     Some(results)
 }
 
-fn parse_rg_line(line: &str) -> Option<ContentMatch> {
-    // Format: "<path>:<line_number>:<snippet>"
-    // Scan colons left-to-right; handle paths that may contain colons by finding the first
-    // ":<digits>:" boundary where `<path>` is non-empty.
-    let bytes = line.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b != b':' || idx == 0 {
-            continue;
-        }
-        let rest = &line[idx + 1..];
-        let Some(second_colon) = rest.find(':') else {
-            break;
-        };
-        let line_num_str = &rest[..second_colon];
-        if !line_num_str.is_empty()
-            && line_num_str.bytes().all(|c| c.is_ascii_digit())
-            && let Ok(line_number) = line_num_str.parse::<usize>()
-        {
-            let path = PathBuf::from(&line[..idx]);
-            let snippet = clean_snippet(&rest[second_colon + 1..]);
-            return Some(ContentMatch {
-                path,
-                line_number,
-                snippet,
-            });
-        }
+fn parse_rg_nul_line(raw: &[u8]) -> Option<ContentMatch> {
+    // Format from `rg --null --with-filename --line-number`:
+    // "<raw-path-bytes>\0<line_number>:<snippet>"
+    let nul_idx = raw.iter().position(|&b| b == 0)?;
+    if nul_idx == 0 {
+        return None;
     }
-    None
+    let path_bytes = &raw[..nul_idx];
+    let rest = &raw[nul_idx + 1..];
+    let colon_idx = rest.iter().position(|&b| b == b':')?;
+    if colon_idx == 0 {
+        return None;
+    }
+    let line_num_bytes = &rest[..colon_idx];
+    if !line_num_bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let line_number = std::str::from_utf8(line_num_bytes).ok()?.parse::<usize>().ok()?;
+    let path = PathBuf::from(OsStr::from_bytes(path_bytes));
+    let snippet_raw = String::from_utf8_lossy(&rest[colon_idx + 1..]);
+    let snippet = clean_snippet(&snippet_raw);
+    Some(ContentMatch {
+        path,
+        line_number,
+        snippet,
+    })
 }
 
-fn search_file_contents_fallback(
+fn is_pseudo_fs_path(path: &Path) -> bool {
+    path == Path::new("/proc")
+        || path.starts_with("/proc/")
+        || path == Path::new("/sys")
+        || path.starts_with("/sys/")
+        || path == Path::new("/dev")
+        || path.starts_with("/dev/")
+}
+
+fn search_file_contents_fallback_with_cancel(
     root: &Path,
     query: &str,
     include_hidden: bool,
     max_results: usize,
+    cancel: &AtomicBool,
 ) -> Vec<ContentMatch> {
+    if cancel.load(Ordering::Relaxed)
+        || crate::fs_ops::is_gvfs_path(root)
+        || is_pseudo_fs_path(root)
+    {
+        return Vec::new();
+    }
+
     let needle = query.to_lowercase();
     let mut results = Vec::new();
     if root.is_file() {
-        search_single_file(root, &needle, max_results, &mut results);
+        search_single_file(root, &needle, max_results, cancel, &mut results);
         return results;
     }
 
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
-        if results.len() >= max_results || visited >= FALLBACK_MAX_VISITED_ENTRIES {
+        if cancel.load(Ordering::Relaxed)
+            || results.len() >= max_results
+            || visited >= FALLBACK_MAX_VISITED_ENTRIES
+        {
             break;
+        }
+        if crate::fs_ops::is_gvfs_path(&dir) || is_pseudo_fs_path(&dir) {
+            continue;
         }
         let Ok(read_dir) = std::fs::read_dir(&dir) else {
             continue;
@@ -167,17 +405,23 @@ fn search_file_contents_fallback(
         entries.sort();
 
         for path in entries {
-            if results.len() >= max_results || visited >= FALLBACK_MAX_VISITED_ENTRIES {
+            if cancel.load(Ordering::Relaxed)
+                || results.len() >= max_results
+                || visited >= FALLBACK_MAX_VISITED_ENTRIES
+            {
                 break;
             }
             visited += 1;
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            let Some(name_bytes) = path.file_name().map(|n| n.as_bytes()) else {
                 continue;
             };
-            if name == ".git" {
+            if name_bytes == b".git" {
                 continue;
             }
-            if !include_hidden && name.starts_with('.') {
+            if !include_hidden && name_bytes.starts_with(b".") {
+                continue;
+            }
+            if crate::fs_ops::is_gvfs_path(&path) || is_pseudo_fs_path(&path) {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -189,7 +433,7 @@ fn search_file_contents_fallback(
             if meta.is_dir() {
                 stack.push(path);
             } else if meta.is_file() && meta.len() <= FALLBACK_MAX_FILE_BYTES {
-                search_single_file(&path, &needle, max_results, &mut results);
+                search_single_file(&path, &needle, max_results, cancel, &mut results);
             }
         }
     }
@@ -201,8 +445,12 @@ fn search_single_file(
     path: &Path,
     needle_lower: &str,
     max_results: usize,
+    cancel: &AtomicBool,
     results: &mut Vec<ContentMatch>,
 ) {
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
     let Ok(mut file) = File::open(path) else {
         return;
     };
@@ -214,7 +462,7 @@ fn search_single_file(
         match file.read(&mut sniff[sniff_len..]) {
             Ok(0) => break,
             Ok(n) => sniff_len += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return,
         }
     }
@@ -223,23 +471,38 @@ fn search_single_file(
     }
 
     let remaining = FALLBACK_MAX_FILE_BYTES.saturating_sub(sniff_len as u64);
-    let mut buf = Vec::with_capacity(sniff_len);
-    buf.extend_from_slice(&sniff[..sniff_len]);
-    if file.take(remaining).read_to_end(&mut buf).is_err() {
-        return;
-    }
-
-    let text = String::from_utf8_lossy(&buf);
+    let chained = Cursor::new(sniff[..sniff_len].to_vec()).chain(file.take(remaining));
+    let mut reader = BufReader::new(chained);
+    let mut raw_line = Vec::with_capacity(512);
+    let mut line_idx = 0usize;
     let mut file_matches = 0usize;
-    for (idx, line) in text.lines().enumerate() {
-        if results.len() >= max_results || file_matches >= MAX_MATCHES_PER_FILE {
+
+    loop {
+        if cancel.load(Ordering::Relaxed)
+            || results.len() >= max_results
+            || file_matches >= MAX_MATCHES_PER_FILE
+        {
             break;
         }
-        if crate::fs_ops::contains_ignore_case(line, needle_lower) {
+        let Ok(n) = read_bounded_line(&mut reader, &mut raw_line, MAX_LINE_BYTES) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        line_idx += 1;
+        if raw_line.last() == Some(&b'\n') {
+            raw_line.pop();
+        }
+        if raw_line.last() == Some(&b'\r') {
+            raw_line.pop();
+        }
+        let line = String::from_utf8_lossy(&raw_line);
+        if crate::fs_ops::contains_ignore_case(&line, needle_lower) {
             results.push(ContentMatch {
                 path: path.to_path_buf(),
-                line_number: idx + 1,
-                snippet: clean_snippet(line),
+                line_number: line_idx,
+                snippet: clean_snippet(&line),
             });
             file_matches += 1;
         }
@@ -260,7 +523,23 @@ fn clean_snippet(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn search_file_contents_fallback(
+        root: &Path,
+        query: &str,
+        include_hidden: bool,
+        max_results: usize,
+    ) -> Vec<ContentMatch> {
+        search_file_contents_fallback_with_cancel(
+            root,
+            query,
+            include_hidden,
+            max_results,
+            &AtomicBool::new(false),
+        )
+    }
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -355,6 +634,114 @@ mod tests {
         assert!(
             matches.iter().any(|m| m.path == f2),
             "subsequent UTF-8 file match must not be aborted by non-UTF-8 line: {matches:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_paths_with_colon_digits_and_non_utf8_filenames() {
+        let dir = unique_temp_dir("colon-nonutf8");
+        let ts_dir = dir.join("backup_12:30:45");
+        std::fs::create_dir_all(&ts_dir).unwrap();
+        let colon_file = ts_dir.join("a.txt");
+        std::fs::write(&colon_file, "line1\nline2\nline3\nline4\ntarget_colon_hit\n").unwrap();
+
+        let non_utf8_file = dir.join(OsStr::from_bytes(b"doc_\xff_test.txt"));
+        std::fs::write(&non_utf8_file, "nonutf8_target_hit\n").unwrap();
+
+        // Direct NUL parser check for colon-digits + non-UTF-8 path bytes.
+        let mut raw = b"backup_12:30:45/a.txt".to_vec();
+        raw.push(0);
+        raw.extend_from_slice(b"5:target_colon_hit");
+        let parsed = parse_rg_nul_line(&raw).expect("must parse NUL-delimited rg output");
+        assert_eq!(parsed.path, PathBuf::from("backup_12:30:45/a.txt"));
+        assert_eq!(parsed.line_number, 5);
+        assert_eq!(parsed.snippet, "target_colon_hit");
+
+        // End-to-end with rg (and fallback) on timestamped dir + non-UTF-8 path.
+        let hits = search_file_contents(&dir, "target_colon_hit", false, 20);
+        assert_eq!(hits.len(), 1, "colon path must match cleanly: {hits:?}");
+        assert_eq!(hits[0].path, colon_file);
+        assert_eq!(hits[0].line_number, 5);
+
+        let non_utf8_hits = search_file_contents(&dir, "nonutf8_target_hit", false, 20);
+        assert_eq!(non_utf8_hits.len(), 1);
+        assert_eq!(non_utf8_hits[0].path, non_utf8_file);
+
+        let fb_non_utf8 =
+            search_file_contents_fallback(&dir, "nonutf8_target_hit", false, 20);
+        assert_eq!(fb_non_utf8.len(), 1);
+        assert_eq!(fb_non_utf8[0].path, non_utf8_file);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounds_huge_minified_lines_and_handles_rg_exit_code_2_without_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. read_bounded_line caps buffer size and drains remainder to newline.
+        let mut huge = vec![b'x'; MAX_LINE_BYTES * 4];
+        huge.push(b'\n');
+        huge.extend_from_slice(b"second_line\n");
+        let mut reader = BufReader::new(Cursor::new(huge));
+        let mut buf = Vec::new();
+        let read1 = read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES).unwrap();
+        assert_eq!(read1, MAX_LINE_BYTES * 4 + 1);
+        assert_eq!(buf.len(), MAX_LINE_BYTES);
+        let read2 = read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES).unwrap();
+        assert_eq!(read2, b"second_line\n".len());
+        assert_eq!(buf, b"second_line\n");
+
+        // 2. rg exit code 2 with 0 matches returns Some(vec![]) instead of None (no fallback).
+        let dir = unique_temp_dir("rg-exit2");
+        let fake_rg = dir.join("fake_rg.sh");
+        std::fs::write(&fake_rg, "#!/bin/sh\nexit 2\n").unwrap();
+        std::fs::set_permissions(&fake_rg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = search_with_rg_bin(
+            &fake_rg,
+            &dir,
+            "anything",
+            false,
+            20,
+            &AtomicBool::new(false),
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            res,
+            Some(Vec::new()),
+            "rg exit code 2 must return Some(empty) rather than triggering redundant fallback"
+        );
+
+        // 3. Cancellation stops a slow rg process cleanly and returns promptly.
+        let slow_rg = dir.join("slow_rg.sh");
+        std::fs::write(&slow_rg, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&slow_rg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let cancelled = search_with_rg_bin(
+            &slow_rg,
+            &dir,
+            "anything",
+            false,
+            20,
+            &cancel,
+            Duration::from_secs(10),
+        );
+        let _ = trigger.join();
+        assert_eq!(cancelled, Some(Vec::new()));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancelled rg must be killed promptly, elapsed: {:?}",
+            started.elapsed()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

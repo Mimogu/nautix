@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -6,11 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::fs_ops;
 
 const CHUNK_SIZE: usize = 256 * 1024;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(40);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferOp {
@@ -279,32 +281,113 @@ impl ActiveTransfer {
     }
 }
 
-fn scan_total_bytes(sources: &[PathBuf]) -> u64 {
+impl Drop for ActiveTransfer {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn scan_source_bytes(
+    src: &Path,
+    cancel: &AtomicBool,
+    seen_hardlinks: &mut HashSet<(u64, u64)>,
+) -> u64 {
+    if cancel.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let Ok(root_meta) = fs::symlink_metadata(src) else {
+        return 0;
+    };
+    if root_meta.file_type().is_symlink() {
+        return 0;
+    }
+    if !root_meta.is_dir() {
+        if root_meta.nlink() > 1 && !seen_hardlinks.insert((root_meta.dev(), root_meta.ino())) {
+            return 0;
+        }
+        return root_meta.len();
+    }
+    if fs_ops::is_gvfs_path(src) {
+        return 0;
+    }
+
     let mut total = 0u64;
-    let mut stack: Vec<PathBuf> = sources.to_vec();
-    let mut visited = 0usize;
-    while let Some(p) = stack.pop() {
-        visited += 1;
-        if visited > 50_000 {
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+    visited_dirs.insert((root_meta.dev(), root_meta.ino()));
+    let mut stack = vec![src.to_path_buf()];
+    let mut checked = 0usize;
+
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
+        if fs_ops::is_gvfs_path(&dir) {
             continue;
         }
-        if meta.is_dir() {
-            if let Ok(rd) = fs::read_dir(&p) {
-                for entry in rd.flatten() {
-                    stack.push(entry.path());
-                }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            checked += 1;
+            if (checked & 1023) == 0 && cancel.load(Ordering::Relaxed) {
+                return total;
             }
-        } else {
-            total = total.saturating_add(meta.len());
+            let p = entry.path();
+            if fs_ops::is_gvfs_path(&p) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if visited_dirs.insert((meta.dev(), meta.ino())) {
+                    stack.push(p);
+                }
+            } else {
+                if meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+                total = total.saturating_add(meta.len());
+            }
         }
     }
     total
+}
+
+fn scan_sources_bytes(sources: &[PathBuf], cancel: &AtomicBool) -> (Vec<u64>, u64) {
+    let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+    let mut per_source = Vec::with_capacity(sources.len());
+    let mut total = 0u64;
+    for src in sources {
+        if cancel.load(Ordering::Relaxed) {
+            per_source.push(0);
+            continue;
+        }
+        let sz = scan_source_bytes(src, cancel, &mut seen_hardlinks);
+        per_source.push(sz);
+        total = total.saturating_add(sz);
+    }
+    (per_source, total)
+}
+
+fn remove_move_source(path: &Path) -> io::Result<()> {
+    match fs_ops::delete_permanently(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            if fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                fs_ops::make_dir_tree_writable(path);
+                fs_ops::delete_permanently(path)
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -320,7 +403,7 @@ impl TransferHooks {
     fn real() -> Self {
         Self {
             rename_no_replace: fs_ops::rename_no_replace,
-            remove_source: fs_ops::delete_permanently,
+            remove_source: remove_move_source,
             on_progress: noop_progress,
         }
     }
@@ -355,7 +438,7 @@ fn run_transfer_with_hooks(
     repaint_ctx: egui::Context,
     hooks: TransferHooks,
 ) {
-    let bytes_total = scan_total_bytes(&sources);
+    let (per_source_bytes, bytes_total) = scan_sources_bytes(&sources, &cancel);
     let items_total = sources.len();
     let mut bytes_done = 0u64;
     let mut ok_count = 0usize;
@@ -367,17 +450,23 @@ fn run_transfer_with_hooks(
     let mut cancelled_remaining: Vec<PathBuf> = Vec::new();
     let mut unremoved_move_sources: Vec<UnremovedMoveSource> = Vec::new();
     let mut sticky_policy: Option<ConflictAction> = None;
+    let mut last_progress_emit: Option<Instant> = None;
 
-    let emit_progress = |name: &str, done_items: usize, done_bytes: u64| {
-        let _ = event_tx.send(WorkerEvent::Progress(TransferProgress {
-            op,
-            current_name: name.to_owned(),
-            items_done: done_items,
-            items_total,
-            bytes_done: done_bytes,
-            bytes_total,
-        }));
-        repaint_ctx.request_repaint();
+    let mut emit_progress = |name: &str, done_items: usize, done_bytes: u64, force: bool| {
+        let should_send = force
+            || last_progress_emit.is_none_or(|t| t.elapsed() >= PROGRESS_EMIT_INTERVAL);
+        if should_send {
+            last_progress_emit = Some(Instant::now());
+            let _ = event_tx.send(WorkerEvent::Progress(TransferProgress {
+                op,
+                current_name: name.to_owned(),
+                items_done: done_items,
+                items_total,
+                bytes_done: done_bytes,
+                bytes_total,
+            }));
+            repaint_ctx.request_repaint();
+        }
         (hooks.on_progress)(name, &cancel);
     };
 
@@ -397,7 +486,7 @@ fn run_transfer_with_hooks(
             continue;
         }
 
-        emit_progress(&file_name, idx, bytes_done);
+        emit_progress(&file_name, idx, bytes_done, true);
 
         // Same-folder copy always receives a distinct sibling name before conflict handling.
         let mut dst = if op == TransferOp::Copy && is_same_dir {
@@ -483,7 +572,8 @@ fn run_transfer_with_hooks(
         }
 
         let mut partial_state = PartialDirState::default();
-        let mut progress = |name: &str, done| emit_progress(name, idx, done);
+        let src_prescanned_bytes = per_source_bytes.get(idx).copied().unwrap_or(0);
+        let mut progress = |name: &str, done| emit_progress(name, idx, done, false);
         let res: io::Result<MoveOutcome> = match (op, replacement.as_ref()) {
             (TransferOp::Copy, Some(old)) => copy_file_chunked(
                 src,
@@ -507,6 +597,7 @@ fn run_transfer_with_hooks(
                 src,
                 &dst,
                 old,
+                src_prescanned_bytes,
                 &cancel,
                 &mut bytes_done,
                 &mut partial_state,
@@ -556,7 +647,7 @@ fn run_transfer_with_hooks(
             }
         }
 
-        emit_progress(&file_name, idx + 1, bytes_done);
+        emit_progress(&file_name, idx + 1, bytes_done, true);
     }
 
     let report = TransferReport {
@@ -676,6 +767,7 @@ fn replace_file(
 #[derive(Clone, Copy)]
 struct CopyFileOps {
     set_permissions: fn(&File, fs::Permissions) -> io::Result<()>,
+    set_modified: fn(&File, SystemTime) -> io::Result<()>,
     sync_all: fn(&File) -> io::Result<()>,
     close_file: fn(File) -> io::Result<()>,
     post_close_len: fn(&Path) -> io::Result<u64>,
@@ -697,6 +789,7 @@ impl CopyFileOps {
     fn real() -> Self {
         Self {
             set_permissions: File::set_permissions,
+            set_modified: File::set_modified,
             sync_all: File::sync_all,
             close_file: close_file_checked,
             post_close_len: |path| fs::symlink_metadata(path).map(|m| m.len()),
@@ -779,6 +872,12 @@ fn copy_file_chunked_with(
             return Err(io::Error::other("Source size changed during copy"));
         }
         if let Err(err) = (ops.set_permissions)(&writer, meta.permissions())
+            && !fs_ops::is_nonfatal_fs_attr_error(&err)
+        {
+            return Err(err);
+        }
+        if let Ok(mtime) = meta.modified()
+            && let Err(err) = (ops.set_modified)(&writer, mtime)
             && !fs_ops::is_nonfatal_fs_attr_error(&err)
         {
             return Err(err);
@@ -909,6 +1008,9 @@ fn copy_chunked_recursive(
                 Err(e) => return Err(e),
             }
         }
+        if let Ok(mtime) = meta.modified() {
+            let _ = fs_ops::set_path_mtime(dst, mtime);
+        }
         let _ = fs::set_permissions(dst, meta.permissions());
         Ok(())
     } else if meta.is_file() {
@@ -926,6 +1028,7 @@ fn move_chunked_with(
     src: &Path,
     dst: &Path,
     old: Option<&fs::Metadata>,
+    src_prescanned_bytes: u64,
     cancel: &AtomicBool,
     bytes_done: &mut u64,
     partial: &mut PartialDirState,
@@ -952,13 +1055,12 @@ fn move_chunked_with(
     };
     match moved {
         Ok(()) => {
-            if let Ok(meta) = fs::symlink_metadata(dst) {
-                if meta.is_file() {
-                    *bytes_done = bytes_done.saturating_add(meta.len());
-                } else if meta.is_dir() {
-                    *bytes_done =
-                        bytes_done.saturating_add(scan_total_bytes(&[dst.to_path_buf()]));
-                }
+            if src_prescanned_bytes > 0 {
+                *bytes_done = bytes_done.saturating_add(src_prescanned_bytes);
+            } else if let Ok(meta) = fs::symlink_metadata(dst)
+                && meta.is_file()
+            {
+                *bytes_done = bytes_done.saturating_add(meta.len());
             }
             Ok(MoveOutcome::Completed)
         }
@@ -1009,6 +1111,7 @@ mod tests {
             src,
             dst,
             old,
+            0,
             cancel,
             bytes_done,
             &mut partial,
@@ -2015,6 +2118,180 @@ mod tests {
         .unwrap_err();
         assert_eq!(sync_err.raw_os_error(), Some(libc::ENOSPC));
         assert_eq!(fs::read(&sync_fail_dst).unwrap(), b"keep-old");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_preserves_mtime_and_tolerates_nonfatal_mtime_errors() {
+        let base = temp_dir("mtime-preserve");
+        let src_dir = base.join("src_dir");
+        fs::create_dir(&src_dir).unwrap();
+        let src_file = src_dir.join("old.txt");
+        fs::write(&src_file, b"ancient-data").unwrap();
+        let past = UNIX_EPOCH + Duration::from_secs(1_580_000_000);
+        fs_ops::set_path_mtime(&src_file, past).unwrap();
+        fs_ops::set_path_mtime(&src_dir, past).unwrap();
+
+        let dst_dir = base.join("dst_dir");
+        let cancel = AtomicBool::new(false);
+        let mut bytes_done = 0u64;
+        let mut partial = PartialDirState::default();
+        copy_chunked_recursive(
+            &src_dir,
+            &dst_dir,
+            &cancel,
+            &mut bytes_done,
+            &mut partial,
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::metadata(dst_dir.join("old.txt"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_580_000_000
+        );
+        assert_eq!(
+            fs::metadata(&dst_dir)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_580_000_000
+        );
+
+        // Non-fatal EOPNOTSUPP on set_modified (e.g. FAT/FUSE) must not fail copy.
+        fn mtime_eopnotsupp(_f: &File, _t: SystemTime) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+        }
+        let dst_fat = base.join("fat.txt");
+        copy_file_chunked_with(
+            &src_file,
+            &dst_fat,
+            None,
+            &cancel,
+            &mut 0,
+            &mut |_, _| {},
+            CopyFileOps {
+                set_modified: mtime_eopnotsupp,
+                ..CopyFileOps::real()
+            },
+        )
+        .expect("non-fatal set_modified error must not abort copy");
+        assert_eq!(fs::read(&dst_fat).unwrap(), b"ancient-data");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_total_bytes_dedups_hardlinks_honors_cancel_and_skips_gvfs() {
+        let base = temp_dir("scan-dedup");
+        let f1 = base.join("a.bin");
+        fs::write(&f1, vec![1u8; 4096]).unwrap();
+        let hl = base.join("a_hardlink.bin");
+        fs::hard_link(&f1, &hl).unwrap();
+        let f2 = base.join("b.bin");
+        fs::write(&f2, vec![2u8; 1024]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        assert_eq!(scan_sources_bytes(std::slice::from_ref(&base), &cancel).1, 4096 + 1024);
+
+        // Pre-set cancel returns 0 immediately.
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(scan_sources_bytes(std::slice::from_ref(&base), &cancelled).1, 0);
+
+        // GVFS mount paths return 0 without walking.
+        assert_eq!(
+            scan_sources_bytes(
+                &[PathBuf::from("/run/user/1000/gvfs/mtp:host=phone/DCIM")],
+                &cancel
+            )
+            .1,
+            0
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cross_device_move_removes_readonly_0555_source_dir_and_drop_cancels() {
+        fn exdev_rename(_src: &Path, _dst: &Path) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EXDEV))
+        }
+
+        let base = temp_dir("exdev-ro555");
+        let src = base.join("ro_folder");
+        let dst_parent = base.join("target");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst_parent).unwrap();
+        fs::write(src.join("file.txt"), b"hello-ro").unwrap();
+
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let (tx, rx) = mpsc::channel();
+            let (_rtx, rrx) = mpsc::channel();
+            run_transfer_with_hooks(
+                TransferOp::Move,
+                vec![src.clone()],
+                dst_parent.clone(),
+                Arc::new(AtomicBool::new(false)),
+                tx,
+                rrx,
+                egui::Context::default(),
+                TransferHooks {
+                    rename_no_replace: exdev_rename,
+                    ..TransferHooks::real()
+                },
+            );
+            let Some(WorkerEvent::Finished {
+                event: TransferEvent::Finished { ok_count, errors, .. },
+                ..
+            }) = rx.iter().last()
+            else {
+                panic!("expected Finished event");
+            };
+            assert_eq!(ok_count, 1, "errors: {errors:?}");
+            assert!(errors.is_empty());
+            assert!(!src.exists(), "0o555 source dir must be removed after EXDEV move");
+            assert_eq!(
+                fs::read(dst_parent.join("ro_folder/file.txt")).unwrap(),
+                b"hello-ro"
+            );
+            fs_ops::make_dir_tree_writable(&dst_parent.join("ro_folder"));
+        }
+
+        // Dropping ActiveTransfer sets cancel_flag = true.
+        let (event_tx, event_rx) = mpsc::channel();
+        let (resolve_tx, _resolve_rx) = mpsc::channel();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let xfer = ActiveTransfer {
+            progress: TransferProgress {
+                op: TransferOp::Copy,
+                current_name: String::new(),
+                items_done: 0,
+                items_total: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+            },
+            pending_conflict: None,
+            cancel_flag: Arc::clone(&cancel_flag),
+            resolve_tx,
+            event_rx,
+            report: None,
+        };
+        drop(event_tx);
+        drop(xfer);
+        assert!(cancel_flag.load(Ordering::Relaxed));
 
         let _ = fs::remove_dir_all(&base);
     }
