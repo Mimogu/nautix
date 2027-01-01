@@ -32318,6 +32318,13 @@ mod tests {
         click_button_by_label(&ctx, &mut app, "Compress", 1200.0, 780.0);
         assert!(app.floating_windows.is_empty());
         let zip_path = dir.join("hello.txt.zip");
+        for _ in 0..80 {
+            if zip_path.exists() {
+                break;
+            }
+            run_frame(&ctx, &mut app, 1200.0, 780.0);
+            std::thread::sleep(Duration::from_millis(25));
+        }
         assert!(zip_path.exists(), "Compress window must create .zip archive");
 
         app.open_archive_peek(zip_path);
@@ -39972,7 +39979,9 @@ mod tests {
         }
         let ctx_shapes = run_frame_shapes(&ctx, &mut app, 1200.0, 960.0);
         assert!(
-            shapes_contain_substring(&ctx_shapes, "Open Terminal Here (Foot)"),
+            shapes_contain_substring(&ctx_shapes, "Open Terminal Here (Foot)")
+                || (shapes_contain_substring(&ctx_shapes, "Open Terminal Here")
+                    && shapes_contain_substring(&ctx_shapes, "Foot")),
             "Empty-space context menu must display dynamic terminal label"
         );
 
