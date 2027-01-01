@@ -673,6 +673,57 @@ fn replace_file(
     result
 }
 
+#[derive(Clone, Copy)]
+struct CopyFileOps {
+    set_permissions: fn(&File, fs::Permissions) -> io::Result<()>,
+    sync_all: fn(&File) -> io::Result<()>,
+    close_file: fn(File) -> io::Result<()>,
+    post_close_len: fn(&Path) -> io::Result<u64>,
+}
+
+fn close_file_checked(file: File) -> io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    let fd = file.into_raw_fd();
+    // SAFETY: `fd` is uniquely owned after `into_raw_fd()` and closed exactly once.
+    // On Linux, never retry `close(2)` after error (including EINTR) as the fd is already released.
+    if unsafe { libc::close(fd) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+impl CopyFileOps {
+    fn real() -> Self {
+        Self {
+            set_permissions: File::set_permissions,
+            sync_all: File::sync_all,
+            close_file: close_file_checked,
+            post_close_len: |path| fs::symlink_metadata(path).map(|m| m.len()),
+        }
+    }
+}
+
+fn verify_copied_output_len(
+    dst: &Path,
+    bytes_written: u64,
+    expected_len: u64,
+    reported_len: Option<u64>,
+) -> io::Result<()> {
+    if bytes_written != expected_len {
+        return Err(io::Error::other("Source size changed during copy"));
+    }
+    match reported_len {
+        Some(len) if len == expected_len => Ok(()),
+        // On uncached GVFS/FUSE/MTP sequential write streams only, stat can report 0
+        // immediately after a clean close even when all expected bytes were written.
+        // Never tolerate 0 on local filesystems or failed stat (`None`) anywhere.
+        Some(0) if fs_ops::is_gvfs_path(dst) => Ok(()),
+        None => Err(io::Error::other("Could not verify copied file size after close")),
+        Some(_) => Err(io::Error::other("Copied file size did not match source")),
+    }
+}
+
 fn copy_file_chunked(
     src: &Path,
     dst: &Path,
@@ -681,32 +732,80 @@ fn copy_file_chunked(
     bytes_done: &mut u64,
     on_progress: &mut impl FnMut(&str, u64),
 ) -> io::Result<()> {
+    copy_file_chunked_with(
+        src,
+        dst,
+        old,
+        cancel,
+        bytes_done,
+        on_progress,
+        CopyFileOps::real(),
+    )
+}
+
+fn copy_file_chunked_with(
+    src: &Path,
+    dst: &Path,
+    old: Option<&fs::Metadata>,
+    cancel: &AtomicBool,
+    bytes_done: &mut u64,
+    on_progress: &mut impl FnMut(&str, u64),
+    ops: CopyFileOps,
+) -> io::Result<()> {
     let mut reader = File::open(src)?;
     let meta = reader.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::other("Expected a regular file"));
     }
+    let is_gvfs_dst = fs_ops::is_gvfs_path(dst);
     // Only publish a replacement after every write has succeeded. Exclusive creation
     // also protects an unoccupied destination that appeared after conflict checking.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let output = if old.is_some() {
         dst.with_file_name(format!(
-            ".rust-fm-{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+            ".rust-fm-{}-{}.part",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ))
     } else {
         dst.to_owned()
     };
     let mut writer = File::options().write(true).create_new(true).mode(0o600).open(&output)?;
-    let result = (|| {
-        stream_contents(src, &mut reader, &mut writer, cancel, bytes_done, on_progress)?;
-        if reader.metadata()?.len() != meta.len() || writer.metadata()?.len() != meta.len() {
+    let owned_id = writer.metadata().ok().map(|m| (m.dev(), m.ino()));
+    let write_res = (|| -> io::Result<u64> {
+        let bytes_written =
+            stream_contents(src, &mut reader, &mut writer, cancel, bytes_done, on_progress)?;
+        if bytes_written != meta.len() || reader.metadata()?.len() != meta.len() {
             return Err(io::Error::other("Source size changed during copy"));
         }
-        writer.set_permissions(meta.permissions())?;
+        if let Err(err) = (ops.set_permissions)(&writer, meta.permissions())
+            && !fs_ops::is_nonfatal_fs_attr_error(&err)
+        {
+            return Err(err);
+        }
+        writer.flush()?;
+        if (old.is_some() || is_gvfs_dst)
+            && let Err(err) = (ops.sync_all)(&writer)
+            && !fs_ops::is_nonfatal_fs_attr_error(&err)
+        {
+            return Err(err);
+        }
+        Ok(bytes_written)
+    })();
+    // Explicitly check `close(2)` rather than silently dropping `writer` so delayed
+    // FUSE/MTP/SMB/NFS flush errors (`EIO`/`ENOSPC`) abort and trigger cleanup before
+    // any overwrite swap or cross-device source deletion.
+    let close_res = (ops.close_file)(writer);
+
+    let result = (|| -> io::Result<()> {
+        let bytes_written = write_res?;
+        close_res?;
+        let reported_len = (ops.post_close_len)(&output).ok();
+        verify_copied_output_len(dst, bytes_written, meta.len(), reported_len)?;
         if let Some(old) = old {
-            writer.sync_all()?;
             check_unchanged(src, &meta)?;
-            replace_file(&output, &writer.metadata()?, dst, old, cancel)?;
+            let output_meta = fs::symlink_metadata(&output)?;
+            replace_file(&output, &output_meta, dst, old, cancel)?;
             // `replace_file` exchanged output with dst; output now holds the old content,
             // so remove it to complete the replacement.
             let _ = fs::remove_file(&output);
@@ -714,8 +813,8 @@ fn copy_file_chunked(
         Ok(())
     })();
     if result.is_err()
-        && let (Ok(owned), Ok(current)) = (writer.metadata(), fs::symlink_metadata(&output))
-        && (owned.dev(), owned.ino()) == (current.dev(), current.ino())
+        && let (Some(owned), Ok(current)) = (owned_id, fs::symlink_metadata(&output))
+        && owned == (current.dev(), current.ino())
     {
         let _ = fs::remove_file(&output);
     }
@@ -729,12 +828,13 @@ fn stream_contents(
     cancel: &AtomicBool,
     bytes_done: &mut u64,
     on_progress: &mut impl FnMut(&str, u64),
-) -> io::Result<()> {
+) -> io::Result<u64> {
     let name = src
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
+    let mut written_this_file = 0u64;
     let mut buf = vec![0u8; CHUNK_SIZE];
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -745,10 +845,11 @@ fn stream_contents(
             break;
         }
         writer.write_all(&buf[..n])?;
+        written_this_file = written_this_file.saturating_add(n as u64);
         *bytes_done = bytes_done.saturating_add(n as u64);
         on_progress(&name, *bytes_done);
     }
-    Ok(())
+    Ok(written_this_file)
 }
 
 fn copy_chunked_recursive(
@@ -1604,6 +1705,316 @@ mod tests {
             }) if errors.is_empty()
         ));
         assert_eq!(fs::read(&file).unwrap(), b"note-bytes");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_file_chunked_tolerates_fuse_attr_errors_and_uncached_zero_len() {
+        let base = temp_dir("fuse-copy-resilience");
+        let src = base.join("photo.jpg");
+        let payload = b"jpeg-stream-payload-1234567890";
+        fs::write(&src, payload).unwrap();
+
+        fn perm_eopnotsupp(_f: &File, _p: fs::Permissions) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+        }
+        fn perm_enosys(_f: &File, _p: fs::Permissions) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+        }
+        fn perm_eperm(_f: &File, _p: fs::Permissions) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        }
+        fn perm_einval(_f: &File, _p: fs::Permissions) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        }
+        fn sync_einval(_f: &File) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        }
+        fn sync_eopnotsupp(_f: &File) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+        }
+        fn zero_post_len(_p: &Path) -> io::Result<u64> {
+            Ok(0)
+        }
+        fn truncated_post_len(_p: &Path) -> io::Result<u64> {
+            Ok(3)
+        }
+        fn fatal_perm_eio(_f: &File, _p: fs::Permissions) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        }
+        fn fatal_sync_enospc(_f: &File) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        }
+        fn stat_fails_eio(_p: &Path) -> io::Result<u64> {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        }
+        fn close_fails_enospc(f: File) -> io::Result<()> {
+            let _ = close_file_checked(f);
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        }
+
+        // Direct unit tests for verify_copied_output_len GVFS vs local gating.
+        let local_dst = Path::new("/tmp/local-dest.jpg");
+        let gvfs_dst = Path::new("/run/user/1000/gvfs/mtp:host=phone/DCIM/photo.jpg");
+        let expected = payload.len() as u64;
+
+        // Local paths: reject Some(0) (for non-empty) and reject None.
+        assert!(verify_copied_output_len(local_dst, expected, expected, Some(expected)).is_ok());
+        assert!(verify_copied_output_len(local_dst, 0, 0, Some(0)).is_ok());
+        assert!(verify_copied_output_len(local_dst, expected, expected, Some(0)).is_err());
+        assert!(verify_copied_output_len(local_dst, expected, expected, None).is_err());
+        assert!(verify_copied_output_len(local_dst, expected, expected, Some(3)).is_err());
+
+        // GVFS paths: tolerate Some(0) ONLY when bytes_written == expected_len; still reject None & mismatches.
+        assert!(verify_copied_output_len(gvfs_dst, expected, expected, Some(0)).is_ok());
+        assert!(verify_copied_output_len(gvfs_dst, expected - 1, expected, Some(0)).is_err());
+        assert!(verify_copied_output_len(gvfs_dst, expected, expected, None).is_err());
+        assert!(verify_copied_output_len(gvfs_dst, expected, expected, Some(3)).is_err());
+
+        // Non-fatal set_permissions errors must succeed on any target when real length matches.
+        for (idx, set_perm_fn) in [
+            perm_eopnotsupp as fn(&File, fs::Permissions) -> io::Result<()>,
+            perm_enosys,
+            perm_eperm,
+            perm_einval,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dst = base.join(format!("out-{idx}.jpg"));
+            let cancel = AtomicBool::new(false);
+            let mut done = 0u64;
+            copy_file_chunked_with(
+                &src,
+                &dst,
+                None,
+                &cancel,
+                &mut done,
+                &mut |_, _| {},
+                CopyFileOps {
+                    set_permissions: set_perm_fn,
+                    sync_all: sync_einval,
+                    ..CopyFileOps::real()
+                },
+            )
+            .expect("non-fatal chmod error must not abort copy");
+            assert_eq!(done, expected);
+            assert_eq!(fs::read(&dst).unwrap(), payload);
+        }
+
+        // Local path MUST reject post_close_len == 0 AND failed stat (None) and clean up partial output!
+        let local_zero_dst = base.join("local-zero.jpg");
+        assert!(
+            copy_file_chunked_with(
+                &src,
+                &local_zero_dst,
+                None,
+                &AtomicBool::new(false),
+                &mut 0,
+                &mut |_, _| {},
+                CopyFileOps {
+                    post_close_len: zero_post_len,
+                    ..CopyFileOps::real()
+                },
+            )
+            .is_err(),
+            "local copy must reject 0-byte post-close stat for non-empty file"
+        );
+        assert!(
+            !local_zero_dst.exists(),
+            "local 0-byte truncation must clean up partial destination"
+        );
+
+        let local_stat_err_dst = base.join("local-stat-err.jpg");
+        assert!(
+            copy_file_chunked_with(
+                &src,
+                &local_stat_err_dst,
+                None,
+                &AtomicBool::new(false),
+                &mut 0,
+                &mut |_, _| {},
+                CopyFileOps {
+                    post_close_len: stat_fails_eio,
+                    ..CopyFileOps::real()
+                },
+            )
+            .is_err(),
+            "failed post-close stat (None) must abort copy"
+        );
+        assert!(!local_stat_err_dst.exists());
+
+        // Delayed close(2) error (ENOSPC/EIO on FUSE/NFS/SMB release) must abort and clean up!
+        let close_err_dst = base.join("close-fail.jpg");
+        let close_err = copy_file_chunked_with(
+            &src,
+            &close_err_dst,
+            None,
+            &AtomicBool::new(false),
+            &mut 0,
+            &mut |_, _| {},
+            CopyFileOps {
+                close_file: close_fails_enospc,
+                ..CopyFileOps::real()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(close_err.raw_os_error(), Some(libc::ENOSPC));
+        assert!(
+            !close_err_dst.exists(),
+            "delayed close(2) error must clean up partial destination"
+        );
+
+        // Delayed close(2) error on overwrite must preserve the original destination!
+        let close_overwrite_dst = base.join("close-overwrite.jpg");
+        fs::write(&close_overwrite_dst, b"keep-me-safe").unwrap();
+        let old_close_meta = fs::metadata(&close_overwrite_dst).unwrap();
+        let close_ow_err = copy_file_chunked_with(
+            &src,
+            &close_overwrite_dst,
+            Some(&old_close_meta),
+            &AtomicBool::new(false),
+            &mut 0,
+            &mut |_, _| {},
+            CopyFileOps {
+                close_file: close_fails_enospc,
+                ..CopyFileOps::real()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(close_ow_err.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(fs::read(&close_overwrite_dst).unwrap(), b"keep-me-safe");
+
+        // When XDG_RUNTIME_DIR is a writable isolated temp dir, verify a GVFS destination
+        // tolerates post_close_len == 0 after a clean close, while still rejecting stat failure (None).
+        if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        {
+            let gvfs_dir = rt
+                .join("gvfs")
+                .join(format!("rust-fm-xfer-gvfs-{}", std::process::id()));
+            if fs::create_dir_all(&gvfs_dir).is_ok() {
+                let gvfs_file = gvfs_dir.join("streamed.jpg");
+                assert!(fs_ops::is_gvfs_path(&gvfs_file));
+                copy_file_chunked_with(
+                    &src,
+                    &gvfs_file,
+                    None,
+                    &AtomicBool::new(false),
+                    &mut 0,
+                    &mut |_, _| {},
+                    CopyFileOps {
+                        set_permissions: perm_eopnotsupp,
+                        sync_all: sync_eopnotsupp,
+                        post_close_len: zero_post_len,
+                        ..CopyFileOps::real()
+                    },
+                )
+                .expect("GVFS path should tolerate uncached 0-byte post-close stat");
+                assert_eq!(fs::read(&gvfs_file).unwrap(), payload);
+
+                let gvfs_stat_err = gvfs_dir.join("stat-err.jpg");
+                assert!(
+                    copy_file_chunked_with(
+                        &src,
+                        &gvfs_stat_err,
+                        None,
+                        &AtomicBool::new(false),
+                        &mut 0,
+                        &mut |_, _| {},
+                        CopyFileOps {
+                            post_close_len: stat_fails_eio,
+                            ..CopyFileOps::real()
+                        },
+                    )
+                    .is_err(),
+                    "GVFS path must still reject failed post-close stat (None)"
+                );
+                assert!(!gvfs_stat_err.exists());
+                let _ = fs::remove_dir_all(&gvfs_dir);
+            }
+        }
+
+        // Overwrite path tolerates non-fatal sync_all and set_permissions errors.
+        let overwrite_dst = base.join("existing.jpg");
+        fs::write(&overwrite_dst, b"old-bytes").unwrap();
+        let old_meta = fs::metadata(&overwrite_dst).unwrap();
+        copy_file_chunked_with(
+            &src,
+            &overwrite_dst,
+            Some(&old_meta),
+            &AtomicBool::new(false),
+            &mut 0,
+            &mut |_, _| {},
+            CopyFileOps {
+                set_permissions: perm_eopnotsupp,
+                sync_all: sync_eopnotsupp,
+                ..CopyFileOps::real()
+            },
+        )
+        .expect("overwrite should tolerate non-fatal sync_all/set_permissions errors");
+        assert_eq!(fs::read(&overwrite_dst).unwrap(), payload);
+
+        // Fatal I/O errors (EIO on chmod, ENOSPC on sync_all, or nonzero size mismatch)
+        // must still fail AND clean up the partial destination file.
+        let bad_perm_dst = base.join("fatal-perm.jpg");
+        let err = copy_file_chunked_with(
+            &src,
+            &bad_perm_dst,
+            None,
+            &AtomicBool::new(false),
+            &mut 0,
+            &mut |_, _| {},
+            CopyFileOps {
+                set_permissions: fatal_perm_eio,
+                ..CopyFileOps::real()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(!bad_perm_dst.exists(), "partial file must be cleaned up on EIO");
+
+        let bad_len_dst = base.join("bad-len.jpg");
+        assert!(
+            copy_file_chunked_with(
+                &src,
+                &bad_len_dst,
+                None,
+                &AtomicBool::new(false),
+                &mut 0,
+                &mut |_, _| {},
+                CopyFileOps {
+                    post_close_len: truncated_post_len,
+                    ..CopyFileOps::real()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            !bad_len_dst.exists(),
+            "partial file must be cleaned up on non-zero length mismatch"
+        );
+
+        let sync_fail_dst = base.join("sync-fail.jpg");
+        fs::write(&sync_fail_dst, b"keep-old").unwrap();
+        let old_sync_meta = fs::metadata(&sync_fail_dst).unwrap();
+        let sync_err = copy_file_chunked_with(
+            &src,
+            &sync_fail_dst,
+            Some(&old_sync_meta),
+            &AtomicBool::new(false),
+            &mut 0,
+            &mut |_, _| {},
+            CopyFileOps {
+                sync_all: fatal_sync_enospc,
+                ..CopyFileOps::real()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(sync_err.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(fs::read(&sync_fail_dst).unwrap(), b"keep-old");
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -551,10 +551,21 @@ fn classify_and_sort_apps(apps: &mut [DesktopApp], mime: &str, gio_info: &GioMim
 
 /// Launch `paths` with `app`, preferring `gio launch <desktop_path> <paths...>`
 /// (which natively handles Flatpak `--file-forwarding @@u %U @@` and paths with spaces),
-/// falling back to direct `Exec=` tokenization if `gio launch` fails.
+/// falling back to direct `Exec=` tokenization if `gio` cannot be spawned.
+///
+/// Always launches detached via `fs_ops::spawn_detached` so external apps or slow
+/// D-Bus activations never block the UI thread or accumulate zombies.
 pub fn launch_with_desktop_app(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), String> {
+    launch_with_desktop_app_using(Path::new("gio"), app, paths)
+}
+
+fn launch_with_desktop_app_using(
+    gio_bin: &Path,
+    app: &DesktopApp,
+    paths: &[PathBuf],
+) -> Result<(), String> {
     if app.desktop_path.is_file() {
-        let mut cmd = Command::new("gio");
+        let mut cmd = Command::new(gio_bin);
         cmd.args(["launch", "--"])
             .arg(&app.desktop_path)
             .args(paths)
@@ -562,9 +573,7 @@ pub fn launch_with_desktop_app(app: &DesktopApp, paths: &[PathBuf]) -> Result<()
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        if let Ok(status) = cmd.status()
-            && status.success()
-        {
+        if crate::fs_ops::spawn_detached(&mut cmd).is_ok() {
             return Ok(());
         }
     }
@@ -1188,6 +1197,98 @@ Exec=/usr/bin/code --new-window
         let apps = scan_desktop_dirs(std::slice::from_ref(&dir));
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "DemoApp");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_with_desktop_app_is_non_blocking_and_falls_back_when_gio_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rust-fm-openwith-nonblock-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let desktop_file = dir.join("slow.desktop");
+        fs::write(
+            &desktop_file,
+            "[Desktop Entry]\nType=Application\nName=SlowApp\nExec=true %f\n",
+        )
+        .unwrap();
+
+        // Fake `gio` that takes 2s before exiting: launch must return immediately (non-blocking).
+        let slow_gio = dir.join("fake-gio.sh");
+        let gio_marker = dir.join("gio-called");
+        fs::write(
+            &slow_gio,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\nsleep 2\n",
+                gio_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&slow_gio, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let app = DesktopApp {
+            desktop_id: "slow.desktop".into(),
+            desktop_path: desktop_file.clone(),
+            name: "SlowApp".into(),
+            generic_name: String::new(),
+            exec: "true %f".into(),
+            mime_types: Vec::new(),
+            is_default: false,
+            is_recommended: false,
+        };
+        let target = dir.join("sample.txt");
+        fs::write(&target, b"hello").unwrap();
+
+        let start = Instant::now();
+        launch_with_desktop_app_using(&slow_gio, &app, std::slice::from_ref(&target))
+            .expect("detached gio launch should succeed immediately");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "launch_with_desktop_app must not block UI thread; took {elapsed:?}"
+        );
+
+        // Wait briefly for the detached fake `gio` to write its marker so we know it ran.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !gio_marker.exists() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(gio_marker.exists(), "detached gio launch should have executed");
+
+        // When `gio` binary is missing, falls back cleanly to Exec= tokenization (non-blocking).
+        let fallback_marker = dir.join("fallback-called");
+        let fallback_app = DesktopApp {
+            desktop_id: "fallback.desktop".into(),
+            desktop_path: desktop_file,
+            name: "FallbackApp".into(),
+            generic_name: String::new(),
+            exec: format!("sh -c 'echo \"$1\" > \"{}\"' sh %f", fallback_marker.display()),
+            mime_types: Vec::new(),
+            is_default: false,
+            is_recommended: false,
+        };
+        let missing_gio = dir.join("does-not-exist-gio");
+        launch_with_desktop_app_using(&missing_gio, &fallback_app, std::slice::from_ref(&target))
+            .expect("Exec fallback should succeed when gio is unavailable");
+
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 && !fallback_marker.exists() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            fallback_marker.exists(),
+            "Exec fallback should have executed when gio was missing"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

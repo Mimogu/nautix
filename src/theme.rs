@@ -570,7 +570,7 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     visuals.window_fill = if p.is_light {
         p.surface_lowest
     } else {
-        p.surface_high
+        p.surface
     };
     visuals.extreme_bg_color = p.bg_surface;
     visuals.faint_bg_color = p.bg_panel;
@@ -605,9 +605,13 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     visuals.selection.bg_fill = p.primary_container;
     visuals.selection.stroke = egui::Stroke::new(1.0, p.accent);
 
-    // Clean Dolphin/Breeze widget states (8px controls, subtle borders, crisp hover/active)
+    // Clean Dolphin/Breeze widget states (8px controls, crisp Material 3 borders & hover/active).
+    // Note: egui checkboxes & radio buttons paint their unchecked box/circle with
+    // `widgets.inactive.bg_fill` + `bg_stroke`, whereas standard buttons use `weak_bg_fill`.
     let subtle_stroke = egui::Stroke::new(0.75, p.outline_variant);
-    let inactive_fill = if p.is_light {
+    let control_stroke = egui::Stroke::new(1.25, p.outline);
+    let inactive_control_fill = p.surface_lowest;
+    let inactive_btn_fill = if p.is_light {
         p.surface
     } else {
         p.surface_high
@@ -619,9 +623,9 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
     visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
 
-    visuals.widgets.inactive.bg_fill = inactive_fill;
-    visuals.widgets.inactive.weak_bg_fill = inactive_fill;
-    visuals.widgets.inactive.bg_stroke = subtle_stroke;
+    visuals.widgets.inactive.bg_fill = inactive_control_fill;
+    visuals.widgets.inactive.weak_bg_fill = inactive_btn_fill;
+    visuals.widgets.inactive.bg_stroke = control_stroke;
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
     visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
 
@@ -661,24 +665,35 @@ pub fn apply_theme_scaled(ctx: &egui::Context, id: ThemeId, font_scale: f32) {
         style.spacing.indent = 18.0;
         style.spacing.interact_size = egui::vec2(36.0, 26.0);
 
-        // Smooth floating Dolphin / Material 3 scrollbars with clear light & dark visibility
+        // Smooth floating Dolphin / Breeze scrollbars with crisp dark & light contrast,
+        // disabled edge fade (so top/bottom list rows stay crisp), and desktop non-bounce bounds.
         style.spacing.scroll = egui::style::ScrollStyle {
             floating: true,
-            bar_width: 7.5,
-            handle_min_length: 30.0,
+            bar_width: 9.0,
+            handle_min_length: 36.0,
             bar_inner_margin: 3.0,
             bar_outer_margin: 2.0,
             floating_width: 5.0,
             floating_allocated_width: 0.0,
             foreground_color: true,
             dormant_background_opacity: 0.0,
-            active_background_opacity: if is_light { 0.22 } else { 0.28 },
-            interact_background_opacity: if is_light { 0.36 } else { 0.45 },
-            dormant_handle_opacity: if is_light { 0.28 } else { 0.22 },
-            active_handle_opacity: if is_light { 0.62 } else { 0.58 },
-            interact_handle_opacity: 0.88,
+            active_background_opacity: if is_light { 0.24 } else { 0.28 },
+            interact_background_opacity: if is_light { 0.38 } else { 0.46 },
+            dormant_handle_opacity: if is_light { 0.32 } else { 0.26 },
+            active_handle_opacity: if is_light { 0.66 } else { 0.62 },
+            interact_handle_opacity: 0.92,
+            fade: egui::style::ScrollFadeStyle {
+                strength: 0.0,
+                size: 0.0,
+            },
+            kinetic: egui::style::KineticScrollStyle {
+                rubber_band: false,
+                ..egui::style::KineticScrollStyle::default()
+            },
             ..egui::style::ScrollStyle::floating()
         };
+        style.scroll_animation =
+            egui::style::ScrollAnimation::new(1600.0, egui::Rangef::new(0.09, 0.20));
 
         // Crisp Material 3 typography scale (scaled by user font_scale 0.85..=1.35)
         style.text_styles.insert(
@@ -1189,6 +1204,19 @@ mod tests {
             assert_eq!(style.visuals.window_corner_radius, egui::CornerRadius::same(14));
             assert_eq!(style.visuals.menu_corner_radius, egui::CornerRadius::same(12));
             assert_eq!(style.visuals.widgets.inactive.corner_radius, egui::CornerRadius::same(8));
+            // Dolphin/Breeze floating scrollbar invariants
+            let sc = style.spacing.scroll;
+            assert!(sc.floating);
+            assert_eq!(sc.bar_width, 9.0);
+            assert_eq!(sc.floating_width, 5.0);
+            assert_eq!(sc.handle_min_length, 36.0);
+            assert_eq!(sc.fade.strength, 0.0);
+            assert_eq!(sc.fade.size, 0.0);
+            assert!(!sc.kinetic.rubber_band);
+            assert!(sc.dormant_handle_opacity >= 0.25);
+            assert!(sc.interact_handle_opacity >= 0.90);
+            assert!((style.scroll_animation.duration.min - 0.09).abs() < 0.001);
+            assert!((style.scroll_animation.duration.max - 0.20).abs() < 0.001);
 
             cur = cur.next();
         }

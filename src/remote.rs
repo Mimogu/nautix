@@ -1,12 +1,36 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 const ALLOWED_SCHEMES: &[&str] = &[
-    "sftp://", "smb://", "dav://", "davs://", "ftp://", "ftps://", "mtp://", "nfs://",
+    "sftp://",
+    "ssh://",
+    "smb://",
+    "dav://",
+    "davs://",
+    "ftp://",
+    "ftps://",
+    "ftpis://",
+    "mtp://",
+    "nfs://",
 ];
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_FUSE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_PROMPT_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+const MAX_INTERACTIVE_AUTH_ROUNDS: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteMount {
@@ -28,125 +52,466 @@ pub enum RemoteEvent {
     Error(String),
 }
 
+/// Structured options for connecting to a remote server without placing passwords in argv.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RemoteConnectOptions {
+    pub uri: String,
+    pub username: Option<String>,
+    pub domain: Option<String>,
+    pub password: Option<String>,
+    pub anonymous: bool,
+    pub accept_host_key: bool,
+}
+
+impl fmt::Debug for RemoteConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteConnectOptions")
+            .field("uri", &redact_uri_credentials(&self.uri))
+            .field("username", &self.username)
+            .field("domain", &self.domain)
+            .field(
+                "password",
+                &self.password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("anonymous", &self.anonymous)
+            .field("accept_host_key", &self.accept_host_key)
+            .finish()
+    }
+}
+
+impl RemoteConnectOptions {
+    pub fn from_uri(uri: impl Into<String>) -> Self {
+        Self {
+            uri: uri.into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Kind of interactive prompt emitted by `gio mount` while connecting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemotePromptKind {
+    Credentials {
+        ask_user: bool,
+        ask_domain: bool,
+        ask_password: bool,
+        default_user: Option<String>,
+        default_domain: Option<String>,
+    },
+    HostKey {
+        message: String,
+        choices: Vec<String>,
+        is_mismatch: bool,
+    },
+    Question {
+        message: String,
+        choices: Vec<String>,
+    },
+}
+
+/// Request delivered from `RemoteWorker` to the UI when `gio mount` needs interactive input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePromptRequest {
+    pub id: u64,
+    pub uri: String,
+    pub message: String,
+    pub kind: RemotePromptKind,
+}
+
+/// User response sent back to `RemoteWorker` via `respond_prompt`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum RemotePromptResponse {
+    Credentials {
+        username: Option<String>,
+        domain: Option<String>,
+        password: Option<String>,
+        anonymous: bool,
+    },
+    /// 1-based choice index matching `RemotePromptKind::{HostKey, Question}::choices`.
+    Choice(usize),
+    Cancel,
+}
+
+impl fmt::Debug for RemotePromptResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Credentials {
+                username,
+                domain,
+                password,
+                anonymous,
+            } => f
+                .debug_struct("Credentials")
+                .field("username", username)
+                .field("domain", domain)
+                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .field("anonymous", anonymous)
+                .finish(),
+            Self::Choice(idx) => f.debug_tuple("Choice").field(idx).finish(),
+            Self::Cancel => f.write_str("Cancel"),
+        }
+    }
+}
+
 enum RemoteCommand {
-    Connect(String),
-    Disconnect(String),
+    Connect(RemoteConnectOptions),
+    Disconnect {
+        target: String,
+        mount_path: Option<PathBuf>,
+        force: bool,
+    },
     Refresh,
+}
+
+#[derive(Clone, Debug)]
+struct RemoteWorkerConfig {
+    gio_bin: PathBuf,
+    gvfs_dir_override: Option<PathBuf>,
+    connect_timeout: Duration,
+    unmount_timeout: Duration,
+    fuse_wait_timeout: Duration,
+    poll_interval: Duration,
+    prompt_wait_timeout: Duration,
+}
+
+impl Default for RemoteWorkerConfig {
+    fn default() -> Self {
+        Self {
+            gio_bin: PathBuf::from("gio"),
+            gvfs_dir_override: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            unmount_timeout: DEFAULT_UNMOUNT_TIMEOUT,
+            fuse_wait_timeout: DEFAULT_FUSE_WAIT_TIMEOUT,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            prompt_wait_timeout: DEFAULT_PROMPT_WAIT_TIMEOUT,
+        }
+    }
 }
 
 pub struct RemoteWorker {
     cmd_tx: Sender<RemoteCommand>,
     ev_rx: Receiver<RemoteEvent>,
+    prompt_rx: Receiver<RemotePromptRequest>,
+    prompt_resp_tx: Sender<(u64, RemotePromptResponse)>,
+    cancel_flag: Arc<AtomicBool>,
+    busy_flag: Arc<AtomicBool>,
+    interactive_prompts: Arc<AtomicBool>,
 }
 
 impl RemoteWorker {
     pub fn new(repaint_ctx: egui::Context) -> Self {
+        Self::with_config(repaint_ctx, RemoteWorkerConfig::default())
+    }
+
+    fn with_config(repaint_ctx: egui::Context, config: RemoteWorkerConfig) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<RemoteCommand>();
         let (ev_tx, ev_rx) = mpsc::channel::<RemoteEvent>();
+        let (prompt_tx, prompt_rx) = mpsc::channel::<RemotePromptRequest>();
+        let (prompt_resp_tx, prompt_resp_rx) = mpsc::channel::<(u64, RemotePromptResponse)>();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let busy_flag = Arc::new(AtomicBool::new(false));
+        let interactive_prompts = Arc::new(AtomicBool::new(false));
+        let next_prompt_id = Arc::new(AtomicU64::new(1));
+
+        let worker_cancel = Arc::clone(&cancel_flag);
+        let worker_busy = Arc::clone(&busy_flag);
+        let worker_interactive = Arc::clone(&interactive_prompts);
+        let worker_prompt_id = Arc::clone(&next_prompt_id);
 
         let _ = thread::Builder::new()
             .name("rust-fm-remote".to_owned())
             .spawn(move || {
-                while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
-                        RemoteCommand::Refresh => {
-                            let mounts = list_gvfs_mounts();
-                            let _ = ev_tx.send(RemoteEvent::MountsUpdated(mounts));
-                        }
-                        RemoteCommand::Connect(raw_uri) => match validate_remote_uri(&raw_uri) {
-                            Err(err) => {
-                                let _ = ev_tx.send(RemoteEvent::Error(err));
-                            }
-                            Ok(uri) => {
-                                let before: HashSet<PathBuf> = list_gvfs_mounts()
-                                    .into_iter()
-                                    .map(|m| m.mount_path)
-                                    .collect();
-                                match run_gio_mount(&uri) {
-                                    Ok(()) => {
-                                        let after = list_gvfs_mounts();
-                                        let mount_path = find_mounted_path(&after, &before, &uri);
-                                        let _ = ev_tx.send(RemoteEvent::MountsUpdated(after));
-                                        let _ = ev_tx.send(RemoteEvent::Connected {
-                                            uri: redact_uri_credentials(&uri),
-                                            mount_path,
-                                        });
+                // Startup auto-scan: populate already-mounted GVFS remote shares immediately.
+                let mut last_mounts = scan_mounts_with_config(&config);
+                let _ = ev_tx.send(RemoteEvent::MountsUpdated(last_mounts.clone()));
+                repaint_ctx.request_repaint();
+
+                loop {
+                    match cmd_rx.recv_timeout(config.poll_interval) {
+                        Ok(cmd) => {
+                            worker_cancel.store(false, Ordering::SeqCst);
+                            match cmd {
+                                RemoteCommand::Refresh => {
+                                    let mounts = scan_mounts_with_config(&config);
+                                    last_mounts = mounts.clone();
+                                    let _ = ev_tx.send(RemoteEvent::MountsUpdated(mounts));
+                                }
+                                RemoteCommand::Connect(opts) => {
+                                    worker_busy.store(true, Ordering::SeqCst);
+                                    // Drain any stale prompt responses from an earlier operation.
+                                    while prompt_resp_rx.try_recv().is_ok() {}
+                                    match validate_remote_uri(&opts.uri) {
+                                        Err(err) => {
+                                            let _ = ev_tx.send(RemoteEvent::Error(err));
+                                        }
+                                        Ok(validated_uri) => {
+                                            let mut clean_opts = opts;
+                                            clean_opts.uri = validated_uri;
+                                            let gvfs_dir = resolve_gvfs_dir(&config);
+                                            let before: HashSet<PathBuf> = gvfs_dir
+                                                .as_deref()
+                                                .map(list_all_gvfs_paths_in)
+                                                .unwrap_or_default();
+                                            let prompt_ctx = PromptChannel {
+                                                enabled: &worker_interactive,
+                                                next_id: &worker_prompt_id,
+                                                req_tx: &prompt_tx,
+                                                resp_rx: &prompt_resp_rx,
+                                                repaint_ctx: &repaint_ctx,
+                                                timeout: config.prompt_wait_timeout,
+                                            };
+                                            match run_gio_mount_with_config(
+                                                &clean_opts,
+                                                &config,
+                                                &worker_cancel,
+                                                &prompt_ctx,
+                                            ) {
+                                                Ok(effective_uri) => {
+                                                    let (after, mount_path) =
+                                                        wait_for_mounted_path(
+                                                            &config,
+                                                            &before,
+                                                            &effective_uri,
+                                                            &worker_cancel,
+                                                        );
+                                                    last_mounts = after.clone();
+                                                    let _ = ev_tx
+                                                        .send(RemoteEvent::MountsUpdated(after));
+                                                    let _ = ev_tx.send(RemoteEvent::Connected {
+                                                        uri: redact_uri_credentials(&effective_uri),
+                                                        mount_path,
+                                                    });
+                                                }
+                                                Err(err) => {
+                                                    let _ = ev_tx.send(RemoteEvent::Error(err));
+                                                }
+                                            }
+                                        }
                                     }
-                                    Err(err) => {
-                                        let _ = ev_tx.send(RemoteEvent::Error(err));
+                                    worker_busy.store(false, Ordering::SeqCst);
+                                }
+                                RemoteCommand::Disconnect {
+                                    target,
+                                    mount_path,
+                                    force,
+                                } => {
+                                    worker_busy.store(true, Ordering::SeqCst);
+                                    let trimmed = target.trim().to_owned();
+                                    if trimmed.is_empty() && mount_path.is_none() {
+                                        let _ = ev_tx.send(RemoteEvent::Error(
+                                            "Cannot disconnect empty remote target".to_owned(),
+                                        ));
+                                    } else {
+                                        let current_mounts = scan_mounts_with_config(&config);
+                                        let effective_target = resolve_unmount_target(
+                                            &trimmed,
+                                            mount_path.as_deref(),
+                                            &current_mounts,
+                                        );
+                                        let display_target = if !trimmed.is_empty() {
+                                            redact_uri_credentials(&trimmed)
+                                        } else {
+                                            redact_uri_credentials(&effective_target)
+                                        };
+                                        match run_gio_unmount_with_config(
+                                            &effective_target,
+                                            force,
+                                            &config,
+                                            &worker_cancel,
+                                        ) {
+                                            Ok(()) => {
+                                                let after = scan_mounts_with_config(&config);
+                                                last_mounts = after.clone();
+                                                let _ = ev_tx
+                                                    .send(RemoteEvent::MountsUpdated(after));
+                                                let _ = ev_tx.send(RemoteEvent::Disconnected {
+                                                    target: display_target,
+                                                });
+                                            }
+                                            Err(err) => {
+                                                let _ = ev_tx.send(RemoteEvent::Error(err));
+                                            }
+                                        }
                                     }
+                                    worker_busy.store(false, Ordering::SeqCst);
                                 }
                             }
-                        },
-                        RemoteCommand::Disconnect(target) => {
-                            let trimmed = target.trim().to_owned();
-                            if trimmed.is_empty() {
-                                let _ = ev_tx.send(RemoteEvent::Error(
-                                    "Cannot disconnect empty remote target".to_owned(),
-                                ));
-                            } else {
-                                match run_gio_unmount(&trimmed) {
-                                    Ok(()) => {
-                                        let after = list_gvfs_mounts();
-                                        let _ = ev_tx.send(RemoteEvent::MountsUpdated(after));
-                                        let _ = ev_tx.send(RemoteEvent::Disconnected {
-                                            target: redact_uri_credentials(&trimmed),
-                                        });
-                                    }
-                                    Err(err) => {
-                                        let _ = ev_tx.send(RemoteEvent::Error(err));
-                                    }
-                                }
+                            repaint_ctx.request_repaint();
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            let current = scan_mounts_with_config(&config);
+                            if current != last_mounts {
+                                last_mounts = current.clone();
+                                let _ = ev_tx.send(RemoteEvent::MountsUpdated(current));
+                                repaint_ctx.request_repaint();
                             }
                         }
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
-                    repaint_ctx.request_repaint();
                 }
             });
 
-        Self { cmd_tx, ev_rx }
+        Self {
+            cmd_tx,
+            ev_rx,
+            prompt_rx,
+            prompt_resp_tx,
+            cancel_flag,
+            busy_flag,
+            interactive_prompts,
+        }
     }
 
+    #[cfg(test)]
     pub fn connect(&self, uri: String) {
-        let _ = self.cmd_tx.send(RemoteCommand::Connect(uri));
+        self.connect_with_options(RemoteConnectOptions::from_uri(uri));
     }
 
-    pub fn disconnect(&self, uri_or_path: String) {
-        let _ = self.cmd_tx.send(RemoteCommand::Disconnect(uri_or_path));
+    pub fn connect_with_options(&self, opts: RemoteConnectOptions) {
+        let _ = self.cmd_tx.send(RemoteCommand::Connect(opts));
+    }
+
+    #[cfg(test)]
+    pub fn disconnect_with_force(&self, uri_or_path: String, force: bool) {
+        let _ = self.cmd_tx.send(RemoteCommand::Disconnect {
+            target: uri_or_path,
+            mount_path: None,
+            force,
+        });
+    }
+
+    pub fn disconnect_mount(&self, mount: &RemoteMount, force: bool) {
+        let _ = self.cmd_tx.send(RemoteCommand::Disconnect {
+            target: mount.uri.clone(),
+            mount_path: Some(mount.mount_path.clone()),
+            force,
+        });
     }
 
     pub fn refresh(&self) {
         let _ = self.cmd_tx.send(RemoteCommand::Refresh);
     }
 
+    pub fn cancel_active(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        let _ = self.prompt_resp_tx.send((0, RemotePromptResponse::Cancel));
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy_flag.load(Ordering::SeqCst)
+    }
+
+    /// Enables live UI prompt forwarding via `poll_prompt()` / `respond_prompt()`.
+    /// Disabled by default until the UI hooks up the prompt modal so non-interactive
+    /// callers immediately receive an actionable error instead of waiting for a UI response.
+    pub fn set_interactive_prompts(&self, enabled: bool) {
+        self.interactive_prompts.store(enabled, Ordering::SeqCst);
+    }
+
     pub fn poll(&self) -> Option<RemoteEvent> {
         self.ev_rx.try_recv().ok()
     }
+
+    pub fn poll_prompt(&self) -> Option<RemotePromptRequest> {
+        self.prompt_rx.try_recv().ok()
+    }
+
+    pub fn respond_prompt(&self, id: u64, response: RemotePromptResponse) {
+        let _ = self.prompt_resp_tx.send((id, response));
+    }
+}
+
+/// Returns `true` if `input` starts with a supported remote URI scheme.
+pub fn is_remote_uri(input: &str) -> bool {
+    let trimmed = input.trim();
+    let Some(sep) = trimmed.find("://") else {
+        return false;
+    };
+    let scheme = format!("{}://", trimmed[..sep].to_ascii_lowercase());
+    ALLOWED_SCHEMES.contains(&scheme.as_str())
+}
+
+/// Returns `true` if `uri` targets a portable USB GVFS backend managed in the Drives sidebar.
+pub fn is_portable_uri(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    lower.starts_with("mtp://") || lower.starts_with("gphoto2://") || lower.starts_with("afc://")
 }
 
 /// Redacts inline password credentials (`scheme://user:pass@host/...` -> `scheme://user:***@host/...`)
 /// so cleartext passwords are never exposed in status bars, error banners, or logs.
+/// Handles adversarial passwords containing `@`, `:`, `/`, `?`, `#`, `]`, `)`, `>`, quotes, and spaces.
 pub fn redact_uri_credentials(uri: &str) -> String {
     let Some(scheme_end) = uri.find("://") else {
         return uri.to_owned();
     };
+    let scheme = &uri[..scheme_end];
     let after_scheme = &uri[scheme_end + 3..];
+    if after_scheme.is_empty() {
+        return uri.to_owned();
+    }
+
     let auth_end = after_scheme
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..auth_end];
-    let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return uri.to_owned();
-    };
-    let Some((user, _pass)) = userinfo.split_once(':') else {
-        return uri.to_owned();
-    };
-    let rest = &after_scheme[auth_end..];
-    if user.is_empty() {
-        format!("{}://***@{host}{rest}", &uri[..scheme_end])
-    } else {
-        format!("{}://{user}:***@{host}{rest}", &uri[..scheme_end])
+
+    if let Some((userinfo, host)) = authority.rsplit_once('@') {
+        let Some((user, _pass)) = userinfo.split_once(':') else {
+            return uri.to_owned();
+        };
+        let rest = &after_scheme[auth_end..];
+        return if user.is_empty() {
+            format!("{scheme}://***@{host}{rest}")
+        } else {
+            format!("{scheme}://{user}:***@{host}{rest}")
+        };
     }
+
+    // Fallback for unencoded passwords containing `/`, `?`, or `#` (e.g. `sftp://alice:p/ass@host/dir`).
+    if !authority.starts_with('[')
+        && let Some((user, after_colon)) = authority.split_once(':')
+        && !is_valid_port_str(after_colon)
+        && let Some(at_pos) = find_credential_at_separator(after_scheme, user.len() + 1)
+    {
+        let after_at = &after_scheme[at_pos + 1..];
+        return if user.is_empty() {
+            format!("{scheme}://***@{after_at}")
+        } else {
+            format!("{scheme}://{user}:***@{after_at}")
+        };
+    }
+
+    uri.to_owned()
+}
+
+fn find_credential_at_separator(after_scheme: &str, search_from: usize) -> Option<usize> {
+    if search_from >= after_scheme.len() {
+        return None;
+    }
+    // Look for `@` followed by a plausible host segment (non-empty, not starting with whitespace or `/`).
+    let mut best = None;
+    for (rel_idx, ch) in after_scheme[search_from..].char_indices() {
+        if ch != '@' {
+            continue;
+        }
+        let abs_idx = search_from + rel_idx;
+        let tail = &after_scheme[abs_idx + 1..];
+        let host_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        let host_cand = &tail[..host_end];
+        if !host_cand.is_empty() && !host_cand.chars().any(char::is_whitespace) {
+            best = Some(abs_idx);
+            // Stop at the first plausible `@host` if the rest looks like a URI path/authority,
+            // unless another `@` immediately follows in a hostless credential segment.
+            if host_cand.contains('.')
+                || host_cand.starts_with('[')
+                || host_cand.contains(':')
+                || host_end < tail.len()
+            {
+                return Some(abs_idx);
+            }
+        }
+    }
+    best
 }
 
 fn redact_embedded_uris(text: &str) -> String {
@@ -154,14 +519,19 @@ fn redact_embedded_uris(text: &str) -> String {
     let mut cursor = text;
     while let Some(idx) = cursor.find("://") {
         let token_start = cursor[..idx]
-            .rfind(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | '<' | '['))
+            .rfind(|c: char| {
+                c.is_whitespace() || matches!(c, '\'' | '"' | '(' | '<' | '[' | '`' | '{')
+            })
             .map(|p| p + 1)
             .unwrap_or(0);
         out.push_str(&cursor[..token_start]);
         let candidate = &cursor[token_start..];
-        let token_end = candidate
-            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | '>' | ']'))
-            .unwrap_or(candidate.len());
+        let opening_delim = if token_start > 0 {
+            cursor[..token_start].chars().next_back()
+        } else {
+            None
+        };
+        let token_end = find_embedded_uri_end(candidate, opening_delim);
         out.push_str(&redact_uri_credentials(&candidate[..token_end]));
         cursor = &candidate[token_end..];
     }
@@ -169,8 +539,98 @@ fn redact_embedded_uris(text: &str) -> String {
     out
 }
 
-/// Validates that `uri` uses a supported remote scheme (`sftp://`, `smb://`, `dav://`, `davs://`,
-/// `ftp://`, `ftps://`, `mtp://`, `nfs://`) and has a non-empty host/target.
+fn find_embedded_uri_end(candidate: &str, opening_delim: Option<char>) -> usize {
+    let line_end = candidate
+        .find(['\n', '\r'])
+        .unwrap_or(candidate.len());
+    let line = &candidate[..line_end];
+    let Some(scheme_end) = line.find("://") else {
+        return line_end;
+    };
+    let after_scheme_start = scheme_end + 3;
+    let after_scheme = &line[after_scheme_start..];
+
+    let closing_quote = match opening_delim {
+        Some('\'') => Some('\''),
+        Some('"') => Some('"'),
+        Some('`') => Some('`'),
+        Some('(') => Some(')'),
+        Some('<') => Some('>'),
+        _ => None,
+    };
+
+    // Determine whether this URI contains inline `user:pass@...` where `pass` might contain
+    // delimiters such as `]`, `)`, `>`, quotes, or spaces.
+    let first_sep = after_scheme
+        .find(['/', '?', '#', ' ', '\t'])
+        .unwrap_or(after_scheme.len());
+    let head = &after_scheme[..first_sep];
+    let maybe_has_cred_colon = !head.starts_with('[')
+        && head
+            .split_once(':')
+            .is_some_and(|(u, rest)| !u.contains('@') && !is_valid_port_str(rest));
+
+    let min_end_after_host = if maybe_has_cred_colon {
+        // Find an `@host` before GIO's `": "` error separator or matching closing quote.
+        let search_limit = line[after_scheme_start..]
+            .find(": ")
+            .map(|p| after_scheme_start + p)
+            .unwrap_or(line.len());
+        let search_slice = &line[after_scheme_start..search_limit];
+        if let Some(at_rel) = search_slice.rfind('@') {
+            let host_start = after_scheme_start + at_rel + 1;
+            let host_tail = &line[host_start..];
+            // Advance past IPv6 `[...]` if present so `]` in host doesn't prematurely split.
+            if host_tail.starts_with('[')
+                && let Some(cb) = host_tail.find(']')
+            {
+                host_start + cb + 1
+            } else {
+                host_start
+            }
+        } else {
+            after_scheme_start
+        }
+    } else if after_scheme.starts_with('[')
+        && let Some(cb) = after_scheme.find(']')
+    {
+        after_scheme_start + cb + 1
+    } else {
+        after_scheme_start
+    };
+
+    // Scan forward from `min_end_after_host` for a normal URI terminator.
+    let mut i = min_end_after_host;
+    while i < line.len() {
+        let rest = &line[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch.is_whitespace() {
+            return i;
+        }
+        if Some(ch) == closing_quote {
+            return i;
+        }
+        if matches!(ch, '\'' | '"' | ')' | '>' | ']') {
+            return i;
+        }
+        if ch == ':' && rest.starts_with(": ") {
+            return i;
+        }
+        i += ch.len_utf8();
+    }
+    line.len()
+}
+
+fn redact_literal_secret(text: &str, secret: Option<&str>) -> String {
+    let Some(s) = secret.filter(|s| !s.is_empty()) else {
+        return text.to_owned();
+    };
+    text.replace(s, "***")
+}
+
+/// Validates that `uri` uses a supported remote scheme (`sftp://`, `ssh://`, `smb://`, `dav://`,
+/// `davs://`, `ftp://`, `ftps://`, `ftpis://`, `mtp://`, `nfs://`) and has a syntactically valid
+/// host/device authority and optional numeric port (`1..=65535`).
 pub fn validate_remote_uri(uri: &str) -> Result<String, String> {
     let trimmed = uri.trim();
     if trimmed.is_empty() {
@@ -178,6 +638,11 @@ pub fn validate_remote_uri(uri: &str) -> Result<String, String> {
     }
     if trimmed.chars().any(|c| c.is_control()) {
         return Err("Remote URI contains invalid control characters".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err(
+            "Remote URI contains spaces or whitespace (percent-encode spaces as %20)".to_owned(),
+        );
     }
 
     let Some(sep_idx) = trimmed.find("://") else {
@@ -189,27 +654,270 @@ pub fn validate_remote_uri(uri: &str) -> Result<String, String> {
     let scheme_lower = format!("{}://", trimmed[..sep_idx].to_ascii_lowercase());
     if !ALLOWED_SCHEMES.contains(&scheme_lower.as_str()) {
         return Err(format!(
-            "Unsupported remote scheme '{}'. Supported: sftp, smb, dav, davs, ftp, ftps, mtp, nfs",
+            "Unsupported remote scheme '{}'. Supported: sftp, ssh, smb, dav, davs, ftp, ftps, ftpis, mtp, nfs",
             &trimmed[..sep_idx]
         ));
     }
 
     let rest = &trimmed[sep_idx + 3..];
-    let authority = rest.split('/').next().unwrap_or("");
-    let host_part = authority
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() {
+        return Err("Remote URI must include a host or device name".to_owned());
+    }
+
+    let host_port = authority
         .rsplit_once('@')
         .map(|(_, h)| h)
         .unwrap_or(authority);
-    if host_part.trim().is_empty() {
+    if host_port.is_empty() {
         return Err("Remote URI must include a host or device name".to_owned());
     }
+
+    let is_mtp = scheme_lower == "mtp://";
+    validate_host_port(host_port, is_mtp)?;
 
     Ok(format!("{scheme_lower}{rest}"))
 }
 
-/// Scans `$XDG_RUNTIME_DIR/gvfs` for active GVFS remote mounts.
-pub fn list_gvfs_mounts() -> Vec<RemoteMount> {
-    let Some(gvfs_dir) = gvfs_runtime_dir() else {
+fn is_valid_port_str(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u16>().is_ok_and(|p| p >= 1)
+}
+
+fn validate_host_port(host_port: &str, allow_mtp_usb_bracket: bool) -> Result<(), String> {
+    if host_port.starts_with('[') {
+        let Some(close_idx) = host_port.find(']') else {
+            return Err("Remote URI has malformed IPv6 brackets (missing closing ']')".to_owned());
+        };
+        let inner = &host_port[1..close_idx];
+        if inner.is_empty() || inner.contains('[') || inner.contains(']') {
+            return Err("Remote URI bracketed host is empty or malformed".to_owned());
+        }
+        let valid_bracketed = if allow_mtp_usb_bracket && inner.to_ascii_lowercase().starts_with("usb:") {
+            inner.len() > 4
+        } else {
+            inner.contains(':')
+                && inner.chars().all(|c| {
+                    c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%' | '-' | '_' | '~')
+                })
+        };
+        if !valid_bracketed {
+            return Err("Remote URI has an invalid IPv6 host address".to_owned());
+        }
+
+        let after_bracket = &host_port[close_idx + 1..];
+        if !after_bracket.is_empty() {
+            let Some(port_str) = after_bracket.strip_prefix(':') else {
+                return Err("Remote URI has unexpected characters after IPv6 host".to_owned());
+            };
+            if !is_valid_port_str(port_str) {
+                return Err("Remote URI has an invalid port (expected 1-65535)".to_owned());
+            }
+        }
+        return Ok(());
+    }
+
+    if host_port.contains('[') || host_port.contains(']') {
+        return Err("Remote URI has malformed brackets in host".to_owned());
+    }
+
+    if let Some((host, port_str)) = host_port.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(
+                "IPv6 hosts must be enclosed in square brackets (e.g. sftp://[::1]/)".to_owned(),
+            );
+        }
+        if host.is_empty() {
+            return Err("Remote URI must include a host name before ':'".to_owned());
+        }
+        if !is_valid_port_str(port_str) {
+            // Never echo raw `port_str` — it may be an inline password prefix when an unencoded
+            // `/` split `user:pass/rest@host` before `@`.
+            return Err(
+                "Remote URI has an invalid port (expected 1-65535); percent-encode special characters in passwords or use the password field"
+                    .to_owned(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Strips any inline `:password` from `uri`, returning `(clean_uri, extracted_password)`.
+/// Safe for UI fields (e.g. `Ctrl+L` -> `ConnectServer`) so cleartext passwords are moved into
+/// the masked password input instead of rendered in the URI box.
+pub fn strip_uri_password(uri: &str) -> (String, Option<String>) {
+    let (clean, _, _, pass) = split_uri_credentials(uri);
+    (clean, pass)
+}
+
+/// Strips any inline `:password` from `uri` so passwords are NEVER passed in `gio` argv,
+/// returning `(clean_uri, extracted_domain, extracted_user, extracted_password)`.
+fn split_uri_credentials(
+    uri: &str,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    let Some(scheme_end) = uri.find("://") else {
+        return (uri.to_owned(), None, None, None);
+    };
+    let scheme = &uri[..scheme_end];
+    let after_scheme = &uri[scheme_end + 3..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let rest = &after_scheme[auth_end..];
+
+    if let Some((userinfo, host_port)) = authority.rsplit_once('@') {
+        let (user_domain, password) = match userinfo.split_once(':') {
+            Some((ud, pass)) => (ud, Some(crate::trash_ops::percent_decode(pass))),
+            None => (userinfo, None),
+        };
+
+        let (domain, user) = if scheme.eq_ignore_ascii_case("smb")
+            && let Some((d, u)) = user_domain.split_once(';')
+        {
+            (
+                (!d.is_empty()).then(|| crate::trash_ops::percent_decode(d)),
+                (!u.is_empty()).then(|| crate::trash_ops::percent_decode(u)),
+            )
+        } else {
+            (
+                None,
+                (!user_domain.is_empty()).then(|| crate::trash_ops::percent_decode(user_domain)),
+            )
+        };
+
+        let clean_uri = if user_domain.is_empty() {
+            format!("{scheme}://{host_port}{rest}")
+        } else {
+            format!("{scheme}://{user_domain}@{host_port}{rest}")
+        };
+
+        return (clean_uri, domain, user, password);
+    }
+
+    // Fallback for unencoded passwords containing `/`, `?`, or `#` (e.g. `sftp://alice:p/ass@host/dir`).
+    if !authority.starts_with('[')
+        && let Some((user_domain, after_colon)) = authority.split_once(':')
+        && !is_valid_port_str(after_colon)
+        && let Some(at_pos) = find_credential_at_separator(after_scheme, user_domain.len() + 1)
+    {
+        let raw_pass = &after_scheme[user_domain.len() + 1..at_pos];
+        let after_at = &after_scheme[at_pos + 1..];
+        let (domain, user) = if scheme.eq_ignore_ascii_case("smb")
+            && let Some((d, u)) = user_domain.split_once(';')
+        {
+            (
+                (!d.is_empty()).then(|| crate::trash_ops::percent_decode(d)),
+                (!u.is_empty()).then(|| crate::trash_ops::percent_decode(u)),
+            )
+        } else {
+            (
+                None,
+                (!user_domain.is_empty()).then(|| crate::trash_ops::percent_decode(user_domain)),
+            )
+        };
+        let clean_uri = if user_domain.is_empty() {
+            format!("{scheme}://{after_at}")
+        } else {
+            format!("{scheme}://{user_domain}@{after_at}")
+        };
+        return (
+            clean_uri,
+            domain,
+            user,
+            Some(crate::trash_ops::percent_decode(raw_pass)),
+        );
+    }
+
+    (uri.to_owned(), None, None, None)
+}
+
+fn validate_credential_field(label: &str, value: Option<&str>) -> Result<(), String> {
+    if let Some(v) = value
+        && v.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+    {
+        return Err(format!(
+            "Invalid {label}: newline or NUL control characters are not allowed"
+        ));
+    }
+    Ok(())
+}
+
+fn replace_uri_user_domain(
+    clean_uri: &str,
+    username: Option<&str>,
+    domain: Option<&str>,
+) -> String {
+    let Some(scheme_end) = clean_uri.find("://") else {
+        return clean_uri.to_owned();
+    };
+    let scheme = &clean_uri[..scheme_end];
+    let after_scheme = &clean_uri[scheme_end + 3..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let rest = &after_scheme[auth_end..];
+    let stripped = format!("{scheme}://{host_port}{rest}");
+    inject_uri_user_domain(&stripped, username, domain)
+}
+
+/// Injects `username` (and SMB `domain`) into a clean URI when the URI authority does not
+/// already specify a user, so GVFS connects as the intended user without exposing passwords.
+fn inject_uri_user_domain(
+    clean_uri: &str,
+    username: Option<&str>,
+    domain: Option<&str>,
+) -> String {
+    let user = username.map(str::trim).filter(|s| !s.is_empty());
+    let dom = domain.map(str::trim).filter(|s| !s.is_empty());
+    if user.is_none() && dom.is_none() {
+        return clean_uri.to_owned();
+    }
+    let Some(scheme_end) = clean_uri.find("://") else {
+        return clean_uri.to_owned();
+    };
+    let scheme = &clean_uri[..scheme_end];
+    let after_scheme = &clean_uri[scheme_end + 3..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.contains('@') {
+        return clean_uri.to_owned();
+    }
+    let rest = &after_scheme[auth_end..];
+    let is_smb = scheme.eq_ignore_ascii_case("smb");
+    let userinfo = match (is_smb, dom, user) {
+        (true, Some(d), Some(u)) => {
+            format!(
+                "{};{}",
+                percent_encode_userinfo(d),
+                percent_encode_userinfo(u)
+            )
+        }
+        (_, _, Some(u)) => percent_encode_userinfo(u),
+        _ => return clean_uri.to_owned(),
+    };
+    format!("{scheme}://{userinfo}@{authority}{rest}")
+}
+
+fn resolve_gvfs_dir(config: &RemoteWorkerConfig) -> Option<PathBuf> {
+    if let Some(ref dir) = config.gvfs_dir_override {
+        return dir.is_dir().then(|| dir.clone());
+    }
+    gvfs_runtime_dir()
+}
+
+fn scan_mounts_with_config(config: &RemoteWorkerConfig) -> Vec<RemoteMount> {
+    let Some(gvfs_dir) = resolve_gvfs_dir(config) else {
         return Vec::new();
     };
     list_gvfs_mounts_in(&gvfs_dir)
@@ -219,16 +927,24 @@ fn gvfs_runtime_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
         && !dir.is_empty()
     {
-        return Some(PathBuf::from(dir).join("gvfs"));
+        let candidate = PathBuf::from(dir).join("gvfs");
+        return candidate.is_dir().then_some(candidate);
     }
     // SAFETY: `geteuid` is always safe to call and has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let fallback = PathBuf::from(format!("/run/user/{uid}/gvfs"));
-    if fallback.is_dir() {
-        Some(fallback)
-    } else {
-        None
-    }
+    fallback.is_dir().then_some(fallback)
+}
+
+fn list_all_gvfs_paths_in(gvfs_dir: &Path) -> HashSet<PathBuf> {
+    let Ok(read_dir) = std::fs::read_dir(gvfs_dir) else {
+        return HashSet::new();
+    };
+    read_dir
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+        .map(|e| e.path())
+        .collect()
 }
 
 fn list_gvfs_mounts_in(gvfs_dir: &Path) -> Vec<RemoteMount> {
@@ -265,20 +981,94 @@ fn list_gvfs_mounts_in(gvfs_dir: &Path) -> Vec<RemoteMount> {
     mounts
 }
 
-fn parse_gvfs_dir_name(dir_name: &str) -> (String, String) {
-    let Some((raw_scheme, params_str)) = dir_name.split_once(':') else {
-        return (dir_name.to_owned(), dir_name.to_owned());
-    };
+fn percent_encode_userinfo(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_encode_path_segments(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn format_uri_host(host: &str) -> String {
+    if host.starts_with('[') && host.ends_with(']') {
+        host.to_owned()
+    } else if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        let mut out = String::with_capacity(host.len());
+        for &b in host.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct GvfsDirSpec {
+    scheme: String,
+    host: String,
+    share: String,
+    user: String,
+    domain: String,
+    port: Option<u16>,
+    prefix: String,
+}
+
+fn split_gvfs_params(params: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in params.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&params[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= params.len() {
+        parts.push(&params[start..]);
+    }
+    parts
+}
+
+fn parse_gvfs_dir_spec(dir_name: &str) -> Option<GvfsDirSpec> {
+    let (raw_scheme, params_str) = dir_name.split_once(':')?;
 
     let mut host = String::new();
     let mut server = String::new();
     let mut share = String::new();
     let mut user = String::new();
+    let mut domain = String::new();
     let mut port = String::new();
     let mut ssl = false;
     let mut prefix = String::new();
+    let mut mountpoint = String::new();
 
-    for kv in params_str.split(',') {
+    for kv in split_gvfs_params(params_str) {
         if let Some((k, v)) = kv.split_once('=') {
             let decoded = crate::trash_ops::percent_decode(v);
             match k {
@@ -286,95 +1076,313 @@ fn parse_gvfs_dir_name(dir_name: &str) -> (String, String) {
                 "server" => server = decoded,
                 "share" => share = decoded,
                 "user" => user = decoded,
+                "domain" => domain = decoded,
                 "port" => port = decoded,
-                "ssl" => ssl = decoded == "true",
+                "ssl" => ssl = decoded.eq_ignore_ascii_case("true"),
                 "prefix" => prefix = decoded,
+                "mountpoint" => mountpoint = decoded,
                 _ => {}
             }
         }
     }
 
-    let scheme = match raw_scheme {
-        "smb-share" => "smb",
-        "dav" if ssl => "davs",
-        "ftp" if ssl => "ftps",
-        other => other,
+    let raw_lower = raw_scheme.to_ascii_lowercase();
+    let scheme = match raw_lower.as_str() {
+        "smb-share" | "smb-server" | "smb-network" => "smb".to_owned(),
+        "dav" if ssl => "davs".to_owned(),
+        "ftp" if ssl => "ftps".to_owned(),
+        other => other.to_owned(),
     };
 
     let target_host = if !host.is_empty() { host } else { server };
-    if target_host.is_empty() {
-        return (dir_name.to_owned(), format!("{scheme}://{params_str}"));
+    let effective_prefix = if !prefix.is_empty() {
+        prefix
+    } else {
+        mountpoint
+    };
+    let parsed_port = port.parse::<u16>().ok().filter(|&p| p >= 1);
+
+    Some(GvfsDirSpec {
+        scheme,
+        host: target_host,
+        share,
+        user,
+        domain,
+        port: parsed_port,
+        prefix: effective_prefix,
+    })
+}
+
+fn parse_gvfs_dir_name(dir_name: &str) -> (String, String) {
+    let Some(spec) = parse_gvfs_dir_spec(dir_name) else {
+        return (dir_name.to_owned(), dir_name.to_owned());
+    };
+
+    if spec.host.is_empty() {
+        let params = dir_name.split_once(':').map(|(_, p)| p).unwrap_or("");
+        return (dir_name.to_owned(), format!("{}://{params}", spec.scheme));
     }
 
     let mut authority = String::new();
-    if !user.is_empty() {
-        authority.push_str(&user);
+    if spec.scheme == "smb" && !spec.domain.is_empty() && !spec.user.is_empty() {
+        authority.push_str(&percent_encode_userinfo(&spec.domain));
+        authority.push(';');
+        authority.push_str(&percent_encode_userinfo(&spec.user));
+        authority.push('@');
+    } else if !spec.user.is_empty() {
+        authority.push_str(&percent_encode_userinfo(&spec.user));
         authority.push('@');
     }
-    authority.push_str(&target_host);
-    if !port.is_empty() {
+    authority.push_str(&format_uri_host(&spec.host));
+    if let Some(p) = spec.port {
         authority.push(':');
-        authority.push_str(&port);
+        authority.push_str(&p.to_string());
     }
 
-    let path_suffix = if !share.is_empty() {
-        format!("/{}", share.trim_start_matches('/'))
-    } else if !prefix.is_empty() {
-        format!("/{}", prefix.trim_start_matches('/'))
+    let path_suffix = if !spec.share.is_empty() {
+        let clean = spec.share.trim_start_matches('/');
+        format!("/{}", percent_encode_path_segments(clean))
+    } else if !spec.prefix.is_empty() {
+        let clean = spec.prefix.trim_start_matches('/');
+        format!("/{}", percent_encode_path_segments(clean))
     } else {
         String::new()
     };
 
-    let uri = format!("{scheme}://{authority}{path_suffix}");
-    let label = if !share.is_empty() {
-        format!("{target_host}/{share} ({scheme})")
-    } else if !user.is_empty() {
-        format!("{user}@{target_host} ({scheme})")
+    let uri = format!("{}://{authority}{path_suffix}", spec.scheme);
+    let label = if !spec.share.is_empty() {
+        if !spec.domain.is_empty() && !spec.user.is_empty() {
+            format!(
+                "{};{}@{}/{} ({})",
+                spec.domain, spec.user, spec.host, spec.share, spec.scheme
+            )
+        } else if !spec.user.is_empty() {
+            format!("{}@{}/{} ({})", spec.user, spec.host, spec.share, spec.scheme)
+        } else {
+            format!("{}/{} ({})", spec.host, spec.share, spec.scheme)
+        }
+    } else if !spec.user.is_empty() {
+        format!("{}@{} ({})", spec.user, spec.host, spec.scheme)
     } else {
-        format!("{target_host} ({scheme})")
+        format!("{} ({})", spec.host, spec.scheme)
     };
 
     (label, uri)
 }
 
-fn run_gio_mount(uri: &str) -> Result<(), String> {
-    let output = Command::new("gio")
-        .args(["mount", "--", uri])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to run 'gio mount': {e} (is gvfs installed?)"))?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = redact_embedded_uris(String::from_utf8_lossy(&output.stderr).trim());
-        let safe_uri = redact_uri_credentials(uri);
-        if stderr.is_empty() {
-            Err(format!("Failed to mount {safe_uri} ({})", output.status))
-        } else {
-            Err(stderr)
-        }
+fn default_port_for_scheme(scheme: &str) -> Option<u16> {
+    match scheme {
+        "sftp" | "ssh" => Some(22),
+        "ftp" | "ftps" => Some(21),
+        "ftpis" => Some(990),
+        "smb" => Some(445),
+        "dav" => Some(80),
+        "davs" => Some(443),
+        "nfs" => Some(2049),
+        _ => None,
     }
 }
 
-fn run_gio_unmount(target: &str) -> Result<(), String> {
-    let output = Command::new("gio")
-        .args(["mount", "-u", "--", target])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to run 'gio mount -u': {e}"))?;
+fn normalize_host_for_match(host: &str) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    crate::trash_ops::percent_decode(unbracketed).to_ascii_lowercase()
+}
 
-    if output.status.success() {
-        Ok(())
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NormalizedRemoteUri {
+    scheme: String,
+    domain: Option<String>,
+    user: Option<String>,
+    host: String,
+    port: Option<u16>,
+    path: String,
+}
+
+fn normalize_remote_uri(uri: &str) -> Option<NormalizedRemoteUri> {
+    let (clean, domain, user, _) = split_uri_credentials(uri.trim());
+    let (raw_scheme, rest) = clean.split_once("://")?;
+    let mut scheme = raw_scheme.to_ascii_lowercase();
+    if scheme == "ssh" {
+        scheme = "sftp".to_owned();
+    }
+
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let raw_path_and_more = &rest[auth_end..];
+    let path_end = raw_path_and_more
+        .find(['?', '#'])
+        .unwrap_or(raw_path_and_more.len());
+    let raw_path = &raw_path_and_more[..path_end];
+
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let (host_raw, port) = if host_port.starts_with('[')
+        && let Some(cb) = host_port.find(']')
+    {
+        let h = &host_port[1..cb];
+        let p = host_port[cb + 1..]
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok());
+        (h, p)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':')
+        && !h.contains(':')
+        && let Ok(p) = p_str.parse::<u16>()
+    {
+        (h, Some(p))
     } else {
-        let stderr = redact_embedded_uris(String::from_utf8_lossy(&output.stderr).trim());
-        let safe_target = redact_uri_credentials(target);
-        if stderr.is_empty() {
-            Err(format!("Failed to unmount {safe_target} ({})", output.status))
-        } else {
-            Err(stderr)
+        (host_port, None)
+    };
+
+    let default_port = default_port_for_scheme(&scheme);
+    let norm_port = port.filter(|&p| Some(p) != default_port);
+    let decoded_path = crate::trash_ops::percent_decode(raw_path);
+    let clean_path = decoded_path.trim_end_matches('/').to_owned();
+
+    Some(NormalizedRemoteUri {
+        scheme,
+        domain: domain.map(|d| d.to_ascii_lowercase()),
+        user: user.map(|u| u.to_ascii_lowercase()),
+        host: normalize_host_for_match(host_raw),
+        port: norm_port,
+        path: clean_path,
+    })
+}
+
+fn sanitize_relative_subpath(rel: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in Path::new(rel.trim_start_matches('/')).components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
         }
     }
+    out
+}
+
+fn apply_subpath_to_mount(mount_root: &Path, mount_spec: Option<&GvfsDirSpec>, req: &NormalizedRemoteUri) -> PathBuf {
+    let req_path = req.path.trim_matches('/');
+    if req_path.is_empty() {
+        return mount_root.to_path_buf();
+    }
+
+    let rel_str: Option<&str> = match req.scheme.as_str() {
+        "smb" => {
+            // First segment is the share name; remaining segments are the subpath inside the share.
+            if let Some((_, rest)) = req_path.split_once('/') {
+                Some(rest)
+            } else {
+                None
+            }
+        }
+        "dav" | "davs" | "nfs" => {
+            if let Some(spec) = mount_spec {
+                let prefix = spec.prefix.trim_matches('/');
+                if prefix.is_empty() {
+                    Some(req_path)
+                } else if req_path.eq_ignore_ascii_case(prefix) {
+                    None
+                } else {
+                    req_path
+                        .strip_prefix(prefix)
+                        .and_then(|s| s.strip_prefix('/'))
+                }
+            } else {
+                Some(req_path)
+            }
+        }
+        _ => Some(req_path),
+    };
+
+    if let Some(rel) = rel_str {
+        let safe_rel = sanitize_relative_subpath(rel);
+        if !safe_rel.as_os_str().is_empty() {
+            let candidate = mount_root.join(safe_rel);
+            if candidate.is_dir()
+                && let (Ok(canon_root), Ok(canon_cand)) =
+                    (std::fs::canonicalize(mount_root), std::fs::canonicalize(&candidate))
+                && canon_cand.starts_with(&canon_root)
+            {
+                return candidate;
+            }
+        }
+    }
+    mount_root.to_path_buf()
+}
+
+fn mount_matches_normalized(mount: &RemoteMount, req: &NormalizedRemoteUri) -> bool {
+    let dir_name = mount
+        .mount_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if let Some(spec) = parse_gvfs_dir_spec(dir_name) {
+        let spec_scheme = if spec.scheme == "ssh" {
+            "sftp"
+        } else {
+            spec.scheme.as_str()
+        };
+        if spec_scheme != req.scheme {
+            return false;
+        }
+        if normalize_host_for_match(&spec.host) != req.host {
+            return false;
+        }
+        let spec_port = spec
+            .port
+            .filter(|&p| Some(p) != default_port_for_scheme(spec_scheme));
+        if spec_port != req.port {
+            return false;
+        }
+        if let Some(ref req_user) = req.user
+            && !spec.user.is_empty()
+            && !spec.user.eq_ignore_ascii_case(req_user)
+        {
+            return false;
+        }
+        if let Some(ref req_domain) = req.domain
+            && !spec.domain.is_empty()
+            && !spec.domain.eq_ignore_ascii_case(req_domain)
+        {
+            return false;
+        }
+        if spec_scheme == "smb" {
+            let req_share = req.path.trim_start_matches('/').split('/').next().unwrap_or("");
+            if !spec.share.is_empty() && !req_share.is_empty() && !spec.share.eq_ignore_ascii_case(req_share) {
+                return false;
+            }
+            if spec.share.is_empty() && !req_share.is_empty() {
+                return false;
+            }
+        } else if matches!(spec_scheme, "dav" | "davs" | "nfs") && !spec.prefix.is_empty() {
+            let pref = spec.prefix.trim_matches('/');
+            let rp = req.path.trim_matches('/');
+            if !rp.is_empty()
+                && !rp.eq_ignore_ascii_case(pref)
+                && !rp.to_ascii_lowercase().starts_with(&format!("{}/", pref.to_ascii_lowercase()))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Fallback: compare normalized mount.uri
+    if let Some(m_norm) = normalize_remote_uri(&mount.uri) {
+        return m_norm.scheme == req.scheme
+            && m_norm.host == req.host
+            && m_norm.port == req.port
+            && (req.user.is_none() || m_norm.user.is_none() || m_norm.user == req.user);
+    }
+    false
 }
 
 fn find_mounted_path(
@@ -382,19 +1390,1366 @@ fn find_mounted_path(
     before: &HashSet<PathBuf>,
     uri: &str,
 ) -> Option<PathBuf> {
-    if let Some(new_mount) = after.iter().find(|m| !before.contains(&m.mount_path)) {
-        return Some(new_mount.mount_path.clone());
+    let req = normalize_remote_uri(uri);
+
+    // 1. Prefer a newly mounted directory that matches the requested URI.
+    if let Some(ref r) = req
+        && let Some(m) = after
+            .iter()
+            .find(|m| !before.contains(&m.mount_path) && mount_matches_normalized(m, r))
+    {
+        let spec = m
+            .mount_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(parse_gvfs_dir_spec);
+        return Some(apply_subpath_to_mount(&m.mount_path, spec.as_ref(), r));
     }
-    let uri_lower = uri.trim_end_matches('/').to_ascii_lowercase();
+
+    // 2. If exactly one new mount appeared in GVFS (e.g. server alias/redirect), use it.
+    let newly_mounted: Vec<&RemoteMount> = after
+        .iter()
+        .filter(|m| !before.contains(&m.mount_path))
+        .collect();
+    if newly_mounted.len() == 1 {
+        let m = newly_mounted[0];
+        if let Some(ref r) = req {
+            let spec = m
+                .mount_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(parse_gvfs_dir_spec);
+            return Some(apply_subpath_to_mount(&m.mount_path, spec.as_ref(), r));
+        }
+        return Some(m.mount_path.clone());
+    }
+
+    // 3. Re-mount / already mounted: normalized structural match across all active mounts.
+    if let Some(ref r) = req
+        && let Some(m) = after.iter().find(|m| mount_matches_normalized(m, r))
+    {
+        let spec = m
+            .mount_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(parse_gvfs_dir_spec);
+        return Some(apply_subpath_to_mount(&m.mount_path, spec.as_ref(), r));
+    }
+
+    // 4. Final fallback: case-insensitive exact URI match.
+    let uri_lower = redact_uri_credentials(uri)
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
     after
         .iter()
         .find(|m| m.uri.trim_end_matches('/').to_ascii_lowercase() == uri_lower)
         .map(|m| m.mount_path.clone())
 }
 
+fn find_portable_mount_path_in(
+    gvfs_dir: &Path,
+    before: &HashSet<PathBuf>,
+    uri: &str,
+) -> Option<PathBuf> {
+    let req = normalize_remote_uri(uri)?;
+    let prefix = format!("{}:", req.scheme);
+    let Ok(rd) = std::fs::read_dir(gvfs_dir) else {
+        return None;
+    };
+
+    let mut new_candidates = Vec::new();
+    for entry in rd.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(spec) = parse_gvfs_dir_spec(&name)
+            && normalize_host_for_match(&spec.host) == req.host
+        {
+            return Some(apply_subpath_to_mount(&path, Some(&spec), &req));
+        }
+        if !before.contains(&path) {
+            new_candidates.push(path);
+        }
+    }
+
+    if new_candidates.len() == 1 {
+        return Some(new_candidates.remove(0));
+    }
+    None
+}
+
+fn wait_for_mounted_path(
+    config: &RemoteWorkerConfig,
+    before: &HashSet<PathBuf>,
+    uri: &str,
+    cancel_flag: &AtomicBool,
+) -> (Vec<RemoteMount>, Option<PathBuf>) {
+    let deadline = Instant::now() + config.fuse_wait_timeout;
+    let portable = is_portable_uri(uri);
+
+    loop {
+        let gvfs_dir = resolve_gvfs_dir(config);
+        let after = gvfs_dir
+            .as_deref()
+            .map(list_gvfs_mounts_in)
+            .unwrap_or_default();
+
+        let found = if portable {
+            gvfs_dir
+                .as_deref()
+                .and_then(|d| find_portable_mount_path_in(d, before, uri))
+        } else {
+            find_mounted_path(&after, before, uri)
+        };
+
+        if found.is_some()
+            || Instant::now() >= deadline
+            || cancel_flag.load(Ordering::SeqCst)
+        {
+            return (after, found);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn resolve_unmount_target(
+    target: &str,
+    explicit_mount_path: Option<&Path>,
+    mounts: &[RemoteMount],
+) -> String {
+    if let Some(mp) = explicit_mount_path
+        && mp.exists()
+    {
+        return mp.to_string_lossy().into_owned();
+    }
+    if !target.is_empty() {
+        let as_path = Path::new(target);
+        if as_path.is_absolute() && as_path.exists() {
+            return target.to_owned();
+        }
+        // If caller passed a URI (e.g. `mount.uri` from sidebar), prefer its local FUSE
+        // `mount_path` so shares with spaces, `#`, SMB domains, or `smb-server:` unmount cleanly.
+        if let Some(m) = mounts.iter().find(|m| m.uri == target)
+            && m.mount_path.exists()
+        {
+            return m.mount_path.to_string_lossy().into_owned();
+        }
+        if let Some(req) = normalize_remote_uri(target)
+            && let Some(m) = mounts.iter().find(|m| mount_matches_normalized(m, &req))
+            && m.mount_path.exists()
+        {
+            return m.mount_path.to_string_lossy().into_owned();
+        }
+    }
+    if let Some(mp) = explicit_mount_path {
+        return mp.to_string_lossy().into_owned();
+    }
+    target.to_owned()
+}
+
+struct PromptChannel<'a> {
+    enabled: &'a AtomicBool,
+    next_id: &'a AtomicU64,
+    req_tx: &'a Sender<RemotePromptRequest>,
+    resp_rx: &'a Receiver<(u64, RemotePromptResponse)>,
+    repaint_ctx: &'a egui::Context,
+    timeout: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DetectedGioPrompt {
+    User {
+        default_val: Option<String>,
+        context: String,
+    },
+    Domain {
+        default_val: Option<String>,
+        context: String,
+    },
+    Password {
+        context: String,
+    },
+    Question {
+        message: String,
+        choices: Vec<String>,
+        is_host_key: bool,
+        is_mismatch: bool,
+        is_yes_no: bool,
+    },
+}
+
+fn parse_bracket_default(line: &str, prefix: &str) -> Option<Option<String>> {
+    let rest = line.strip_prefix(prefix)?;
+    let trimmed = rest.trim();
+    if trimmed == ":" {
+        return Some(None);
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix("]:")) {
+        let val = inner.trim();
+        return Some((!val.is_empty()).then(|| val.to_owned()));
+    }
+    None
+}
+
+fn parse_numbered_choices(text: &str) -> Vec<String> {
+    let mut choices = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((num, label)) = trimmed.split_once(')')
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && !label.trim().is_empty()
+        {
+            choices.push(label.trim().to_owned());
+        }
+    }
+    choices
+}
+
+fn detect_gio_prompt(pending: &str) -> Option<DetectedGioPrompt> {
+    let trimmed_end = pending.trim_end_matches([' ', '\t']);
+    if trimmed_end.is_empty() {
+        return None;
+    }
+    let last_line = trimmed_end.rsplit('\n').next().unwrap_or(trimmed_end).trim();
+
+    if let Some(default_val) = parse_bracket_default(last_line, "User") {
+        return Some(DetectedGioPrompt::User {
+            default_val,
+            context: pending.trim().to_owned(),
+        });
+    }
+    if let Some(default_val) = parse_bracket_default(last_line, "Domain") {
+        return Some(DetectedGioPrompt::Domain {
+            default_val,
+            context: pending.trim().to_owned(),
+        });
+    }
+    if last_line == "Password:" || last_line.starts_with("Password [") && last_line.ends_with("]:") {
+        return Some(DetectedGioPrompt::Password {
+            context: pending.trim().to_owned(),
+        });
+    }
+    let is_yes_no =
+        last_line.ends_with("(yes/no)?") || last_line.ends_with("(yes/no/[fingerprint])?");
+    if (last_line.starts_with("Choice [") && last_line.ends_with("]:"))
+        || last_line == "Choice:"
+        || is_yes_no
+    {
+        let lower = pending.to_ascii_lowercase();
+        let is_mismatch = lower.contains("host key")
+            && (lower.contains("changed") || lower.contains("mismatch"))
+            || lower.contains("remote host identification has changed");
+        let is_host_key = is_mismatch
+            || lower.contains("identity of the remote computer")
+            || lower.contains("authenticity of host")
+            || lower.contains("fingerprint");
+        let mut choices = parse_numbered_choices(pending);
+        if choices.is_empty() && is_yes_no {
+            choices = vec!["Yes".to_owned(), "No".to_owned()];
+        }
+        return Some(DetectedGioPrompt::Question {
+            message: pending.trim().to_owned(),
+            choices,
+            is_host_key,
+            is_mismatch,
+            is_yes_no,
+        });
+    }
+
+    None
+}
+
+fn format_question_reply(choice_idx: usize, choices: &[String], is_yes_no: bool) -> String {
+    if is_yes_no {
+        let is_yes = choices
+            .get(choice_idx.saturating_sub(1))
+            .map(|label| {
+                let l = label.to_ascii_lowercase();
+                l == "yes" || l.contains("log in") || l.contains("continue") || l.contains("accept")
+            })
+            .unwrap_or(choice_idx == 1);
+        if is_yes {
+            "yes".to_owned()
+        } else {
+            "no".to_owned()
+        }
+    } else {
+        choice_idx.to_string()
+    }
+}
+
+fn write_stdin_line(stdin: &mut Option<std::process::ChildStdin>, line: &str) -> Result<(), String> {
+    if line.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err("Invalid stdin reply: newline or NUL control characters are not allowed".to_owned());
+    }
+    if let Some(w) = stdin.as_mut() {
+        let _ = writeln!(w, "{line}");
+        let _ = w.flush();
+    }
+    Ok(())
+}
+
+fn find_accept_choice_index(choices: &[String]) -> Option<usize> {
+    choices.iter().enumerate().find_map(|(idx, label)| {
+        let l = label.to_ascii_lowercase();
+        if l.contains("log in") || l.contains("continue") || l == "yes" || l.contains("accept") {
+            Some(idx + 1)
+        } else {
+            None
+        }
+    })
+}
+
+fn set_nonblocking(fd: i32) {
+    // SAFETY: valid open fd from ChildStdout/ChildStderr.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+fn child_exited_unreaped(pid: libc::pid_t) -> io::Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is zero-initialized and `pid` is our direct unreaped child.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == 0 {
+        // SAFETY: reading `si_pid` from a valid `siginfo_t` populated by `waitid`.
+        Ok(unsafe { info.si_pid() } != 0)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+/// Terminates the entire isolated process group (`-pid`) while `child` is still unreaped
+/// (preventing PID/PGID recycling races), escalating `SIGTERM -> 150ms -> SIGKILL` so
+/// stubborn grandchildren holding pipe FDs are always killed before reaping `child`.
+fn kill_process_group_and_reap(child: &mut Child, child_already_exited: bool) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        // SAFETY: `child` was spawned with `process_group(0)` and has NOT been reaped yet,
+        // so its PID/PGID is pinned in the process table and cannot be recycled.
+        unsafe {
+            let _ = libc::killpg(pid, libc::SIGTERM);
+        }
+        let grace = Instant::now() + Duration::from_millis(150);
+        if !child_already_exited {
+            while Instant::now() < grace {
+                if child_exited_unreaped(pid).unwrap_or(true) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            thread::sleep(Duration::from_millis(40));
+        }
+        // Always follow up with SIGKILL on the process group to clean up any stubborn
+        // grandchildren before reaping the group leader.
+        unsafe {
+            let _ = libc::killpg(pid, libc::SIGKILL);
+        }
+    } else {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+fn drain_nonblocking<R: Read>(reader: &mut R, buf: &mut Vec<u8>) -> bool {
+    let mut tmp = [0u8; 4096];
+    loop {
+        match reader.read(&mut tmp) {
+            Ok(0) => return true, // EOF
+            Ok(n) => {
+                if buf.len() < MAX_CAPTURE_BYTES {
+                    let take = n.min(MAX_CAPTURE_BYTES - buf.len());
+                    buf.extend_from_slice(&tmp[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
+enum MountAttemptOutcome {
+    Success,
+    RetryAnonymous,
+    RetryWithUpdatedCreds,
+    Failed(String),
+}
+
+fn run_gio_mount_with_config(
+    opts: &RemoteConnectOptions,
+    config: &RemoteWorkerConfig,
+    cancel_flag: &AtomicBool,
+    prompt_ctx: &PromptChannel<'_>,
+) -> Result<String, String> {
+    let (stripped_uri, uri_domain, uri_user, uri_pass) = split_uri_credentials(&opts.uri);
+    let effective_user = opts.username.clone().or(uri_user);
+    let effective_domain = opts.domain.clone().or(uri_domain);
+    let effective_pass = opts.password.clone().or(uri_pass);
+
+    validate_credential_field("username", effective_user.as_deref())?;
+    validate_credential_field("domain", effective_domain.as_deref())?;
+    validate_credential_field("password", effective_pass.as_deref())?;
+
+    let mount_uri = if opts.anonymous {
+        stripped_uri
+    } else {
+        inject_uri_user_domain(
+            &stripped_uri,
+            effective_user.as_deref(),
+            effective_domain.as_deref(),
+        )
+    };
+
+    let mut run_opts = RemoteConnectOptions {
+        uri: mount_uri,
+        username: effective_user,
+        domain: effective_domain,
+        password: effective_pass,
+        anonymous: opts.anonymous,
+        accept_host_key: opts.accept_host_key,
+    };
+
+    for _attempt in 0..=MAX_INTERACTIVE_AUTH_ROUNDS {
+        match execute_gio_mount_once(&mut run_opts, config, cancel_flag, prompt_ctx) {
+            MountAttemptOutcome::Success => return Ok(run_opts.uri),
+            MountAttemptOutcome::RetryAnonymous => {
+                run_opts.anonymous = true;
+                run_opts.username = None;
+                run_opts.domain = None;
+                run_opts.password = None;
+                run_opts.uri = replace_uri_user_domain(&run_opts.uri, None, None);
+            }
+            MountAttemptOutcome::RetryWithUpdatedCreds => {
+                run_opts.uri = replace_uri_user_domain(
+                    &run_opts.uri,
+                    run_opts.username.as_deref(),
+                    run_opts.domain.as_deref(),
+                );
+            }
+            MountAttemptOutcome::Failed(e) => return Err(e),
+        }
+    }
+
+    Err(format!(
+        "Authentication failed for {}: too many login attempts",
+        redact_uri_credentials(&run_opts.uri)
+    ))
+}
+
+fn execute_gio_mount_once(
+    opts: &mut RemoteConnectOptions,
+    config: &RemoteWorkerConfig,
+    cancel_flag: &AtomicBool,
+    prompt_ctx: &PromptChannel<'_>,
+) -> MountAttemptOutcome {
+    let safe_uri = redact_uri_credentials(&opts.uri);
+    let mut cmd = Command::new(&config.gio_bin);
+    cmd.env("LC_ALL", "C").arg("mount");
+    if opts.anonymous {
+        cmd.arg("-a");
+    }
+    cmd.args(["--", &opts.uri])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return MountAttemptOutcome::Failed(format!(
+                "Failed to run 'gio mount': {e} (is gvfs installed?)"
+            ));
+        }
+    };
+    let pid = child.id() as libc::pid_t;
+
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    if let Some(ref s) = stdout {
+        set_nonblocking(s.as_raw_fd());
+    }
+    if let Some(ref s) = stderr {
+        set_nonblocking(s.as_raw_fd());
+    }
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut stdout_eof = stdout.is_none();
+    let mut stderr_eof = stderr.is_none();
+    let mut prompt_cursor = 0usize;
+    let mut deadline = Instant::now() + config.connect_timeout;
+    let mut child_exited = false;
+    let mut exit_seen_at: Option<Instant> = None;
+
+    let mut submitted_password_rounds: u32 = 0;
+    let mut creds_used_in_round = false;
+    let mut user_supplied_interactive_in_round = false;
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            drop(stdin);
+            kill_process_group_and_reap(&mut child, child_exited);
+            return MountAttemptOutcome::Failed(format!("Cancelled connecting to {safe_uri}"));
+        }
+
+        if !child_exited && Instant::now() >= deadline {
+            drop(stdin);
+            kill_process_group_and_reap(&mut child, false);
+            return MountAttemptOutcome::Failed(format!(
+                "Timed out connecting to {safe_uri} after {}s (server unreachable or not responding)",
+                config.connect_timeout.as_secs()
+            ));
+        }
+
+        let mut poll_fds = [
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let mut nfds = 0usize;
+        let mut stdout_idx = None;
+        let mut stderr_idx = None;
+        if !stdout_eof && let Some(ref s) = stdout {
+            stdout_idx = Some(nfds);
+            poll_fds[nfds].fd = s.as_raw_fd();
+            nfds += 1;
+        }
+        if !stderr_eof && let Some(ref s) = stderr {
+            stderr_idx = Some(nfds);
+            poll_fds[nfds].fd = s.as_raw_fd();
+            nfds += 1;
+        }
+
+        if nfds > 0 {
+            // SAFETY: poll_fds contains valid open descriptors up to `nfds`.
+            let _ = unsafe { libc::poll(poll_fds.as_mut_ptr(), nfds as libc::nfds_t, 50) };
+            if let Some(i) = stdout_idx
+                && poll_fds[i].revents != 0
+                && let Some(ref mut s) = stdout
+            {
+                stdout_eof = drain_nonblocking(s, &mut stdout_buf);
+            }
+            if let Some(i) = stderr_idx
+                && poll_fds[i].revents != 0
+                && let Some(ref mut s) = stderr
+            {
+                stderr_eof = drain_nonblocking(s, &mut stderr_buf);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Handle interactive prompts emitted on stdout while child is still alive.
+        if !child_exited && prompt_cursor < stdout_buf.len() {
+            let pending = String::from_utf8_lossy(&stdout_buf[prompt_cursor..]).into_owned();
+            if let Some(detected) = detect_gio_prompt(&pending) {
+                prompt_cursor = stdout_buf.len();
+
+                match detected {
+                    DetectedGioPrompt::User {
+                        default_val,
+                        context,
+                    } => {
+                        let repeated_auth =
+                            submitted_password_rounds > 0 && !user_supplied_interactive_in_round;
+                        if repeated_auth {
+                            if !prompt_ctx.enabled.load(Ordering::SeqCst)
+                                || submitted_password_rounds >= MAX_INTERACTIVE_AUTH_ROUNDS
+                            {
+                                drop(stdin);
+                                kill_process_group_and_reap(&mut child, false);
+                                return MountAttemptOutcome::Failed(format!(
+                                    "Authentication failed for {safe_uri}: invalid username, domain, or password"
+                                ));
+                            }
+                            // Clear failed password so the user can fix username/domain/password.
+                            opts.password = None;
+                        }
+
+                        if repeated_auth || (opts.username.is_none() && opts.password.is_none()) {
+                            if prompt_ctx.enabled.load(Ordering::SeqCst) {
+                                let prompt_msg = if repeated_auth {
+                                    format!("Previous credentials were rejected.\n{context}")
+                                } else {
+                                    context
+                                };
+                                match request_interactive_prompt(
+                                    prompt_ctx,
+                                    &safe_uri,
+                                    &prompt_msg,
+                                    RemotePromptKind::Credentials {
+                                        ask_user: true,
+                                        ask_domain: opts.uri.starts_with("smb://"),
+                                        ask_password: true,
+                                        default_user: opts
+                                            .username
+                                            .clone()
+                                            .or_else(|| default_val.clone()),
+                                        default_domain: opts.domain.clone(),
+                                    },
+                                    cancel_flag,
+                                ) {
+                                    Ok(RemotePromptResponse::Credentials {
+                                        username,
+                                        domain,
+                                        password,
+                                        anonymous,
+                                    }) => {
+                                        if anonymous {
+                                            drop(stdin);
+                                            kill_process_group_and_reap(&mut child, false);
+                                            return MountAttemptOutcome::RetryAnonymous;
+                                        }
+                                        if let Err(err) = validate_credential_field(
+                                            "username",
+                                            username.as_deref(),
+                                        )
+                                        .and_then(|()| {
+                                            validate_credential_field("domain", domain.as_deref())
+                                        })
+                                        .and_then(|()| {
+                                            validate_credential_field(
+                                                "password",
+                                                password.as_deref(),
+                                            )
+                                        }) {
+                                            drop(stdin);
+                                            kill_process_group_and_reap(&mut child, false);
+                                            return MountAttemptOutcome::Failed(err);
+                                        }
+                                        opts.username = username.or(default_val.clone());
+                                        if domain.is_some() {
+                                            opts.domain = domain;
+                                        }
+                                        opts.password = password;
+                                        user_supplied_interactive_in_round = true;
+                                        deadline = Instant::now() + config.connect_timeout;
+                                    }
+                                    Ok(RemotePromptResponse::Cancel)
+                                    | Ok(RemotePromptResponse::Choice(_)) => {
+                                        drop(stdin);
+                                        kill_process_group_and_reap(&mut child, false);
+                                        return MountAttemptOutcome::Failed(format!(
+                                            "Authentication cancelled for {safe_uri}"
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        drop(stdin);
+                                        kill_process_group_and_reap(&mut child, false);
+                                        return MountAttemptOutcome::Failed(err);
+                                    }
+                                }
+                            } else {
+                                drop(stdin);
+                                kill_process_group_and_reap(&mut child, false);
+                                return MountAttemptOutcome::Failed(format!(
+                                    "Authentication required for {safe_uri}: provide username and password (or enable anonymous/SSH key auth)"
+                                ));
+                            }
+                        }
+
+                        let reply = opts
+                            .username
+                            .as_deref()
+                            .or(default_val.as_deref())
+                            .unwrap_or("");
+                        if let Err(err) = write_stdin_line(&mut stdin, reply) {
+                            drop(stdin);
+                            kill_process_group_and_reap(&mut child, false);
+                            return MountAttemptOutcome::Failed(err);
+                        }
+                        creds_used_in_round = true;
+                    }
+                    DetectedGioPrompt::Domain {
+                        default_val,
+                        context,
+                    } => {
+                        let reply = opts
+                            .domain
+                            .as_deref()
+                            .or(default_val.as_deref())
+                            .unwrap_or("");
+                        if reply.is_empty()
+                            && opts.password.is_none()
+                            && prompt_ctx.enabled.load(Ordering::SeqCst)
+                        {
+                            match request_interactive_prompt(
+                                prompt_ctx,
+                                &safe_uri,
+                                &context,
+                                RemotePromptKind::Credentials {
+                                    ask_user: false,
+                                    ask_domain: true,
+                                    ask_password: true,
+                                    default_user: opts.username.clone(),
+                                    default_domain: default_val.clone(),
+                                },
+                                cancel_flag,
+                            ) {
+                                Ok(RemotePromptResponse::Credentials {
+                                    domain,
+                                    password,
+                                    anonymous,
+                                    ..
+                                }) => {
+                                    if anonymous {
+                                        drop(stdin);
+                                        kill_process_group_and_reap(&mut child, false);
+                                        return MountAttemptOutcome::RetryAnonymous;
+                                    }
+                                    if let Err(err) =
+                                        validate_credential_field("domain", domain.as_deref())
+                                            .and_then(|()| {
+                                                validate_credential_field(
+                                                    "password",
+                                                    password.as_deref(),
+                                                )
+                                            })
+                                    {
+                                        drop(stdin);
+                                        kill_process_group_and_reap(&mut child, false);
+                                        return MountAttemptOutcome::Failed(err);
+                                    }
+                                    opts.domain = domain.or(default_val.clone());
+                                    if password.is_some() {
+                                        opts.password = password;
+                                    }
+                                    user_supplied_interactive_in_round = true;
+                                    deadline = Instant::now() + config.connect_timeout;
+                                }
+                                Ok(_) => {
+                                    drop(stdin);
+                                    kill_process_group_and_reap(&mut child, false);
+                                    return MountAttemptOutcome::Failed(format!(
+                                        "Authentication cancelled for {safe_uri}"
+                                    ));
+                                }
+                                Err(err) => {
+                                    drop(stdin);
+                                    kill_process_group_and_reap(&mut child, false);
+                                    return MountAttemptOutcome::Failed(err);
+                                }
+                            }
+                        }
+                        let final_dom = opts
+                            .domain
+                            .as_deref()
+                            .or(default_val.as_deref())
+                            .unwrap_or("");
+                        if let Err(err) = write_stdin_line(&mut stdin, final_dom) {
+                            drop(stdin);
+                            kill_process_group_and_reap(&mut child, false);
+                            return MountAttemptOutcome::Failed(err);
+                        }
+                    }
+                    DetectedGioPrompt::Password { context } => {
+                        let repeated_auth =
+                            submitted_password_rounds > 0 && !user_supplied_interactive_in_round;
+                        if repeated_auth {
+                            if !prompt_ctx.enabled.load(Ordering::SeqCst)
+                                || submitted_password_rounds >= MAX_INTERACTIVE_AUTH_ROUNDS
+                            {
+                                drop(stdin);
+                                kill_process_group_and_reap(&mut child, false);
+                                return MountAttemptOutcome::Failed(format!(
+                                    "Authentication failed for {safe_uri}: invalid username, domain, or password"
+                                ));
+                            }
+                            opts.password = None;
+                        }
+
+                        if opts.password.is_none() {
+                            if prompt_ctx.enabled.load(Ordering::SeqCst) {
+                                let prompt_msg = if submitted_password_rounds > 0 {
+                                    format!("Previous credentials were rejected.\n{context}")
+                                } else {
+                                    context
+                                };
+                                let ask_user = repeated_auth;
+                                let ask_domain = repeated_auth && opts.uri.starts_with("smb://");
+                                match request_interactive_prompt(
+                                    prompt_ctx,
+                                    &safe_uri,
+                                    &prompt_msg,
+                                    RemotePromptKind::Credentials {
+                                        ask_user,
+                                        ask_domain,
+                                        ask_password: true,
+                                        default_user: opts.username.clone(),
+                                        default_domain: opts.domain.clone(),
+                                    },
+                                    cancel_flag,
+                                ) {
+                                    Ok(RemotePromptResponse::Credentials {
+                                        username,
+                                        domain,
+                                        password,
+                                        anonymous,
+                                    }) => {
+                                        if anonymous {
+                                            drop(stdin);
+                                            kill_process_group_and_reap(&mut child, false);
+                                            return MountAttemptOutcome::RetryAnonymous;
+                                        }
+                                        if let Err(err) = validate_credential_field(
+                                            "username",
+                                            username.as_deref(),
+                                        )
+                                        .and_then(|()| {
+                                            validate_credential_field("domain", domain.as_deref())
+                                        })
+                                        .and_then(|()| {
+                                            validate_credential_field(
+                                                "password",
+                                                password.as_deref(),
+                                            )
+                                        }) {
+                                            drop(stdin);
+                                            kill_process_group_and_reap(&mut child, false);
+                                            return MountAttemptOutcome::Failed(err);
+                                        }
+                                        let user_changed = username
+                                            .as_deref()
+                                            .is_some_and(|u| opts.username.as_deref() != Some(u));
+                                        let domain_changed = domain
+                                            .as_deref()
+                                            .is_some_and(|d| opts.domain.as_deref() != Some(d));
+                                        if username.is_some() {
+                                            opts.username = username;
+                                        }
+                                        if domain.is_some() {
+                                            opts.domain = domain;
+                                        }
+                                        opts.password = password;
+                                        if repeated_auth && (user_changed || domain_changed) {
+                                            drop(stdin);
+                                            kill_process_group_and_reap(&mut child, false);
+                                            return MountAttemptOutcome::RetryWithUpdatedCreds;
+                                        }
+                                        deadline = Instant::now() + config.connect_timeout;
+                                    }
+                                    Ok(_) => {
+                                        drop(stdin);
+                                        kill_process_group_and_reap(&mut child, false);
+                                        return MountAttemptOutcome::Failed(format!(
+                                            "Authentication cancelled for {safe_uri}"
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        drop(stdin);
+                                        kill_process_group_and_reap(&mut child, false);
+                                        return MountAttemptOutcome::Failed(err);
+                                    }
+                                }
+                            } else {
+                                drop(stdin);
+                                kill_process_group_and_reap(&mut child, false);
+                                return MountAttemptOutcome::Failed(format!(
+                                    "Authentication required for {safe_uri}: provide a password (or configure SSH key/keyring)"
+                                ));
+                            }
+                        }
+
+                        let pass = opts.password.as_deref().unwrap_or("");
+                        if let Err(err) = write_stdin_line(&mut stdin, pass) {
+                            drop(stdin);
+                            kill_process_group_and_reap(&mut child, false);
+                            return MountAttemptOutcome::Failed(err);
+                        }
+                        submitted_password_rounds += 1;
+                        creds_used_in_round = true;
+                        user_supplied_interactive_in_round = false;
+                    }
+                    DetectedGioPrompt::Question {
+                        message,
+                        choices,
+                        is_host_key,
+                        is_mismatch,
+                        is_yes_no,
+                    } => {
+                        if is_mismatch {
+                            drop(stdin);
+                            kill_process_group_and_reap(&mut child, false);
+                            return MountAttemptOutcome::Failed(format!(
+                                "SSH host key mismatch for {safe_uri}: remote host key changed (check ~/.ssh/known_hosts)"
+                            ));
+                        }
+                        if is_host_key && opts.accept_host_key {
+                            let idx = find_accept_choice_index(&choices).unwrap_or(1);
+                            let reply = format_question_reply(idx, &choices, is_yes_no);
+                            if let Err(err) = write_stdin_line(&mut stdin, &reply) {
+                                drop(stdin);
+                                kill_process_group_and_reap(&mut child, false);
+                                return MountAttemptOutcome::Failed(err);
+                            }
+                        } else if prompt_ctx.enabled.load(Ordering::SeqCst) {
+                            let kind = if is_host_key {
+                                RemotePromptKind::HostKey {
+                                    message: message.clone(),
+                                    choices: choices.clone(),
+                                    is_mismatch,
+                                }
+                            } else {
+                                RemotePromptKind::Question {
+                                    message: message.clone(),
+                                    choices: choices.clone(),
+                                }
+                            };
+                            match request_interactive_prompt(
+                                prompt_ctx,
+                                &safe_uri,
+                                &message,
+                                kind,
+                                cancel_flag,
+                            ) {
+                                Ok(RemotePromptResponse::Choice(idx)) if idx >= 1 => {
+                                    let reply = format_question_reply(idx, &choices, is_yes_no);
+                                    if let Err(err) = write_stdin_line(&mut stdin, &reply) {
+                                        drop(stdin);
+                                        kill_process_group_and_reap(&mut child, false);
+                                        return MountAttemptOutcome::Failed(err);
+                                    }
+                                    deadline = Instant::now() + config.connect_timeout;
+                                }
+                                Ok(_) => {
+                                    drop(stdin);
+                                    kill_process_group_and_reap(&mut child, false);
+                                    return MountAttemptOutcome::Failed(format!(
+                                        "Connection cancelled at prompt for {safe_uri}"
+                                    ));
+                                }
+                                Err(err) => {
+                                    drop(stdin);
+                                    kill_process_group_and_reap(&mut child, false);
+                                    return MountAttemptOutcome::Failed(err);
+                                }
+                            }
+                        } else {
+                            drop(stdin);
+                            kill_process_group_and_reap(&mut child, false);
+                            if is_host_key {
+                                return MountAttemptOutcome::Failed(format!(
+                                    "SSH host key verification required for {safe_uri}: host is not in ~/.ssh/known_hosts (connect once via ssh or approve the host key)"
+                                ));
+                            }
+                            return MountAttemptOutcome::Failed(format!(
+                                "Interactive confirmation required for {safe_uri}: {}",
+                                redact_literal_secret(
+                                    &redact_embedded_uris(&message),
+                                    opts.password.as_deref()
+                                )
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !child_exited {
+            match child_exited_unreaped(pid) {
+                Ok(true) => {
+                    child_exited = true;
+                    exit_seen_at = Some(Instant::now());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    drop(stdin);
+                    kill_process_group_and_reap(&mut child, false);
+                    return MountAttemptOutcome::Failed(format!(
+                        "Failed while waiting for 'gio mount': {e}"
+                    ));
+                }
+            }
+        }
+
+        if child_exited
+            && ((stdout_eof && stderr_eof)
+                || exit_seen_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(100)))
+        {
+            break;
+        }
+    }
+
+    drop(stdin);
+    // Clean up any stubborn grandchild still holding inherited pipe FDs BEFORE reaping `child`
+    // so PID/PGID cannot be recycled.
+    if !stdout_eof || !stderr_eof {
+        let pgid = child.id() as libc::pid_t;
+        if pgid > 0 {
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGTERM);
+            }
+            thread::sleep(Duration::from_millis(40));
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    let status = match child.wait() {
+        Ok(st) => st,
+        Err(e) => {
+            return MountAttemptOutcome::Failed(format!(
+                "Failed to collect 'gio mount' exit status: {e}"
+            ));
+        }
+    };
+    if status.success() {
+        MountAttemptOutcome::Success
+    } else {
+        let raw_stdout = String::from_utf8_lossy(&stdout_buf);
+        let raw_stderr = String::from_utf8_lossy(&stderr_buf);
+        let clean_stdout = redact_literal_secret(
+            &redact_embedded_uris(raw_stdout.trim()),
+            opts.password.as_deref(),
+        );
+        let clean_stderr = redact_literal_secret(
+            &redact_embedded_uris(raw_stderr.trim()),
+            opts.password.as_deref(),
+        );
+        if creds_used_in_round
+            && clean_stderr.is_empty()
+            && clean_stdout.to_ascii_lowercase().contains("authentication required")
+        {
+            return MountAttemptOutcome::Failed(format!(
+                "Authentication failed for {safe_uri}: invalid username, domain, or password"
+            ));
+        }
+        MountAttemptOutcome::Failed(classify_remote_error(
+            &opts.uri,
+            &clean_stdout,
+            &clean_stderr,
+            status.code(),
+        ))
+    }
+}
+
+fn request_interactive_prompt(
+    prompt_ctx: &PromptChannel<'_>,
+    safe_uri: &str,
+    message: &str,
+    kind: RemotePromptKind,
+    cancel_flag: &AtomicBool,
+) -> Result<RemotePromptResponse, String> {
+    let id = prompt_ctx.next_id.fetch_add(1, Ordering::SeqCst);
+    let req = RemotePromptRequest {
+        id,
+        uri: safe_uri.to_owned(),
+        message: redact_embedded_uris(message),
+        kind,
+    };
+    if prompt_ctx.req_tx.send(req).is_err() {
+        return Err(format!("Prompt channel closed for {safe_uri}"));
+    }
+    prompt_ctx.repaint_ctx.request_repaint();
+
+    let deadline = Instant::now() + prompt_ctx.timeout;
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Ok(RemotePromptResponse::Cancel);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Timed out waiting for prompt response for {safe_uri}"
+            ));
+        }
+        match prompt_ctx.resp_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((resp_id, resp)) if resp_id == id || resp_id == 0 => return Ok(resp),
+            Ok(_) => continue, // Ignore stale response from an earlier prompt ID.
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(format!("Prompt channel disconnected for {safe_uri}"));
+            }
+        }
+    }
+}
+
+fn run_gio_unmount_with_config(
+    target: &str,
+    force: bool,
+    config: &RemoteWorkerConfig,
+    cancel_flag: &AtomicBool,
+) -> Result<(), String> {
+    let safe_target = redact_uri_credentials(target);
+    let mut cmd = Command::new(&config.gio_bin);
+    cmd.env("LC_ALL", "C").args(["mount", "-u"]);
+    if force {
+        cmd.arg("-f");
+    }
+    cmd.args(["--", target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to run 'gio mount -u': {e}"))?;
+    let pid = child.id() as libc::pid_t;
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    if let Some(ref s) = stdout {
+        set_nonblocking(s.as_raw_fd());
+    }
+    if let Some(ref s) = stderr {
+        set_nonblocking(s.as_raw_fd());
+    }
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut stdout_eof = stdout.is_none();
+    let mut stderr_eof = stderr.is_none();
+    let deadline = Instant::now() + config.unmount_timeout;
+    let mut child_exited = false;
+    let mut exit_seen_at: Option<Instant> = None;
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            kill_process_group_and_reap(&mut child, child_exited);
+            return Err(format!("Cancelled disconnecting {safe_target}"));
+        }
+        if !child_exited && Instant::now() >= deadline {
+            kill_process_group_and_reap(&mut child, false);
+            return Err(format!(
+                "Timed out disconnecting {safe_target} after {}s",
+                config.unmount_timeout.as_secs()
+            ));
+        }
+
+        let mut poll_fds = [
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let mut nfds = 0usize;
+        let mut stdout_idx = None;
+        let mut stderr_idx = None;
+        if !stdout_eof && let Some(ref s) = stdout {
+            stdout_idx = Some(nfds);
+            poll_fds[nfds].fd = s.as_raw_fd();
+            nfds += 1;
+        }
+        if !stderr_eof && let Some(ref s) = stderr {
+            stderr_idx = Some(nfds);
+            poll_fds[nfds].fd = s.as_raw_fd();
+            nfds += 1;
+        }
+
+        if nfds > 0 {
+            // SAFETY: poll_fds contains valid open descriptors up to `nfds`.
+            let _ = unsafe { libc::poll(poll_fds.as_mut_ptr(), nfds as libc::nfds_t, 50) };
+            if let Some(i) = stdout_idx
+                && poll_fds[i].revents != 0
+                && let Some(ref mut s) = stdout
+            {
+                stdout_eof = drain_nonblocking(s, &mut stdout_buf);
+            }
+            if let Some(i) = stderr_idx
+                && poll_fds[i].revents != 0
+                && let Some(ref mut s) = stderr
+            {
+                stderr_eof = drain_nonblocking(s, &mut stderr_buf);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        if !child_exited {
+            match child_exited_unreaped(pid) {
+                Ok(true) => {
+                    child_exited = true;
+                    exit_seen_at = Some(Instant::now());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    kill_process_group_and_reap(&mut child, false);
+                    return Err(format!("Failed while waiting for 'gio mount -u': {e}"));
+                }
+            }
+        }
+
+        if child_exited
+            && ((stdout_eof && stderr_eof)
+                || exit_seen_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(100)))
+        {
+            break;
+        }
+    }
+
+    if !stdout_eof || !stderr_eof {
+        let pgid = child.id() as libc::pid_t;
+        if pgid > 0 {
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGTERM);
+            }
+            thread::sleep(Duration::from_millis(40));
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed to collect 'gio mount -u' exit status: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        let clean_stderr = redact_embedded_uris(String::from_utf8_lossy(&stderr_buf).trim());
+        let clean_stdout = redact_embedded_uris(String::from_utf8_lossy(&stdout_buf).trim());
+        if !clean_stderr.is_empty() {
+            Err(clean_stderr)
+        } else if !clean_stdout.is_empty() {
+            Err(clean_stdout)
+        } else {
+            Err(format!("Failed to unmount {safe_target} ({status})"))
+        }
+    }
+}
+
+/// Maps raw `gio mount` stdout/stderr output and URI scheme to an actionable user diagnostic.
+pub fn classify_remote_error(
+    uri: &str,
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+) -> String {
+    let safe_uri = redact_uri_credentials(uri);
+    let clean_err = redact_embedded_uris(stderr.trim());
+    let clean_out = redact_embedded_uris(stdout.trim());
+    let combined_lower = format!("{clean_err}\n{clean_out}").to_ascii_lowercase();
+    let scheme = uri
+        .trim()
+        .split_once("://")
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Check for disabled GVFS / missing D-Bus session bus.
+    let vfs_local = std::env::var("GIO_USE_VFS")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("local"));
+    let dbus_missing = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+        .is_none_or(|v| v.is_empty());
+
+    if combined_lower.contains("location is not mountable")
+        || combined_lower.contains("operation not supported")
+        || combined_lower.contains("volume doesn't implement mount")
+    {
+        if vfs_local {
+            return format!(
+                "Cannot mount {safe_uri}: GVFS is disabled because GIO_USE_VFS=local is set in the environment"
+            );
+        }
+        if dbus_missing {
+            return format!(
+                "Cannot mount {safe_uri}: D-Bus session bus (DBUS_SESSION_BUS_ADDRESS) is unavailable for GVFS"
+            );
+        }
+        return match scheme.as_str() {
+            "dav" | "davs" => format!(
+                "WebDAV backend not installed for {safe_uri}: install 'gvfs-dnssd' (Arch) or 'gvfs-backends' (Debian/Ubuntu) to enable dav:// and davs:// mounts"
+            ),
+            "smb" => format!(
+                "SMB backend not installed for {safe_uri}: install 'gvfs-smb' (or 'gvfs-backends')"
+            ),
+            "nfs" => format!(
+                "NFS backend not installed for {safe_uri}: install 'gvfs-nfs' (or 'gvfs-backends')"
+            ),
+            "mtp" => format!(
+                "MTP backend not installed for {safe_uri}: install 'gvfs-mtp' (or 'gvfs-backends')"
+            ),
+            "afc" => format!(
+                "iOS AFC backend not installed for {safe_uri}: install 'gvfs-afc' (or 'gvfs-backends')"
+            ),
+            _ => format!(
+                "Location {safe_uri} is not mountable (ensure the matching GVFS backend is installed)"
+            ),
+        };
+    }
+
+    if (combined_lower.contains("host key")
+        && (combined_lower.contains("changed") || combined_lower.contains("mismatch")))
+        || combined_lower.contains("remote host identification has changed")
+    {
+        return format!(
+            "SSH host key mismatch for {safe_uri}: remote host key does not match ~/.ssh/known_hosts"
+        );
+    }
+
+    if combined_lower.contains("identity of the remote computer")
+        || combined_lower.contains("authenticity of host")
+    {
+        return format!(
+            "SSH host key verification required for {safe_uri}: host is not in ~/.ssh/known_hosts"
+        );
+    }
+
+    if combined_lower.contains("authentication required")
+        || combined_lower.contains("enter password")
+        || combined_lower.contains("enter user and password")
+        || combined_lower.contains("password dialog cancelled")
+    {
+        return format!(
+            "Authentication required for {safe_uri}: provide credentials or configure SSH key/keyring"
+        );
+    }
+
+    if !clean_err.is_empty() {
+        clean_err
+    } else if !clean_out.is_empty() {
+        clean_out
+    } else if let Some(code) = exit_code {
+        format!("Failed to mount {safe_uri} (exit status: {code})")
+    } else {
+        format!("Failed to mount {safe_uri}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
@@ -410,6 +2765,32 @@ mod tests {
         dir
     }
 
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+        path
+    }
+
+    fn wait_for_event(worker: &RemoteWorker, timeout: Duration) -> Option<RemoteEvent> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(ev) = worker.poll() {
+                return Some(ev);
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        None
+    }
+
+    fn drain_initial_mounts(worker: &RemoteWorker) -> Vec<RemoteMount> {
+        match wait_for_event(worker, Duration::from_secs(2)) {
+            Some(RemoteEvent::MountsUpdated(m)) => m,
+            other => panic!("expected initial MountsUpdated, got {other:?}"),
+        }
+    }
+
     #[test]
     fn validates_supported_and_rejected_uris() {
         assert_eq!(
@@ -417,24 +2798,65 @@ mod tests {
             "sftp://alice@example.com/home/alice"
         );
         assert_eq!(
+            validate_remote_uri("ssh://alice@example.com:2222/srv").unwrap(),
+            "ssh://alice@example.com:2222/srv"
+        );
+        assert_eq!(
             validate_remote_uri("  SMB://nas.local/media  ").unwrap(),
             "smb://nas.local/media"
+        );
+        assert_eq!(
+            validate_remote_uri("smb://CORP;alice@nas.local/My%20Share/%E6%97%A5%E6%9C%AC")
+                .unwrap(),
+            "smb://CORP;alice@nas.local/My%20Share/%E6%97%A5%E6%9C%AC"
         );
         assert_eq!(
             validate_remote_uri("davs://cloud.example.com/dav").unwrap(),
             "davs://cloud.example.com/dav"
         );
+        assert!(validate_remote_uri("dav://cloud.example.com:8080/dav").is_ok());
         assert!(validate_remote_uri("ftp://ftp.example.com").is_ok());
         assert!(validate_remote_uri("ftps://ftp.example.com").is_ok());
+        assert!(validate_remote_uri("ftpis://ftp.example.com:990/pub").is_ok());
         assert!(validate_remote_uri("mtp://Pixel_8").is_ok());
+        assert!(validate_remote_uri("mtp://[usb:001,016]/").is_ok());
         assert!(validate_remote_uri("nfs://192.168.1.10/export").is_ok());
+        assert!(validate_remote_uri("sftp://[::1]:2222/dir").is_ok());
+        assert!(validate_remote_uri("sftp://alice@[2001:db8::1]/").is_ok());
+        assert!(validate_remote_uri("sftp://host.local?a=@").is_ok());
 
-        assert!(validate_remote_uri("").is_err());
-        assert!(validate_remote_uri("http://example.com").is_err());
-        assert!(validate_remote_uri("file:///etc/passwd").is_err());
-        assert!(validate_remote_uri("sftp://").is_err());
-        assert!(validate_remote_uri("sftp://user@").is_err());
-        assert!(validate_remote_uri("sftp://host\nwithnewline").is_err());
+        // Malformed / rejected cases
+        for bad in [
+            "",
+            "   ",
+            "http://example.com",
+            "file:///etc/passwd",
+            "javascript://alert(1)",
+            "sftp://",
+            "sftp://user@",
+            "sftp://:22/",
+            "sftp://user@:22/",
+            "sftp://host:0",
+            "sftp://host:65536",
+            "sftp://host:99999/",
+            "sftp://host:abc",
+            "sftp://host:",
+            "sftp://[]/",
+            "sftp://[::1/",
+            "sftp://::1/",
+            "sftp://[::1]:abc/",
+            "sftp://[::1]extra/",
+            "sftp://?query",
+            "sftp://#frag",
+            "sftp://bad host/dir",
+            "sftp://host\nwithnewline",
+            "sftp://host\twith-tab",
+        ] {
+            assert!(
+                validate_remote_uri(bad).is_err(),
+                "expected URI to be rejected: {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -465,7 +2887,32 @@ mod tests {
     }
 
     #[test]
-    fn redacts_inline_uri_credentials_without_altering_clean_uris() {
+    fn parse_gvfs_dir_name_handles_domain_ipv6_smb_server_and_special_chars() {
+        let (label, uri) = parse_gvfs_dir_name(
+            "smb-share:domain=CORP,server=nas.local,share=My%20%231%20Share,user=alice%40corp.com",
+        );
+        assert_eq!(uri, "smb://CORP;alice%40corp.com@nas.local/My%20%231%20Share");
+        assert_eq!(label, "CORP;alice@corp.com@nas.local/My #1 Share (smb)");
+
+        let (label, uri) = parse_gvfs_dir_name("smb-server:server=nas.local");
+        assert_eq!(uri, "smb://nas.local");
+        assert_eq!(label, "nas.local (smb)");
+
+        let (_, uri_unbracketed_v6) = parse_gvfs_dir_name("sftp:host=::1,port=2222,user=alice");
+        assert_eq!(uri_unbracketed_v6, "sftp://alice@[::1]:2222");
+
+        let (_, uri_bracketed_v6) = parse_gvfs_dir_name("sftp:host=[::1],port=2222");
+        assert_eq!(uri_bracketed_v6, "sftp://[::1]:2222");
+
+        let (_, uri_nfs) = parse_gvfs_dir_name("nfs:host=10.0.0.5,prefix=%2Fexport%2Fdata");
+        assert_eq!(uri_nfs, "nfs://10.0.0.5/export/data");
+
+        let (_, uri_ftpis) = parse_gvfs_dir_name("ftpis:host=ftp.org,port=990");
+        assert_eq!(uri_ftpis, "ftpis://ftp.org:990");
+    }
+
+    #[test]
+    fn redacts_inline_uri_credentials_including_adversarial_passwords() {
         assert_eq!(
             redact_uri_credentials("sftp://alice:s3cr3t@nas.local/home/alice"),
             "sftp://alice:***@nas.local/home/alice"
@@ -482,9 +2929,1096 @@ mod tests {
             redact_uri_credentials("sftp://alice@nas.local/home"),
             "sftp://alice@nas.local/home"
         );
+        // Unencoded `/`, `?`, `#` in passwords must still redact cleanly!
+        assert_eq!(
+            redact_uri_credentials("sftp://alice:p/ass@box.local/dir"),
+            "sftp://alice:***@box.local/dir"
+        );
+        assert_eq!(
+            redact_uri_credentials("smb://alice:p#ss?word@nas.local/share"),
+            "smb://alice:***@nas.local/share"
+        );
+        // Normal host:port with `@` in path must NOT be mangled!
+        assert_eq!(
+            redact_uri_credentials("sftp://box.local:22/home/user@domain/file"),
+            "sftp://box.local:22/home/user@domain/file"
+        );
+        // Bracketed IPv6 with adversarial password containing `]` / `)` / quotes
+        assert_eq!(
+            redact_uri_credentials("sftp://alice:p]s)s@[::1]:2222/dir"),
+            "sftp://alice:***@[::1]:2222/dir"
+        );
         assert_eq!(
             redact_embedded_uris("gio: sftp://alice:hunter2@box.local/dir: Connection refused"),
             "gio: sftp://alice:***@box.local/dir: Connection refused"
         );
+        let embedded = redact_embedded_uris(
+            "gio: 'sftp://alice:p)s]s'\"q@box.local/dir': Connection refused",
+        );
+        assert!(!embedded.contains("p)s]s"), "password leaked: {embedded}");
+        assert!(embedded.contains("sftp://alice:***@box.local/dir"));
+
+        let embedded_v6 = redact_embedded_uris(
+            "gio: sftp://alice:p)s]@[::1]:2222/dir: Permission denied",
+        );
+        assert!(!embedded_v6.contains("p)s]"), "password leaked: {embedded_v6}");
+        assert!(embedded_v6.contains("sftp://alice:***@[::1]:2222/dir"));
+    }
+
+    #[test]
+    fn find_mounted_path_preserves_subpath_and_normalizes_remounts() {
+        let dir = unique_temp_dir("find-mp");
+        let sftp_root = dir.join("sftp:host=box.local,user=alice");
+        let sftp_sub = sftp_root.join("var").join("www");
+        std::fs::create_dir_all(&sftp_sub).unwrap();
+
+        let smb_root = dir.join("smb-share:domain=CORP,server=nas.local,share=photos,user=alice");
+        let smb_sub = smb_root.join("2026");
+        std::fs::create_dir_all(&smb_sub).unwrap();
+
+        let mounts = list_gvfs_mounts_in(&dir);
+        let before: HashSet<PathBuf> = mounts.iter().map(|m| m.mount_path.clone()).collect();
+
+        // Already mounted SFTP with ssh:// alias, default port :22, uppercase host, inline password, and subpath
+        let matched = find_mounted_path(
+            &mounts,
+            &before,
+            "ssh://alice:secret@BOX.LOCAL:22/var/www/",
+        );
+        assert_eq!(matched, Some(sftp_sub));
+
+        // Already mounted SMB with domain and subfolder inside share
+        let matched_smb = find_mounted_path(
+            &mounts,
+            &before,
+            "smb://CORP;alice@nas.local/photos/2026/",
+        );
+        assert_eq!(matched_smb, Some(smb_sub));
+
+        // Subpath traversal (`..`) is sanitized and never escapes mount root
+        let traversal = find_mounted_path(&mounts, &before, "sftp://alice@box.local/../../etc");
+        assert_eq!(traversal, Some(sftp_root));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_autoscan_and_external_mount_sync() {
+        let dir = unique_temp_dir("autoscan");
+        let gvfs = dir.join("gvfs");
+        std::fs::create_dir_all(gvfs.join("sftp:host=alpha.local,user=bob")).unwrap();
+
+        let cfg = RemoteWorkerConfig {
+            gio_bin: PathBuf::from("/bin/true"),
+            gvfs_dir_override: Some(gvfs.clone()),
+            poll_interval: Duration::from_millis(60),
+            ..Default::default()
+        };
+        let worker = RemoteWorker::with_config(egui::Context::default(), cfg);
+
+        let initial = drain_initial_mounts(&worker);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].uri, "sftp://bob@alpha.local");
+
+        // External mount appears without calling refresh()
+        std::fs::create_dir_all(gvfs.join("smb-share:server=nas.local,share=media")).unwrap();
+        let updated = match wait_for_event(&worker, Duration::from_secs(2)) {
+            Some(RemoteEvent::MountsUpdated(m)) => m,
+            other => panic!("expected external MountsUpdated, got {other:?}"),
+        };
+        assert_eq!(updated.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fake_gio_auth_prompt_feeds_password_via_stdin_never_argv_and_detects_bad_creds() {
+        let dir = unique_temp_dir("auth-stdin");
+        let gvfs = dir.join("gvfs");
+        std::fs::create_dir_all(&gvfs).unwrap();
+        let argv_log = dir.join("argv.log");
+
+        // Fake `gio` script: logs argv, prompts for Password:, succeeds only for "correct-pass",
+        // and creates the GVFS mount dir slightly delayed in a detached session (modeling
+        // `gvfsd-fuse` running as a separate daemon) to verify FUSE visibility retry.
+        let fake_gio = write_executable_script(
+            &dir,
+            "fake-gio",
+            &format!(
+                r#"#!/bin/sh
+echo "$@" >> "{}"
+printf 'Authentication Required\nEnter password for "alice" on "box.local":\nPassword: '
+IFS= read -r pw || exit 2
+if [ "$pw" = "correct-pass" ]; then
+  setsid sh -c 'sleep 0.15; mkdir -p "{}/sftp:host=box.local,user=alice/srv/app"' </dev/null >/dev/null 2>&1 &
+  exit 0
+fi
+printf 'Authentication Required\nEnter password for "alice" on "box.local":\nPassword: '
+IFS= read -r _ || exit 2
+exit 2
+"#,
+                argv_log.display(),
+                gvfs.display()
+            ),
+        );
+
+        let cfg = RemoteWorkerConfig {
+            gio_bin: fake_gio,
+            gvfs_dir_override: Some(gvfs.clone()),
+            connect_timeout: Duration::from_secs(5),
+            fuse_wait_timeout: Duration::from_secs(2),
+            poll_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let worker = RemoteWorker::with_config(egui::Context::default(), cfg);
+        let _ = drain_initial_mounts(&worker);
+
+        // 1. Connect with inline password -> must strip password from argv, feed via stdin, and navigate to subpath!
+        worker.connect("sftp://alice:correct-pass@box.local/srv/app".to_owned());
+        let mut connected_ev = None;
+        for _ in 0..4 {
+            if let Some(ev) = wait_for_event(&worker, Duration::from_secs(3))
+                && matches!(ev, RemoteEvent::Connected { .. })
+            {
+                connected_ev = Some(ev);
+                break;
+            }
+        }
+        let Some(RemoteEvent::Connected { uri, mount_path }) = connected_ev else {
+            panic!("expected Connected event");
+        };
+        assert!(!uri.contains("correct-pass"), "Connected URI leaked password: {uri}");
+        assert_eq!(
+            mount_path,
+            Some(gvfs.join("sftp:host=box.local,user=alice").join("srv").join("app"))
+        );
+
+        let logged_argv = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(
+            !logged_argv.contains("correct-pass"),
+            "password MUST NEVER appear in gio argv: {logged_argv}"
+        );
+
+        // 2. Wrong password -> must detect repeated prompt and return clear auth-failed error (no infinite loop!)
+        worker.connect_with_options(RemoteConnectOptions {
+            uri: "sftp://alice@box.local/".to_owned(),
+            password: Some("wrong-pass".to_owned()),
+            ..Default::default()
+        });
+        let err_ev = wait_for_event(&worker, Duration::from_secs(3));
+        match err_ev {
+            Some(RemoteEvent::Error(msg)) => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("authentication failed"),
+                    "expected auth failed error, got: {msg}"
+                );
+                assert!(!msg.contains("wrong-pass"), "password leaked in error: {msg}");
+            }
+            other => panic!("expected auth failure error, got {other:?}"),
+        }
+
+        // 3. No password in non-interactive mode -> clear auth-required message (not opaque exit status 2!)
+        worker.connect("sftp://alice@box.local/".to_owned());
+        let err_ev = wait_for_event(&worker, Duration::from_secs(3));
+        match err_ev {
+            Some(RemoteEvent::Error(msg)) => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("authentication required"),
+                    "expected auth required error, got: {msg}"
+                );
+            }
+            other => panic!("expected auth required error, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fake_gio_interactive_prompt_channel_and_anonymous_retry() {
+        let dir = unique_temp_dir("interactive-prompt");
+        let gvfs = dir.join("gvfs");
+        std::fs::create_dir_all(&gvfs).unwrap();
+
+        let fake_gio = write_executable_script(
+            &dir,
+            "fake-gio",
+            &format!(
+                r#"#!/bin/sh
+if [ "$2" = "-a" ]; then
+  mkdir -p "{}/ftp:host=pub.local"
+  exit 0
+fi
+printf 'The identity of the remote computer (pub.local) is unknown.\n1) Log In Anyway\n2) Cancel Login\nChoice [1-2]: '
+IFS= read -r choice || exit 2
+[ "$choice" = "1" ] || exit 2
+printf 'Authentication Required\nEnter user and password for "pub.local":\nUser: '
+IFS= read -r user || exit 2
+printf 'Password: '
+IFS= read -r pass || exit 2
+if [ "$user" = "bob" ] && [ "$pass" = "topsecret" ]; then
+  mkdir -p "{}/sftp:host=pub.local,user=bob"
+  exit 0
+fi
+exit 2
+"#,
+                gvfs.display(),
+                gvfs.display()
+            ),
+        );
+
+        let cfg = RemoteWorkerConfig {
+            gio_bin: fake_gio,
+            gvfs_dir_override: Some(gvfs.clone()),
+            connect_timeout: Duration::from_secs(5),
+            fuse_wait_timeout: Duration::from_secs(2),
+            poll_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let worker = RemoteWorker::with_config(egui::Context::default(), cfg);
+        worker.set_interactive_prompts(true);
+        let _ = drain_initial_mounts(&worker);
+
+        // Connect: worker should ask HostKey prompt, then Credentials prompt, then succeed.
+        worker.connect("sftp://pub.local/".to_owned());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let host_req = loop {
+            if let Some(req) = worker.poll_prompt() {
+                break req;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for host-key prompt");
+            thread::sleep(Duration::from_millis(15));
+        };
+        assert!(matches!(host_req.kind, RemotePromptKind::HostKey { is_mismatch: false, .. }));
+        worker.respond_prompt(host_req.id, RemotePromptResponse::Choice(1));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cred_req = loop {
+            if let Some(req) = worker.poll_prompt() {
+                break req;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for credentials prompt");
+            thread::sleep(Duration::from_millis(15));
+        };
+        assert!(matches!(
+            cred_req.kind,
+            RemotePromptKind::Credentials { ask_user: true, ask_password: true, .. }
+        ));
+        worker.respond_prompt(
+            cred_req.id,
+            RemotePromptResponse::Credentials {
+                username: Some("bob".to_owned()),
+                domain: None,
+                password: Some("topsecret".to_owned()),
+                anonymous: false,
+            },
+        );
+
+        let mut connected = false;
+        for _ in 0..4 {
+            if let Some(RemoteEvent::Connected { mount_path, .. }) =
+                wait_for_event(&worker, Duration::from_secs(3))
+            {
+                assert_eq!(mount_path, Some(gvfs.join("sftp:host=pub.local,user=bob")));
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "interactive host-key + credentials connect must succeed");
+
+        // Also test explicit anonymous option `-a`
+        worker.connect_with_options(RemoteConnectOptions {
+            uri: "ftp://pub.local/".to_owned(),
+            anonymous: true,
+            ..Default::default()
+        });
+        let mut anon_ok = false;
+        for _ in 0..4 {
+            if let Some(RemoteEvent::Connected { mount_path, .. }) =
+                wait_for_event(&worker, Duration::from_secs(3))
+            {
+                assert_eq!(mount_path, Some(gvfs.join("ftp:host=pub.local")));
+                anon_ok = true;
+                break;
+            }
+        }
+        assert!(anon_ok, "anonymous mount with -a must succeed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fake_gio_timeout_kills_grandchild_and_worker_recovers() {
+        let dir = unique_temp_dir("timeout-killpg");
+        let gvfs = dir.join("gvfs");
+        std::fs::create_dir_all(&gvfs).unwrap();
+
+        // First call hangs with a grandchild holding stdout open; second call succeeds immediately.
+        let fake_gio = write_executable_script(
+            &dir,
+            "fake-gio",
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  *hang.local*)
+    sleep 30 &
+    sleep 30
+    ;;
+  *ok.local*)
+    mkdir -p "{}/sftp:host=ok.local"
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+                gvfs.display()
+            ),
+        );
+
+        let cfg = RemoteWorkerConfig {
+            gio_bin: fake_gio,
+            gvfs_dir_override: Some(gvfs.clone()),
+            connect_timeout: Duration::from_millis(350),
+            fuse_wait_timeout: Duration::from_secs(1),
+            poll_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let worker = RemoteWorker::with_config(egui::Context::default(), cfg);
+        let _ = drain_initial_mounts(&worker);
+
+        let t0 = Instant::now();
+        worker.connect("sftp://hang.local/".to_owned());
+        let ev = wait_for_event(&worker, Duration::from_secs(3));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "hanging mount must abort promptly via process-group kill"
+        );
+        match ev {
+            Some(RemoteEvent::Error(msg)) => {
+                assert!(msg.to_ascii_lowercase().contains("timed out"), "got: {msg}");
+            }
+            other => panic!("expected timeout Error, got {other:?}"),
+        }
+
+        // Worker must remain responsive after timeout!
+        worker.connect("sftp://ok.local/".to_owned());
+        let mut recovered = false;
+        for _ in 0..4 {
+            if let Some(RemoteEvent::Connected { mount_path, .. }) =
+                wait_for_event(&worker, Duration::from_secs(3))
+            {
+                assert_eq!(mount_path, Some(gvfs.join("sftp:host=ok.local")));
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "worker must recover cleanly after timeout");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fake_gio_disconnect_uses_mount_path_and_supports_force() {
+        let dir = unique_temp_dir("disconnect-mp");
+        let gvfs = dir.join("gvfs");
+        let mp = gvfs.join("smb-share:domain=CORP,server=nas.local,share=My%20%231%20Share,user=alice");
+        std::fs::create_dir_all(&mp).unwrap();
+        let unmount_log = dir.join("unmount.log");
+
+        let fake_gio = write_executable_script(
+            &dir,
+            "fake-gio",
+            &format!(
+                r#"#!/bin/sh
+echo "$@" > "{}"
+# Last argument is the unmount target path
+for last; do :; done
+rmdir "$last" 2>/dev/null || rm -rf "$last"
+exit 0
+"#,
+                unmount_log.display()
+            ),
+        );
+
+        let cfg = RemoteWorkerConfig {
+            gio_bin: fake_gio,
+            gvfs_dir_override: Some(gvfs.clone()),
+            unmount_timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let worker = RemoteWorker::with_config(egui::Context::default(), cfg);
+        let initial = drain_initial_mounts(&worker);
+        assert_eq!(initial.len(), 1);
+
+        // Even when called with `mount.uri` (legacy app.rs call site), disconnect resolves to `mount_path`!
+        worker.disconnect_with_force(initial[0].uri.clone(), true);
+        let mut disconnected = false;
+        for _ in 0..4 {
+            if let Some(RemoteEvent::Disconnected { .. }) =
+                wait_for_event(&worker, Duration::from_secs(3))
+            {
+                disconnected = true;
+                break;
+            }
+        }
+        assert!(disconnected);
+        let args = std::fs::read_to_string(&unmount_log).unwrap();
+        assert!(args.contains("-u -f --"), "expected -u -f --, got: {args}");
+        assert!(
+            args.contains(&mp.to_string_lossy().into_owned()),
+            "expected unmount by mount_path, got: {args}"
+        );
+        assert!(!mp.exists(), "mount dir should be removed by fake unmount");
+
+        // Also test explicit `disconnect_mount(&mount, false)` directly.
+        std::fs::create_dir_all(&mp).unwrap();
+        worker.disconnect_mount(&initial[0], false);
+        let mut disconnected2 = false;
+        for _ in 0..4 {
+            if let Some(RemoteEvent::Disconnected { .. }) =
+                wait_for_event(&worker, Duration::from_secs(3))
+            {
+                disconnected2 = true;
+                break;
+            }
+        }
+        assert!(disconnected2);
+        let args2 = std::fs::read_to_string(&unmount_log).unwrap();
+        assert!(
+            args2.contains("-u --") && !args2.contains(" -f "),
+            "expected non-force unmount without -f flag, got: {args2}"
+        );
+        assert!(!mp.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_uri_and_gvfs_path_predicates() {
+        assert!(is_remote_uri("sftp://alice@box.local/dir"));
+        assert!(is_remote_uri("SSH://box.local"));
+        assert!(is_remote_uri("ftpis://ftp.example.com:990"));
+        assert!(!is_remote_uri("/home/user/sftp://fake"));
+        assert!(!is_remote_uri("https://example.com"));
+
+        assert!(is_portable_uri("mtp://Pixel_8/"));
+        assert!(is_portable_uri("gphoto2://[usb:001,016]/"));
+        assert!(is_portable_uri("afc://udid/"));
+        assert!(!is_portable_uri("sftp://box.local/"));
+
+        assert!(crate::fs_ops::is_gvfs_path(Path::new(
+            "/run/user/1000/gvfs/sftp:host=box"
+        )));
+        assert!(!crate::fs_ops::is_gvfs_path(Path::new(
+            "/home/user/gvfs_notes"
+        )));
+    }
+
+    #[test]
+    fn local_mock_ftp_and_blackhole_socket_end_to_end() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        if !Path::new("/usr/bin/gio").exists()
+            || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty())
+        {
+            return;
+        }
+
+        // 1. In-process mock FTP server that always denies login (never creates a real GVFS mount)
+        //    while recording exact FTP commands received from real `gio mount` + `gvfsd-ftp`.
+        let ftp_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ftp");
+        let ftp_port = ftp_listener.local_addr().unwrap().port();
+        let stop_ftp = Arc::new(AtomicBool::new(false));
+        let stop_ftp_srv = Arc::clone(&stop_ftp);
+        let ftp_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ftp_cmds_srv = Arc::clone(&ftp_cmds);
+        ftp_listener.set_nonblocking(true).unwrap();
+
+        let ftp_handle = thread::spawn(move || {
+            while !stop_ftp_srv.load(Ordering::SeqCst) {
+                match ftp_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.write_all(b"220 Mock FTP Server\r\n");
+                        let _ = stream.flush();
+                        let reader_stream = stream.try_clone().unwrap();
+                        let mut reader = BufReader::new(reader_stream);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                            let cmd = line.trim().to_owned();
+                            if !cmd.is_empty() {
+                                ftp_cmds_srv.lock().unwrap().push(cmd.clone());
+                                let up = cmd.to_ascii_uppercase();
+                                let resp: &[u8] = if up.starts_with("USER ") {
+                                    b"331 Password required\r\n"
+                                } else if up.starts_with("PASS ") {
+                                    b"530 Login incorrect\r\n"
+                                } else if up.starts_with("QUIT") {
+                                    let _ = stream.write_all(b"221 Bye\r\n");
+                                    break;
+                                } else {
+                                    b"500 Unknown\r\n"
+                                };
+                                if stream.write_all(resp).is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush();
+                            }
+                            line.clear();
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // 2. In-process blackhole TCP socket that accepts and never responds.
+        let blackhole = TcpListener::bind("127.0.0.1:0").expect("bind blackhole");
+        let bh_port = blackhole.local_addr().unwrap().port();
+        let stop_bh = Arc::new(AtomicBool::new(false));
+        let stop_bh_srv = Arc::clone(&stop_bh);
+        blackhole.set_nonblocking(true).unwrap();
+        let bh_handle = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_bh_srv.load(Ordering::SeqCst) {
+                match blackhole.accept() {
+                    Ok((s, _)) => held.push(s),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+
+        let dir = unique_temp_dir("mock-socket");
+        let gvfs = dir.join("gvfs");
+        std::fs::create_dir_all(&gvfs).unwrap();
+        let cfg = RemoteWorkerConfig {
+            gio_bin: PathBuf::from("/usr/bin/gio"),
+            gvfs_dir_override: Some(gvfs),
+            connect_timeout: Duration::from_secs(2),
+            poll_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let worker = RemoteWorker::with_config(egui::Context::default(), cfg);
+        let _ = drain_initial_mounts(&worker);
+
+        // A. Real `gio mount` with structured credentials -> must send USER/PASS via stdin, detect
+        //    repeated prompt as invalid credentials, and never leak the password in the error.
+        worker.connect_with_options(RemoteConnectOptions {
+            uri: format!("ftp://127.0.0.1:{ftp_port}/"),
+            username: Some("alice".to_owned()),
+            password: Some("s3cr3t-ftp-pw".to_owned()),
+            ..Default::default()
+        });
+        match wait_for_event(&worker, Duration::from_secs(5)) {
+            Some(RemoteEvent::Error(msg)) => {
+                assert!(!msg.contains("s3cr3t-ftp-pw"), "password leaked: {msg}");
+                assert!(
+                    msg.to_ascii_lowercase().contains("authentication"),
+                    "expected actionable auth error, got: {msg}"
+                );
+            }
+            other => panic!("expected auth Error from mock FTP, got {other:?}"),
+        }
+        let received = ftp_cmds.lock().unwrap().clone();
+        assert!(
+            received.iter().any(|c| c == "USER alice")
+                && received.iter().any(|c| c == "PASS s3cr3t-ftp-pw"),
+            "real gio mount must have transmitted USER + PASS via stdin; got {received:?}"
+        );
+
+        // B. Real `gio mount -a` (anonymous) -> sends USER anonymous and reports Anonymous access denied.
+        ftp_cmds.lock().unwrap().clear();
+        worker.connect_with_options(RemoteConnectOptions {
+            uri: format!("ftp://127.0.0.1:{ftp_port}/"),
+            anonymous: true,
+            ..Default::default()
+        });
+        match wait_for_event(&worker, Duration::from_secs(5)) {
+            Some(RemoteEvent::Error(msg)) => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("anonymous"),
+                    "expected anonymous denied error, got: {msg}"
+                );
+            }
+            other => panic!("expected anonymous Error from mock FTP, got {other:?}"),
+        }
+        assert!(
+            ftp_cmds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("USER anonymous"))
+        );
+
+        // C. Real `gio mount` against blackhole TCP socket -> must time out cleanly within ~2s.
+        let t0 = Instant::now();
+        worker.connect(format!("ftp://127.0.0.1:{bh_port}/"));
+        match wait_for_event(&worker, Duration::from_secs(5)) {
+            Some(RemoteEvent::Error(msg)) => {
+                assert!(t0.elapsed() < Duration::from_secs(4));
+                assert!(msg.to_ascii_lowercase().contains("timed out"), "got: {msg}");
+            }
+            other => panic!("expected timeout Error from blackhole socket, got {other:?}"),
+        }
+
+        stop_ftp.store(true, Ordering::SeqCst);
+        stop_bh.store(true, Ordering::SeqCst);
+        let _ = ftp_handle.join();
+        let _ = bh_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_missing_backends_and_host_key_errors_actionably() {
+        let dav_err = classify_remote_error(
+            "davs://cloud.example.com/dav",
+            "",
+            "gio: davs://cloud.example.com/dav: Location is not mountable",
+            Some(2),
+        );
+        assert!(dav_err.contains("gvfs-dnssd"), "got: {dav_err}");
+
+        let smb_err = classify_remote_error(
+            "smb://nas.local/share",
+            "",
+            "gio: smb://nas.local/share: Location is not mountable",
+            Some(2),
+        );
+        assert!(smb_err.contains("gvfs-smb"), "got: {smb_err}");
+
+        let auth_stdout_err = classify_remote_error(
+            "sftp://alice@box.local/",
+            "Authentication Required\nEnter password for \"alice\":\nPassword: ",
+            "",
+            Some(2),
+        );
+        assert!(
+            auth_stdout_err.to_ascii_lowercase().contains("authentication required"),
+            "got: {auth_stdout_err}"
+        );
+
+        let mismatch_err = classify_remote_error(
+            "sftp://box.local/",
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!",
+            "",
+            Some(2),
+        );
+        assert!(
+            mismatch_err.to_ascii_lowercase().contains("mismatch"),
+            "got: {mismatch_err}"
+        );
+    }
+
+    #[test]
+    fn resolves_mtp_portable_mount_path_when_connected_via_remote_worker() {
+        let dir = unique_temp_dir("mtp-resolve");
+        let gvfs = dir.join("gvfs");
+        let mtp_dir = gvfs.join("mtp:host=SAMSUNG_SAMSUNG_Android_RFCW90AAAAP");
+        std::fs::create_dir_all(&mtp_dir).unwrap();
+
+        // Still hidden from NETWORK list (belongs in DRIVES),
+        assert!(list_gvfs_mounts_in(&gvfs).is_empty());
+        // Yet wait_for_mounted_path resolves it so Connect-to-Server `mtp://` navigates cleanly!
+        let cfg = RemoteWorkerConfig {
+            gvfs_dir_override: Some(gvfs.clone()),
+            fuse_wait_timeout: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let (_, found) = wait_for_mounted_path(
+            &cfg,
+            &HashSet::new(),
+            "mtp://SAMSUNG_SAMSUNG_Android_RFCW90AAAAP/",
+            &cancel,
+        );
+        assert_eq!(found, Some(mtp_dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_active_aborts_hanging_mount_promptly() {
+        let dir = unique_temp_dir("cancel-active");
+        let gvfs = dir.join("gvfs");
+        std::fs::create_dir_all(&gvfs).unwrap();
+
+        let fake_gio = write_executable_script(
+            &dir,
+            "fake-gio",
+            "#!/bin/sh\nsleep 30\n",
+        );
+
+        let cfg = RemoteWorkerConfig {
+            gio_bin: fake_gio,
+            gvfs_dir_override: Some(gvfs.clone()),
+            connect_timeout: Duration::from_secs(20),
+            poll_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let worker = RemoteWorker::with_config(egui::Context::default(), cfg);
+        let _ = drain_initial_mounts(&worker);
+
+        worker.connect("sftp://slow.local/".to_owned());
+        let wait_busy = Instant::now() + Duration::from_secs(2);
+        while !worker.is_busy() && Instant::now() < wait_busy {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(worker.is_busy(), "worker should report busy while connecting");
+
+        let t0 = Instant::now();
+        worker.cancel_active();
+        let ev = wait_for_event(&worker, Duration::from_secs(2));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        match ev {
+            Some(RemoteEvent::Error(msg)) => {
+                assert!(msg.to_ascii_lowercase().contains("cancelled"), "got: {msg}");
+            }
+            other => panic!("expected Cancelled error, got {other:?}"),
+        }
+        assert!(!worker.is_busy());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_remote_uri_never_leaks_password_and_debug_redacts_secrets() {
+        let err = validate_remote_uri("sftp://alice:hunter2/x@host/").unwrap_err();
+        assert!(
+            !err.contains("hunter2"),
+            "validate_remote_uri leaked inline password: {err}"
+        );
+
+        let (clean, pass) = strip_uri_password("sftp://alice:s3cr3t%21@box.local/dir");
+        assert_eq!(clean, "sftp://alice@box.local/dir");
+        assert_eq!(pass.as_deref(), Some("s3cr3t!"));
+
+        let (clean_slash, pass_slash) = strip_uri_password("sftp://alice:p/ass@box.local/dir");
+        assert_eq!(clean_slash, "sftp://alice@box.local/dir");
+        assert_eq!(pass_slash.as_deref(), Some("p/ass"));
+
+        let opts = RemoteConnectOptions {
+            uri: "sftp://alice:inlinepw@box.local/".to_owned(),
+            username: Some("alice".to_owned()),
+            domain: None,
+            password: Some("supersecret".to_owned()),
+            anonymous: false,
+            accept_host_key: false,
+        };
+        let dbg_opts = format!("{opts:?}");
+        assert!(!dbg_opts.contains("supersecret"), "Debug leaked password: {dbg_opts}");
+        assert!(!dbg_opts.contains("inlinepw"), "Debug leaked URI password: {dbg_opts}");
+        assert!(dbg_opts.contains("[REDACTED]"));
+
+        let resp = RemotePromptResponse::Credentials {
+            username: Some("alice".to_owned()),
+            domain: Some("CORP".to_owned()),
+            password: Some("my-secret-pw".to_owned()),
+            anonymous: false,
+        };
+        let dbg_resp = format!("{resp:?}");
+        assert!(!dbg_resp.contains("my-secret-pw"), "Debug leaked response password: {dbg_resp}");
+        assert!(dbg_resp.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn rejects_stdin_newline_and_nul_injection_before_spawning_gio() {
+        let dir = unique_temp_dir("newline-inj");
+        let gvfs = dir.join("gvfs");
+        std::fs::create_dir_all(&gvfs).unwrap();
+        let spawned_marker = dir.join("spawned.flag");
+
+        let fake_gio = write_executable_script(
+            &dir,
+            "fake-gio",
+            &format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", spawned_marker.display()),
+        );
+        let cfg = RemoteWorkerConfig {
+            gio_bin: fake_gio,
+            gvfs_dir_override: Some(gvfs.clone()),
+            connect_timeout: Duration::from_secs(3),
+            poll_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let worker = RemoteWorker::with_config(egui::Context::default(), cfg);
+        let _ = drain_initial_mounts(&worker);
+
+        // 1. Percent-encoded newline in inline URI password (`sftp://user:pass%0A1@host/`)
+        worker.connect("sftp://user:pass%0A1@host.local/".to_owned());
+        match wait_for_event(&worker, Duration::from_secs(2)) {
+            Some(RemoteEvent::Error(msg)) => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("newline")
+                        || msg.to_ascii_lowercase().contains("control"),
+                    "unexpected error: {msg}"
+                );
+            }
+            other => panic!("expected injection error, got {other:?}"),
+        }
+        assert!(
+            !spawned_marker.exists(),
+            "gio must NOT be spawned when inline password contains %0A"
+        );
+
+        // 2. Newline / CR / NUL in RemoteConnectOptions fields
+        for opts in [
+            RemoteConnectOptions {
+                uri: "sftp://host.local/".to_owned(),
+                username: Some("alice\nbob".to_owned()),
+                ..Default::default()
+            },
+            RemoteConnectOptions {
+                uri: "smb://host.local/share".to_owned(),
+                domain: Some("CORP\rEVIL".to_owned()),
+                ..Default::default()
+            },
+            RemoteConnectOptions {
+                uri: "sftp://alice@host.local/".to_owned(),
+                password: Some("pw\0extra".to_owned()),
+                ..Default::default()
+            },
+        ] {
+            worker.connect_with_options(opts);
+            assert!(matches!(
+                wait_for_event(&worker, Duration::from_secs(2)),
+                Some(RemoteEvent::Error(_))
+            ));
+        }
+        assert!(
+            !spawned_marker.exists(),
+            "gio must NOT be spawned when option fields contain newline/CR/NUL"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_subpath_blocks_symlink_escape_and_normalizes_parent_dir() {
+        let dir = unique_temp_dir("symlink-subpath");
+        let outside = dir.join("outside_secret");
+        let gvfs = dir.join("gvfs");
+        let mount_root = gvfs.join("sftp:host=box.local,user=alice");
+        let var_lib = mount_root.join("var").join("lib");
+        let var_www = mount_root.join("var").join("www");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&var_lib).unwrap();
+        std::fs::create_dir_all(&var_www).unwrap();
+
+        let escape_link = mount_root.join("escape");
+        std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+
+        let mounts = list_gvfs_mounts_in(&gvfs);
+        let before: HashSet<PathBuf> = mounts.iter().map(|m| m.mount_path.clone()).collect();
+
+        // Symlink pointing outside mount_root must NOT escape -> fall back to mount_root.
+        let escaped = find_mounted_path(&mounts, &before, "sftp://alice@box.local/escape");
+        assert_eq!(escaped, Some(mount_root.clone()));
+
+        // `..` pops the preceding segment cleanly (`/var/www/../lib` -> `<mount_root>/var/lib`).
+        let popped = find_mounted_path(&mounts, &before, "sftp://alice@box.local/var/www/../lib");
+        assert_eq!(popped, Some(var_lib));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fake_gio_openssh_yes_no_prompt_sends_yes_instead_of_numeric_choice() {
+        let dir = unique_temp_dir("yes-no-prompt");
+        let gvfs = dir.join("gvfs");
+        std::fs::create_dir_all(&gvfs).unwrap();
+        let reply_log = dir.join("reply.log");
+
+        let fake_gio = write_executable_script(
+            &dir,
+            "fake-gio",
+            &format!(
+                r#"#!/bin/sh
+printf "The authenticity of host 'sshbox.local' can't be established.\nED25519 key fingerprint is SHA256:abc.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? "
+IFS= read -r ans || exit 2
+echo "$ans" > "{}"
+if [ "$ans" = "yes" ]; then
+  mkdir -p "{}/sftp:host=sshbox.local"
+  exit 0
+fi
+exit 2
+"#,
+                reply_log.display(),
+                gvfs.display()
+            ),
+        );
+
+        let cfg = RemoteWorkerConfig {
+            gio_bin: fake_gio,
+            gvfs_dir_override: Some(gvfs.clone()),
+            connect_timeout: Duration::from_secs(5),
+            fuse_wait_timeout: Duration::from_secs(1),
+            poll_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let worker = RemoteWorker::with_config(egui::Context::default(), cfg);
+        let _ = drain_initial_mounts(&worker);
+
+        worker.connect_with_options(RemoteConnectOptions {
+            uri: "sftp://sshbox.local/".to_owned(),
+            accept_host_key: true,
+            ..Default::default()
+        });
+        let mut connected = false;
+        for _ in 0..4 {
+            if let Some(RemoteEvent::Connected { mount_path, .. }) =
+                wait_for_event(&worker, Duration::from_secs(3))
+            {
+                assert_eq!(mount_path, Some(gvfs.join("sftp:host=sshbox.local")));
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "OpenSSH (yes/no) prompt must succeed when answered 'yes'");
+        assert_eq!(std::fs::read_to_string(&reply_log).unwrap().trim(), "yes");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fake_gio_interactive_repeated_auth_prompts_for_username_fix() {
+        let dir = unique_temp_dir("retry-user");
+        let gvfs = dir.join("gvfs");
+        std::fs::create_dir_all(&gvfs).unwrap();
+
+        let fake_gio = write_executable_script(
+            &dir,
+            "fake-gio",
+            &format!(
+                r#"#!/bin/sh
+printf 'Authentication Required\nEnter user and password for "box.local":\nUser: '
+IFS= read -r u1 || exit 2
+printf 'Password: '
+IFS= read -r p1 || exit 2
+if [ "$u1" = "alice" ] && [ "$p1" = "ok" ]; then
+  mkdir -p "{}/sftp:host=box.local,user=alice"
+  exit 0
+fi
+printf 'Authentication Required\nEnter user and password for "box.local":\nUser [%s]: ' "$u1"
+IFS= read -r u2 || exit 2
+printf 'Password: '
+IFS= read -r p2 || exit 2
+if [ "$u2" = "alice" ] && [ "$p2" = "ok" ]; then
+  mkdir -p "{}/sftp:host=box.local,user=alice"
+  exit 0
+fi
+exit 2
+"#,
+                gvfs.display(),
+                gvfs.display()
+            ),
+        );
+
+        let cfg = RemoteWorkerConfig {
+            gio_bin: fake_gio,
+            gvfs_dir_override: Some(gvfs.clone()),
+            connect_timeout: Duration::from_secs(5),
+            fuse_wait_timeout: Duration::from_secs(1),
+            poll_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let worker = RemoteWorker::with_config(egui::Context::default(), cfg);
+        worker.set_interactive_prompts(true);
+        let _ = drain_initial_mounts(&worker);
+
+        // Start with mistyped username "alce" + password "ok" -> rejected on round 1, must re-prompt with ask_user: true!
+        worker.connect_with_options(RemoteConnectOptions {
+            uri: "sftp://box.local/".to_owned(),
+            username: Some("alce".to_owned()),
+            password: Some("ok".to_owned()),
+            ..Default::default()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let retry_req = loop {
+            if let Some(req) = worker.poll_prompt() {
+                break req;
+            }
+            assert!(Instant::now() < deadline, "expected interactive retry prompt");
+            thread::sleep(Duration::from_millis(15));
+        };
+        assert!(
+            matches!(
+                retry_req.kind,
+                RemotePromptKind::Credentials {
+                    ask_user: true,
+                    ask_password: true,
+                    ref default_user,
+                    ..
+                } if default_user.as_deref() == Some("alce")
+            ),
+            "retry prompt must allow editing username, got: {:?}",
+            retry_req.kind
+        );
+        worker.respond_prompt(
+            retry_req.id,
+            RemotePromptResponse::Credentials {
+                username: Some("alice".to_owned()),
+                domain: None,
+                password: Some("ok".to_owned()),
+                anonymous: false,
+            },
+        );
+
+        let mut connected = false;
+        for _ in 0..4 {
+            if let Some(RemoteEvent::Connected { mount_path, .. }) =
+                wait_for_event(&worker, Duration::from_secs(3))
+            {
+                assert_eq!(mount_path, Some(gvfs.join("sftp:host=box.local,user=alice")));
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "fixing mistyped username on retry prompt must succeed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_gvfs_dir_spec_preserves_bracketed_commas_and_portable_does_not_hijack() {
+        let spec = parse_gvfs_dir_spec("mtp:host=[usb:001,016],user=ignored").unwrap();
+        assert_eq!(spec.scheme, "mtp");
+        assert_eq!(spec.host, "[usb:001,016]");
+
+        let dir = unique_temp_dir("portable-no-hijack");
+        let gvfs = dir.join("gvfs");
+        let phone_a = gvfs.join("mtp:host=SAMSUNG_Phone_A");
+        std::fs::create_dir_all(&phone_a).unwrap();
+
+        let before: HashSet<PathBuf> = [phone_a.clone()].into_iter().collect();
+        // Querying an unmounted Phone B must NOT hijack already-mounted Phone A!
+        assert_eq!(
+            find_portable_mount_path_in(&gvfs, &before, "mtp://Pixel_8/"),
+            None
+        );
+        // Exact match for Phone A still resolves cleanly.
+        assert_eq!(
+            find_portable_mount_path_in(&gvfs, &before, "mtp://SAMSUNG_Phone_A/"),
+            Some(phone_a)
+        );
+        // Bracketed [usb:001,016] mount resolves cleanly too.
+        let usb_phone = gvfs.join("mtp:host=[usb:001,016]");
+        std::fs::create_dir_all(&usb_phone).unwrap();
+        assert_eq!(
+            find_portable_mount_path_in(&gvfs, &before, "mtp://[usb:001,016]/"),
+            Some(usb_phone)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

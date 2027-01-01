@@ -82,6 +82,21 @@ pub enum UiIcon {
     Info,
     Shield,
     SelectAll,
+    NewTab,
+    Duplicate,
+    InvertSelection,
+    Filter,
+    Lock,
+    Star,
+    StarFilled,
+    DeleteForever,
+    Edit,
+    SwapPanes,
+    ChevronLeft,
+    ChevronRight,
+    CheckCircle,
+    Plus,
+    Minus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2026,6 +2041,253 @@ pub fn paint_ui_icon(
             let inner = egui::Rect::from_center_size(c, egui::vec2(r.width() * 0.42, r.height() * 0.42));
             painter.rect_filled(inner, 1.5, color);
         }
+        UiIcon::NewTab => {
+            // Rounded browser/folder tab silhouette with centered '+'
+            let tab_r = egui::Rect::from_min_max(
+                egui::pos2(r.min.x, r.min.y + r.height() * 0.14),
+                egui::pos2(r.max.x, r.max.y - r.height() * 0.06),
+            );
+            painter.rect_stroke(tab_r, rad_box, stroke, egui::StrokeKind::Inside);
+            // Subtle bottom baseline flush with tab feet
+            painter.line_segment(
+                [egui::pos2(r.min.x, tab_r.max.y), egui::pos2(r.max.x, tab_r.max.y)],
+                stroke,
+            );
+            let pc = tab_r.center();
+            let arm = (tab_r.width().min(tab_r.height()) * 0.24).max(2.0);
+            painter.line_segment(
+                [egui::pos2(pc.x - arm, pc.y), egui::pos2(pc.x + arm, pc.y)],
+                thin_stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(pc.x, pc.y - arm), egui::pos2(pc.x, pc.y + arm)],
+                thin_stroke,
+            );
+        }
+        UiIcon::Duplicate => {
+            // Two overlapping rounded sheets with a crisp '+' inside the front sheet
+            let front = egui::Rect::from_min_max(
+                egui::pos2(r.min.x + r.width() * 0.26, r.min.y + r.height() * 0.26),
+                r.max,
+            );
+            painter.rect_stroke(front, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x + r.width() * 0.72, r.min.y + r.height() * 0.20),
+                    egui::pos2(r.min.x + r.width() * 0.72, r.min.y),
+                    r.left_top(),
+                    egui::pos2(r.min.x, r.min.y + r.height() * 0.72),
+                    egui::pos2(r.min.x + r.width() * 0.20, r.min.y + r.height() * 0.72),
+                ],
+                stroke,
+            ));
+            let fc = front.center();
+            let arm = (front.width().min(front.height()) * 0.24).max(1.8);
+            painter.line_segment(
+                [egui::pos2(fc.x - arm, fc.y), egui::pos2(fc.x + arm, fc.y)],
+                thin_stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(fc.x, fc.y - arm), egui::pos2(fc.x, fc.y + arm)],
+                thin_stroke,
+            );
+        }
+        UiIcon::InvertSelection => {
+            // Rounded square with filled upper-left diagonal half (classic contrast/invert glyph)
+            let sq = r.shrink(0.5);
+            painter.rect_stroke(sq, rad_box, stroke, egui::StrokeKind::Inside);
+            let tri = vec![
+                egui::pos2(sq.min.x + 1.0, sq.min.y + 1.0),
+                egui::pos2(sq.max.x - 1.0, sq.min.y + 1.0),
+                egui::pos2(sq.min.x + 1.0, sq.max.y - 1.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(tri, color, egui::Stroke::NONE));
+        }
+        UiIcon::Filter => {
+            // Crisp Material funnel tapering to a centered spout
+            let top_y = r.min.y + r.height() * 0.08;
+            let mid_y = r.min.y + r.height() * 0.50;
+            let spout_half = (r.width() * 0.13).max(1.4);
+            let pts = vec![
+                egui::pos2(r.min.x, top_y),
+                egui::pos2(r.max.x, top_y),
+                egui::pos2(c.x + spout_half, mid_y),
+                egui::pos2(c.x + spout_half, r.max.y - r.height() * 0.06),
+                egui::pos2(c.x - spout_half, r.max.y - r.height() * 0.16),
+                egui::pos2(c.x - spout_half, mid_y),
+                egui::pos2(r.min.x, top_y),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        UiIcon::Lock => {
+            // Rounded padlock body with semicircular shackle arch and keyhole dot
+            let body = egui::Rect::from_min_max(
+                egui::pos2(r.min.x + r.width() * 0.12, c.y - r.height() * 0.04),
+                egui::pos2(r.max.x - r.width() * 0.12, r.max.y),
+            );
+            painter.rect_stroke(body, rad_box, stroke, egui::StrokeKind::Inside);
+            let shackle_r = (r.width() * 0.24).max(2.2);
+            let arch_cy = r.min.y + shackle_r + 0.5;
+            let mut shackle = Vec::with_capacity(11);
+            shackle.push(egui::pos2(c.x - shackle_r, body.min.y));
+            for i in 0..=8 {
+                let angle = std::f32::consts::PI + (i as f32 / 8.0) * std::f32::consts::PI;
+                shackle.push(egui::pos2(
+                    c.x + shackle_r * angle.cos(),
+                    arch_cy + shackle_r * angle.sin(),
+                ));
+            }
+            shackle.push(egui::pos2(c.x + shackle_r, body.min.y));
+            painter.add(egui::Shape::line(shackle, stroke));
+            painter.circle_filled(body.center(), (r.width() * 0.09).max(1.2), color);
+        }
+        UiIcon::Star | UiIcon::StarFilled => {
+            // Symmetric 5-point star (outline for Star, solid triangles for StarFilled)
+            let outer_r = r.width().min(r.height()) * 0.49;
+            let inner_r = outer_r * 0.42;
+            let mut pts = Vec::with_capacity(11);
+            for i in 0..10 {
+                let angle = -std::f32::consts::FRAC_PI_2
+                    + (i as f32) * (std::f32::consts::TAU / 10.0);
+                let rad = if i % 2 == 0 { outer_r } else { inner_r };
+                pts.push(egui::pos2(c.x + rad * angle.cos(), c.y + rad * angle.sin()));
+            }
+            if matches!(icon, UiIcon::StarFilled) {
+                for i in 0..10 {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % 10];
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![c, a, b],
+                        color,
+                        egui::Stroke::NONE,
+                    ));
+                }
+            } else {
+                pts.push(pts[0]);
+                painter.add(egui::Shape::line(pts, stroke));
+            }
+        }
+        UiIcon::DeleteForever => {
+            // Trash bin with bold '×' inside to distinguish permanent delete from Trash
+            let lid_y = r.min.y + r.height() * 0.24;
+            painter.line_segment([egui::pos2(r.min.x, lid_y), egui::pos2(r.max.x, lid_y)], stroke);
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - r.width() * 0.18, r.min.y + 0.8),
+                    egui::pos2(c.x + r.width() * 0.18, r.min.y + 0.8),
+                ],
+                stroke,
+            );
+            let bin = egui::Rect::from_min_max(
+                egui::pos2(r.min.x + r.width() * 0.16, lid_y),
+                egui::pos2(r.max.x - r.width() * 0.16, r.max.y),
+            );
+            painter.rect_stroke(bin, 2.0, stroke, egui::StrokeKind::Inside);
+            let bc = bin.center();
+            let arm = (bin.width().min(bin.height()) * 0.26).max(1.8);
+            painter.line_segment(
+                [egui::pos2(bc.x - arm, bc.y - arm), egui::pos2(bc.x + arm, bc.y + arm)],
+                thin_stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(bc.x + arm, bc.y - arm), egui::pos2(bc.x - arm, bc.y + arm)],
+                thin_stroke,
+            );
+        }
+        UiIcon::Edit => {
+            // Clean diagonal edit pencil without underline (replaces raw Unicode '✎')
+            let tip = egui::pos2(r.min.x + r.width() * 0.08, r.max.y - r.height() * 0.08);
+            let shaft_bl = egui::pos2(r.min.x + r.width() * 0.18, r.max.y - r.height() * 0.34);
+            let shaft_br = egui::pos2(r.min.x + r.width() * 0.34, r.max.y - r.height() * 0.18);
+            let top_l = egui::pos2(r.max.x - r.width() * 0.24, r.min.y + r.height() * 0.06);
+            let top_r = egui::pos2(r.max.x - r.width() * 0.06, r.min.y + r.height() * 0.24);
+            painter.add(egui::Shape::line(
+                vec![tip, shaft_bl, top_l, top_r, shaft_br, tip],
+                stroke,
+            ));
+            painter.line_segment([shaft_bl, shaft_br], thin_stroke);
+        }
+        UiIcon::SwapPanes => {
+            // Dual opposite horizontal arrows (replaces raw Unicode '⇄')
+            let top_y = c.y - r.height() * 0.22;
+            let bot_y = c.y + r.height() * 0.22;
+            let head = (r.height() * 0.19).max(2.0);
+            // Upper right-pointing arrow
+            painter.line_segment([egui::pos2(r.min.x, top_y), egui::pos2(r.max.x, top_y)], stroke);
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.max.x - head, top_y - head),
+                    egui::pos2(r.max.x, top_y),
+                    egui::pos2(r.max.x - head, top_y + head),
+                ],
+                stroke,
+            ));
+            // Lower left-pointing arrow
+            painter.line_segment([egui::pos2(r.max.x, bot_y), egui::pos2(r.min.x, bot_y)], stroke);
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.min.x + head, bot_y - head),
+                    egui::pos2(r.min.x, bot_y),
+                    egui::pos2(r.min.x + head, bot_y + head),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::ChevronLeft => {
+            // Crisp leftward Material chevron (replaces raw '◀')
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x + r.width() * 0.16, r.min.y + r.height() * 0.14),
+                    egui::pos2(c.x - r.width() * 0.20, c.y),
+                    egui::pos2(c.x + r.width() * 0.16, r.max.y - r.height() * 0.14),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::ChevronRight => {
+            // Crisp rightward Material chevron (replaces raw '▶' and '›')
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x - r.width() * 0.16, r.min.y + r.height() * 0.14),
+                    egui::pos2(c.x + r.width() * 0.20, c.y),
+                    egui::pos2(c.x - r.width() * 0.16, r.max.y - r.height() * 0.14),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::CheckCircle => {
+            // Circle outline with crisp centered checkmark (Selection Mode / active check)
+            let rad = r.width().min(r.height()) * 0.46;
+            painter.circle_stroke(c, rad, stroke);
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x - rad * 0.46, c.y + rad * 0.02),
+                    egui::pos2(c.x - rad * 0.12, c.y + rad * 0.36),
+                    egui::pos2(c.x + rad * 0.48, c.y - rad * 0.32),
+                ],
+                stroke,
+            ));
+        }
+        UiIcon::Plus => {
+            // Crisp centered vector '+' (replaces raw '+' text glyph)
+            let arm = (r.width().min(r.height()) * 0.38).max(2.5);
+            painter.line_segment(
+                [egui::pos2(c.x - arm, c.y), egui::pos2(c.x + arm, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - arm), egui::pos2(c.x, c.y + arm)],
+                stroke,
+            );
+        }
+        UiIcon::Minus => {
+            // Crisp centered vector '−' (replaces raw Unicode '−' text glyph)
+            let arm = (r.width().min(r.height()) * 0.38).max(2.5);
+            painter.line_segment(
+                [egui::pos2(c.x - arm, c.y), egui::pos2(c.x + arm, c.y)],
+                stroke,
+            );
+        }
     }
 }
 
@@ -2224,11 +2486,50 @@ mod tests {
             UiIcon::Info,
             UiIcon::Shield,
             UiIcon::SelectAll,
+            UiIcon::NewTab,
+            UiIcon::Duplicate,
+            UiIcon::InvertSelection,
+            UiIcon::Filter,
+            UiIcon::Lock,
+            UiIcon::Star,
+            UiIcon::StarFilled,
+            UiIcon::DeleteForever,
+            UiIcon::Edit,
+            UiIcon::SwapPanes,
+            UiIcon::ChevronLeft,
+            UiIcon::ChevronRight,
+            UiIcon::CheckCircle,
+            UiIcon::Plus,
+            UiIcon::Minus,
         ];
-        assert_eq!(icons.len(), 62);
+        assert_eq!(icons.len(), 77);
         for i in 0..icons.len() {
             for j in (i + 1)..icons.len() {
                 assert_ne!(icons[i], icons[j]);
+            }
+        }
+        // Paint every UiIcon variant at 14px, 16px, and 18px across all 4 themes to verify
+        // crisp rendering with zero panics and valid non-empty paint output.
+        let ctx = egui::Context::default();
+        for tid in [
+            ThemeId::Obsidian,
+            ThemeId::Midnight,
+            ThemeId::Forest,
+            ThemeId::Daylight,
+        ] {
+            let pal = theme::palette(tid);
+            for side in [14.0_f32, 16.0, 18.0] {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(side, side));
+                    for &ic in &icons {
+                        paint_ui_icon(ui.painter(), rect, ic, pal.text_primary);
+                    }
+                });
+                assert!(
+                    !out.shapes.is_empty(),
+                    "painting all UiIcons at {side}px on {tid:?} must emit shapes"
+                );
+                out.textures_delta.clear();
             }
         }
     }

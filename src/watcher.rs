@@ -42,9 +42,30 @@ impl FolderWatcher {
         }
     }
 
+    /// Clears any active directory watch and drains queued stale events.
+    pub fn clear_watch(&mut self) {
+        if let Some(debouncer) = self.debouncer.as_mut()
+            && let Some(prev) = self.watched_dir.take()
+        {
+            let _ = debouncer.watcher().unwatch(&prev);
+        } else {
+            self.watched_dir = None;
+        }
+        self.watched_id = None;
+        // Drain any stale change events queued for the previous watched directory.
+        while self.rx.try_recv().is_ok() {}
+    }
+
     /// Switches the watch target to `dir` (non-recursive), re-watching if the
     /// directory at the same path was deleted and recreated (different `(dev, ino)`).
+    /// Skips registering inotify watches on GVFS FUSE paths (clearing any prior watch)
+    /// so FUSE mount inodes are never pinned.
     pub fn watch_dir(&mut self, dir: &Path) {
+        if crate::fs_ops::is_gvfs_path(dir) {
+            self.clear_watch();
+            return;
+        }
+
         let current_id = dir_identity(dir);
         if self.watched_dir.as_deref() == Some(dir)
             && current_id.is_some()
@@ -181,5 +202,54 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn watcher_skips_gvfs_paths_and_clears_previous_watch() {
+        let local_dir = unique_test_dir("gvfs-local");
+        let mut watcher = FolderWatcher::new(egui::Context::default());
+        watcher.watch_dir(&local_dir);
+        assert!(watcher.is_active(), "local directory should be watched");
+        let _ = watcher.poll_changed();
+
+        // Switching to a GVFS FUSE path must clear the prior watch and NOT register inotify.
+        watcher.watch_dir(Path::new("/run/user/1000/gvfs/mtp:host=SAMSUNG/DCIM"));
+        assert!(
+            !watcher.is_active(),
+            "GVFS path must not register an inotify watch"
+        );
+        assert!(watcher.watched_dir.is_none());
+
+        // Writing to the previously watched local dir must not emit watcher events anymore.
+        std::fs::write(local_dir.join("ignored.txt"), b"x").unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(!watcher.poll_changed());
+
+        // Even if a real directory exists under $XDG_RUNTIME_DIR/gvfs/..., it must still be skipped.
+        if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        {
+            let real_gvfs = rt
+                .join("gvfs")
+                .join(format!("rust-fm-watcher-gvfs-{}", std::process::id()));
+            if std::fs::create_dir_all(&real_gvfs).is_ok() {
+                watcher.watch_dir(&real_gvfs);
+                assert!(
+                    !watcher.is_active(),
+                    "real dir under $XDG_RUNTIME_DIR/gvfs must not register inotify"
+                );
+                let _ = std::fs::remove_dir_all(&real_gvfs);
+            }
+        }
+
+        // Navigating back to a local dir resumes watching cleanly.
+        watcher.watch_dir(&local_dir);
+        assert!(watcher.is_active());
+        let _ = watcher.poll_changed();
+        std::fs::write(local_dir.join("resumed.txt"), b"ok").unwrap();
+        let detected = wait_for_change(&watcher, Duration::from_millis(600));
+        let _ = std::fs::remove_dir_all(&local_dir);
+        assert!(detected, "watcher should detect changes after leaving GVFS");
     }
 }

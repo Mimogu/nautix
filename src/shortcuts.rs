@@ -315,6 +315,7 @@ pub enum ShortcutAction {
     PermanentDelete,
     Properties,
     QuickLook,
+    ToggleSelectionMode,
     SplitView,
     CommandPalette,
     Search,
@@ -336,7 +337,7 @@ pub enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    pub const ALL: [ShortcutAction; 29] = [
+    pub const ALL: [ShortcutAction; 30] = [
         Self::NewTab,
         Self::CloseTab,
         Self::ReopenTab,
@@ -348,6 +349,7 @@ impl ShortcutAction {
         Self::PermanentDelete,
         Self::Properties,
         Self::QuickLook,
+        Self::ToggleSelectionMode,
         Self::SplitView,
         Self::CommandPalette,
         Self::Search,
@@ -381,6 +383,7 @@ impl ShortcutAction {
             Self::PermanentDelete => "permanent_delete",
             Self::Properties => "properties",
             Self::QuickLook => "quick_look",
+            Self::ToggleSelectionMode => "toggle_selection_mode",
             Self::SplitView => "split_view",
             Self::CommandPalette => "command_palette",
             Self::Search => "search",
@@ -415,6 +418,7 @@ impl ShortcutAction {
             "permanent_delete" => Some(Self::PermanentDelete),
             "properties" => Some(Self::Properties),
             "quick_look" => Some(Self::QuickLook),
+            "toggle_selection_mode" => Some(Self::ToggleSelectionMode),
             "split_view" => Some(Self::SplitView),
             "command_palette" => Some(Self::CommandPalette),
             "search" => Some(Self::Search),
@@ -450,6 +454,7 @@ impl ShortcutAction {
             Self::PermanentDelete => "Delete Permanently",
             Self::Properties => "Properties",
             Self::QuickLook => "Quick Look",
+            Self::ToggleSelectionMode => "Toggle Selection Mode",
             Self::SplitView => "Toggle Split View",
             Self::CommandPalette => "Command Palette",
             Self::Search => "Recursive Search",
@@ -486,6 +491,7 @@ impl ShortcutAction {
             | Self::PermanentDelete
             | Self::Properties => "File Operations",
             Self::QuickLook
+            | Self::ToggleSelectionMode
             | Self::SplitView
             | Self::ToggleHidden
             | Self::ToggleSidebar
@@ -517,7 +523,8 @@ impl ShortcutAction {
             Self::Trash => KeyChord::new(false, false, false, egui::Key::Delete),
             Self::PermanentDelete => KeyChord::new(false, true, false, egui::Key::Delete),
             Self::Properties => KeyChord::new(false, false, true, egui::Key::Enter),
-            Self::QuickLook => KeyChord::new(false, false, false, egui::Key::Space),
+            Self::QuickLook => KeyChord::new(false, true, false, egui::Key::Space),
+            Self::ToggleSelectionMode => KeyChord::new(false, false, false, egui::Key::Space),
             Self::SplitView => KeyChord::new(false, false, false, egui::Key::F3),
             Self::CommandPalette => KeyChord::new(true, true, false, egui::Key::P),
             Self::Search => KeyChord::new(true, true, false, egui::Key::F),
@@ -632,12 +639,42 @@ impl KeyChord {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutStore {
     overrides: HashMap<ShortcutAction, KeyChord>,
+    formatted_cache: [String; 30],
+}
+
+impl Default for ShortcutStore {
+    fn default() -> Self {
+        let formatted_cache = std::array::from_fn(|idx| {
+            ShortcutAction::ALL[idx].default_chord().format_label()
+        });
+        Self {
+            overrides: HashMap::new(),
+            formatted_cache,
+        }
+    }
 }
 
 impl ShortcutStore {
+    fn action_index(action: ShortcutAction) -> usize {
+        ShortcutAction::ALL
+            .iter()
+            .position(|&a| a == action)
+            .unwrap_or(0)
+    }
+
+    fn update_cached_label(&mut self, action: ShortcutAction) {
+        let idx = Self::action_index(action);
+        self.formatted_cache[idx] = self.chord(action).format_label();
+    }
+
+    /// Returns the cached formatted shortcut label (e.g. `"Ctrl+H"`) with zero per-frame allocation.
+    pub fn label(&self, action: ShortcutAction) -> &str {
+        &self.formatted_cache[Self::action_index(action)]
+    }
+
     pub fn default_path() -> Option<PathBuf> {
         dirs::config_dir().map(|dir| dir.join("rust-fm").join("shortcuts.ini"))
     }
@@ -783,6 +820,7 @@ impl ShortcutStore {
         } else {
             self.overrides.insert(action, chord);
         }
+        self.update_cached_label(action);
     }
 
     /// Assigns `chord` to `action` only if it does not collide with another configurable action
@@ -822,6 +860,7 @@ impl ShortcutStore {
     #[cfg(test)]
     pub fn reset(&mut self, action: ShortcutAction) {
         self.overrides.remove(&action);
+        self.update_cached_label(action);
     }
 
     /// Resets a single action to its default chord unless another action currently holds that
@@ -834,11 +873,18 @@ impl ShortcutStore {
         if let Some(conflict) = self.find_conflict(action, default) {
             return Err(conflict);
         }
-        Ok(self.overrides.remove(&action).is_some())
+        let removed = self.overrides.remove(&action).is_some();
+        if removed {
+            self.update_cached_label(action);
+        }
+        Ok(removed)
     }
 
     pub fn reset_all(&mut self) {
         self.overrides.clear();
+        for (idx, action) in ShortcutAction::ALL.into_iter().enumerate() {
+            self.formatted_cache[idx] = action.default_chord().format_label();
+        }
     }
 
     pub fn is_customized(&self, action: ShortcutAction) -> bool {
@@ -1025,13 +1071,25 @@ mod tests {
 
     #[test]
     fn all_actions_roundtrip_keys_and_default_chords() {
-        assert_eq!(ShortcutAction::ALL.len(), 29);
+        assert_eq!(ShortcutAction::ALL.len(), 30);
+        let store = ShortcutStore::default();
+        assert_eq!(
+            store.chord(ShortcutAction::ToggleSelectionMode),
+            KeyChord::new(false, false, false, egui::Key::Space)
+        );
+        assert_eq!(store.label(ShortcutAction::ToggleSelectionMode), "Space");
+        assert_eq!(
+            store.chord(ShortcutAction::QuickLook),
+            KeyChord::new(false, true, false, egui::Key::Space)
+        );
+        assert_eq!(store.label(ShortcutAction::QuickLook), "Shift+Space");
         for action in ShortcutAction::ALL {
             assert_eq!(ShortcutAction::from_key(action.key()), Some(action));
             assert!(!action.label().is_empty());
             assert!(!action.category().is_empty());
             let chord = action.default_chord();
             let formatted = chord.format_label();
+            assert_eq!(store.label(action), formatted);
             assert_eq!(
                 KeyChord::parse_chord(&formatted),
                 Some(chord),

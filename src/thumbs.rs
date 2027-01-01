@@ -1,15 +1,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_THUMB_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_PENDING_QUEUE: usize = 512;
@@ -67,90 +67,21 @@ pub(crate) fn ffmpeg_file_input(path: &Path) -> OsString {
     arg
 }
 
-/// Runs an external command with a hard wall-clock timeout and capped stdout capture.
-/// Never deadlocks on large stdout output and always kills & reaps timed-out children.
+/// Runs an external command in its own process group with a hard wall-clock timeout
+/// and capped stdout capture. Never deadlocks on large stdout output, kills the full
+/// process group (`killpg`) on timeout, and never hangs on grandchild pipe FDs.
 pub(crate) fn run_output_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let cap = (max_stdout_bytes as u64).saturating_add(1);
-        let _ = stdout.by_ref().take(cap).read_to_end(&mut buf);
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    let mut sleep_ms = 4u64;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(sleep_ms));
-                sleep_ms = (sleep_ms + 4).min(20);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-
-    let bytes = reader.join().ok()?;
-    let status = status?;
-    if !status.success() || bytes.len() > max_stdout_bytes {
-        return None;
-    }
-    Some(bytes)
+    crate::fs_ops::run_command_output_with_timeout(cmd, timeout, max_stdout_bytes)
 }
 
-/// Runs an external command with a hard wall-clock timeout, discarding stdout/stderr.
+/// Runs an external command in its own process group with a hard wall-clock timeout,
+/// discarding stdout/stderr and killing the full process group on timeout.
 fn run_status_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
-    let Ok(mut child) = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-
-    let deadline = Instant::now() + timeout;
-    let mut sleep_ms = 4u64;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(sleep_ms));
-                sleep_ms = (sleep_ms + 4).min(20);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
+    crate::fs_ops::run_command_status_with_timeout(cmd, timeout)
 }
 
 /// Private `0700` temporary directory with guaranteed RAII cleanup on drop.
@@ -682,6 +613,9 @@ pub fn is_thumbnailable(path: &Path) -> bool {
 /// M4A `covr`, OGG/Opus `METADATA_BLOCK_PICTURE`, etc.) directly via `ffmpeg` stdout pipe
 /// with zero temporary files, `file:` protocol safety, hard timeout, and `image::Limits`.
 pub fn extract_audio_cover(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
+    if crate::fs_ops::is_gvfs_path(path) {
+        return None;
+    }
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -732,6 +666,9 @@ fn extract_audio_cover_uncached(path: &Path, max_dim: u32) -> Option<image::Rgba
 /// Renders the first page of a PDF document scaled to fit within `max_dim x max_dim` via
 /// `pdftoppm` streamed directly to stdout (zero temp files, `--` option terminator, timeout).
 pub fn extract_pdf_page(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
+    if crate::fs_ops::is_gvfs_path(path) {
+        return None;
+    }
     let mut cmd = Command::new("pdftoppm");
     cmd.args(["-png", "-f", "1", "-l", "1", "-scale-to"])
         .arg(max_dim.to_string())
@@ -752,6 +689,9 @@ pub fn extract_pdf_page(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
 
 /// Rasterizes an SVG file scaled to fit within `max_dim x max_dim` via `rsvg-convert`.
 pub fn extract_svg_image(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
+    if crate::fs_ops::is_gvfs_path(path) {
+        return None;
+    }
     let mut cmd = Command::new("rsvg-convert");
     cmd.arg("-w")
         .arg(max_dim.to_string())
@@ -778,6 +718,9 @@ pub fn extract_svg_image(path: &Path, max_dim: u32) -> Option<image::RgbaImage> 
 /// Uses `ffmpegthumbnailer` as the fast primary backend, falling back to `ffmpeg`
 /// (at 1s, then 0s for sub-second clips) if `ffmpegthumbnailer` is unavailable or fails.
 pub fn extract_video_frame(path: &Path, max_dim: u32) -> Option<image::RgbaImage> {
+    if crate::fs_ops::is_gvfs_path(path) {
+        return None;
+    }
     if let Some(img) = extract_video_frame_ffmpegthumbnailer(path, max_dim) {
         return Some(img);
     }
@@ -1240,7 +1183,7 @@ pub fn render_folder_collage_icon(
     fail_dir: Option<&Path>,
 ) -> image::RgbaImage {
     let emblem = crate::icons::folder_emblem_for_path(dir);
-    if !folder_previews_enabled() || size < 32 {
+    if !folder_previews_enabled() || size < 32 || crate::fs_ops::is_gvfs_path(dir) {
         return render_folder_icon_with_emblem(size, emblem);
     }
 
@@ -1443,6 +1386,9 @@ pub fn format_video_duration(secs: f64) -> String {
 
 /// Probes formatted video duration via `ffprobe` for video thumbnail duration pills.
 pub fn probe_video_duration(path: &Path) -> Option<String> {
+    if crate::fs_ops::is_gvfs_path(path) {
+        return None;
+    }
     let mut cmd = Command::new("ffprobe");
     cmd.args([
         "-v",
@@ -1858,12 +1804,32 @@ fn generate_or_load_thumb(
     cache_dir: Option<&Path>,
     fail_dir: Option<&Path>,
 ) -> ThumbResult {
+    let on_gvfs = crate::fs_ops::is_gvfs_path(path);
+    // Avoid spawning external thumbnailer subprocesses (ffmpeg/ffprobe/pdftoppm/rsvg-convert)
+    // on half-duplex GVFS FUSE mounts (MTP/SFTP/SMB).
+    if on_gvfs
+        && (is_thumbnailable_video(path)
+            || is_thumbnailable_audio(path)
+            || is_thumbnailable_pdf(path)
+            || is_thumbnailable_svg(path))
+    {
+        return ThumbResult::Failed {
+            path: path.to_path_buf(),
+        };
+    }
+
     let Ok(meta) = fs::metadata(path) else {
         return ThumbResult::Failed {
             path: path.to_path_buf(),
         };
     };
     let is_dir = meta.is_dir();
+    if is_dir && on_gvfs {
+        // Skip crawling directories on GVFS mounts for folder-preview collages.
+        return ThumbResult::Failed {
+            path: path.to_path_buf(),
+        };
+    }
     if !is_dir && !meta.is_file() {
         return ThumbResult::Failed {
             path: path.to_path_buf(),
@@ -2035,6 +2001,7 @@ fn generate_or_load_thumb(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
     use std::time::Duration;
 
     struct ScratchDir {
@@ -3232,5 +3199,124 @@ startxref\n261\n%%EOF\n";
         let state = lock.lock().unwrap();
         assert!(state.closed);
         assert!(state.pending.is_empty());
+    }
+
+    #[test]
+    fn run_output_with_timeout_kills_grandchild_holding_stdout_open() {
+        let scratch = ScratchDir::new("timeout-grandchild");
+        let pid_file = scratch.path.join("grandchild.pid");
+
+        // Case 1: parent and grandchild both sleep holding stdout/stderr open.
+        let start = std::time::Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "sleep 30 & echo $! > \"$1\"; exec sleep 30",
+            "sh",
+            pid_file.to_str().unwrap(),
+        ]);
+        let res = run_output_with_timeout(&mut cmd, Duration::from_millis(150), 1024);
+        let elapsed = start.elapsed();
+
+        assert!(res.is_none(), "timed-out command must return None");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "must not hang on grandchild holding stdout open; took {elapsed:?}"
+        );
+
+        if let Ok(pid_text) = fs::read_to_string(&pid_file)
+            && let Ok(gpid) = pid_text.trim().parse::<libc::pid_t>()
+        {
+            // Give the kernel a brief moment to finish tearing down SIGKILL'd grandchild.
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                let alive = unsafe { libc::kill(gpid, 0) } == 0;
+                if !alive {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert_ne!(
+                unsafe { libc::kill(gpid, 0) },
+                0,
+                "grandchild process {gpid} must be terminated by killpg"
+            );
+        }
+
+        // Case 2: direct child exits quickly while background grandchild holds stdout open.
+        let start2 = std::time::Instant::now();
+        let mut cmd2 = Command::new("sh");
+        cmd2.args(["-c", "sleep 30 & printf 'partial'"]);
+        let res2 = run_output_with_timeout(&mut cmd2, Duration::from_millis(150), 1024);
+        let elapsed2 = start2.elapsed();
+        assert!(res2.is_none());
+        assert!(
+            elapsed2 < Duration::from_secs(2),
+            "exited parent with grandchild holding stdout must not hang; took {elapsed2:?}"
+        );
+
+        // Case 3: run_status_with_timeout kills hung process group cleanly.
+        let start3 = std::time::Instant::now();
+        let mut cmd3 = Command::new("sh");
+        cmd3.args(["-c", "sleep 30 & exec sleep 30"]);
+        assert!(!run_status_with_timeout(&mut cmd3, Duration::from_millis(150)));
+        assert!(start3.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn gvfs_paths_skip_folder_collage_and_external_thumbnailers() {
+        let gvfs_video = Path::new("/run/user/1000/gvfs/mtp:host=phone/DCIM/clip.mp4");
+        let gvfs_audio = Path::new("/run/user/1000/gvfs/mtp:host=phone/Music/track.mp3");
+        let gvfs_pdf = Path::new("/run/user/1000/gvfs/sftp:host=box/docs/manual.pdf");
+        let gvfs_svg = Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=s/logo.svg");
+
+        assert!(extract_video_frame(gvfs_video, 256).is_none());
+        assert!(probe_video_duration(gvfs_video).is_none());
+        assert!(extract_audio_cover(gvfs_audio, 256).is_none());
+        assert!(extract_pdf_page(gvfs_pdf, 256).is_none());
+        assert!(extract_svg_image(gvfs_svg, 256).is_none());
+
+        assert!(matches!(
+            generate_or_load_thumb(gvfs_video, None, None, None),
+            ThumbResult::Failed { .. }
+        ));
+        assert!(matches!(
+            generate_or_load_thumb(gvfs_pdf, None, None, None),
+            ThumbResult::Failed { .. }
+        ));
+
+        // When XDG_RUNTIME_DIR is a writable isolated temp dir, verify a real folder under
+        // $XDG_RUNTIME_DIR/gvfs/... containing a PNG does NOT get crawled for a collage.
+        if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        {
+            let gvfs_dir = rt
+                .join("gvfs")
+                .join(format!("rust-fm-thumb-gvfs-{}", std::process::id()));
+            if fs::create_dir_all(&gvfs_dir).is_ok() {
+                let png = make_solid_png_bytes(64, 64, [255, 0, 0, 255]);
+                fs::write(gvfs_dir.join("red.png"), &png).unwrap();
+                assert!(crate::fs_ops::is_gvfs_path(&gvfs_dir));
+
+                set_folder_previews_enabled(true);
+                let rendered = render_folder_collage_icon(&gvfs_dir, 64, None, None);
+                let plain = render_folder_icon_with_emblem(
+                    64,
+                    crate::icons::folder_emblem_for_path(&gvfs_dir),
+                );
+                assert_eq!(
+                    rendered.as_raw(),
+                    plain.as_raw(),
+                    "GVFS folder must render plain icon without crawling child media"
+                );
+                assert!(matches!(
+                    generate_or_load_thumb(&gvfs_dir, None, None, None),
+                    ThumbResult::Failed { .. }
+                ));
+
+                let _ = fs::remove_dir_all(&gvfs_dir);
+            }
+        }
     }
 }

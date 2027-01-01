@@ -35,12 +35,12 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 
 fn print_usage() {
-    println!("Usage: rust-fm [OPTIONS] [--] [DIRECTORY]");
+    println!("Usage: rust-fm [OPTIONS] [--] [DIRECTORY|URI]");
     println!();
     println!("Lightweight native Linux GUI file manager written in Rust with egui/eframe.");
     println!();
     println!("Arguments:");
-    println!("  DIRECTORY        Start directory or file whose parent directory to open (default: $HOME)");
+    println!("  DIRECTORY|URI    Start directory, file, or remote/device URI (sftp://, smb://, mtp://, ...) (default: $HOME)");
     println!();
     println!("Options:");
     println!("  -h, --help       Print this help and exit");
@@ -50,7 +50,10 @@ fn print_usage() {
 enum CliOutcome {
     Help,
     Version,
-    Run(Option<PathBuf>),
+    Run {
+        start_dir: Option<PathBuf>,
+        remote_uri: Option<String>,
+    },
 }
 
 fn decode_file_uri_bytes(raw: &[u8]) -> Option<PathBuf> {
@@ -110,11 +113,29 @@ fn resolve_cli_path(arg: &OsStr, cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+fn validate_portable_uri(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URI is empty".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URI contains whitespace or control characters".to_owned());
+    }
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return Err("missing '://' separator".to_owned());
+    };
+    if rest.is_empty() {
+        return Err("missing device host/identifier".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn parse_cli_args<I>(args: I, cwd: &Path) -> (CliOutcome, Vec<String>)
 where
     I: IntoIterator<Item = OsString>,
 {
     let mut start_dir: Option<PathBuf> = None;
+    let mut remote_uri: Option<String> = None;
     let mut warnings = Vec::new();
     let mut positional_only = false;
 
@@ -139,6 +160,29 @@ where
             }
         }
 
+        if let Some(arg_str) = arg.to_str()
+            && (remote::is_remote_uri(arg_str) || drives::is_gvfs_portable_uri(arg_str))
+        {
+            if drives::is_gvfs_portable_uri(arg_str) {
+                match validate_portable_uri(arg_str) {
+                    Ok(clean) => remote_uri = Some(clean),
+                    Err(e) => warnings.push(format!(
+                        "rust-fm: invalid portable URI '{}': {e}",
+                        arg_str.escape_debug()
+                    )),
+                }
+            } else {
+                match remote::validate_remote_uri(arg_str) {
+                    Ok(clean) => remote_uri = Some(clean),
+                    Err(e) => warnings.push(format!(
+                        "rust-fm: invalid remote URI '{}': {e}",
+                        remote::redact_uri_credentials(arg_str)
+                    )),
+                }
+            }
+            continue;
+        }
+
         if let Some(resolved) = resolve_cli_path(&arg, cwd) {
             start_dir = Some(resolved);
         } else {
@@ -149,7 +193,13 @@ where
         }
     }
 
-    (CliOutcome::Run(start_dir), warnings)
+    (
+        CliOutcome::Run {
+            start_dir,
+            remote_uri,
+        },
+        warnings,
+    )
 }
 
 fn main() -> eframe::Result {
@@ -159,7 +209,7 @@ fn main() -> eframe::Result {
         eprintln!("{w}");
     }
 
-    let explicit_start_dir = match outcome {
+    let (explicit_start_dir, startup_remote_uri) = match outcome {
         CliOutcome::Help => {
             print_usage();
             return Ok(());
@@ -168,7 +218,10 @@ fn main() -> eframe::Result {
             println!("rust-fm {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        CliOutcome::Run(dir) => dir,
+        CliOutcome::Run {
+            start_dir,
+            remote_uri,
+        } => (start_dir, remote_uri),
     };
     let fallback_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
 
@@ -188,6 +241,7 @@ fn main() -> eframe::Result {
                 cc,
                 explicit_start_dir,
                 fallback_dir,
+                startup_remote_uri,
             )))
         }),
     )
@@ -225,23 +279,110 @@ mod tests {
         // Bare relative file arg opens canonical CWD, NEVER "".
         let (outcome, warnings) = parse_cli_args([OsString::from("Cargo.toml")], &dir);
         assert!(warnings.is_empty());
-        assert!(matches!(outcome, CliOutcome::Run(Some(p)) if p == canon_dir));
+        assert!(matches!(
+            outcome,
+            CliOutcome::Run {
+                start_dir: Some(p),
+                remote_uri: None
+            } if p == canon_dir
+        ));
 
         // Relative dir "." canonicalizes cleanly.
         let (outcome, _) = parse_cli_args([OsString::from(".")], &dir);
-        assert!(matches!(outcome, CliOutcome::Run(Some(p)) if p == canon_dir));
+        assert!(matches!(
+            outcome,
+            CliOutcome::Run {
+                start_dir: Some(p),
+                remote_uri: None
+            } if p == canon_dir
+        ));
 
         // file://localhost/... with percent-encoded spaces decodes cleanly.
         let uri = format!("file://localhost{}/My%20Folder", canon_dir.display());
         let (outcome, warnings) = parse_cli_args([OsString::from(uri)], &dir);
         assert!(warnings.is_empty());
-        assert!(matches!(outcome, CliOutcome::Run(Some(p)) if p == canon_dir.join("My Folder")));
+        assert!(matches!(
+            outcome,
+            CliOutcome::Run {
+                start_dir: Some(p),
+                remote_uri: None
+            } if p == canon_dir.join("My Folder")
+        ));
 
         // `--` allows opening a directory whose name starts with `-`.
         let (outcome, warnings) =
             parse_cli_args([OsString::from("--"), OsString::from("-dash-dir")], &dir);
         assert!(warnings.is_empty());
-        assert!(matches!(outcome, CliOutcome::Run(Some(p)) if p == canon_dir.join("-dash-dir")));
+        assert!(matches!(
+            outcome,
+            CliOutcome::Run {
+                start_dir: Some(p),
+                remote_uri: None
+            } if p == canon_dir.join("-dash-dir")
+        ));
+
+        // Remote & portable URIs route to startup remote_uri without local path errors.
+        let (outcome, warnings) =
+            parse_cli_args([OsString::from("sftp://alice@box.local/var/www")], &dir);
+        assert!(warnings.is_empty());
+        assert!(matches!(
+            outcome,
+            CliOutcome::Run {
+                start_dir: None,
+                remote_uri: Some(u)
+            } if u == "sftp://alice@box.local/var/www"
+        ));
+
+        let (outcome, warnings) =
+            parse_cli_args([OsString::from("mtp://SAMSUNG_Android/")], &dir);
+        assert!(warnings.is_empty());
+        assert!(matches!(
+            outcome,
+            CliOutcome::Run {
+                start_dir: None,
+                remote_uri: Some(u)
+            } if u == "mtp://SAMSUNG_Android/"
+        ));
+
+        let (outcome, warnings) =
+            parse_cli_args([OsString::from("gphoto2://Canon_EOS/")], &dir);
+        assert!(warnings.is_empty());
+        assert!(matches!(
+            outcome,
+            CliOutcome::Run {
+                start_dir: None,
+                remote_uri: Some(u)
+            } if u == "gphoto2://Canon_EOS/"
+        ));
+
+        // Invalid remote URI warns cleanly and redacts inline credentials.
+        let (outcome, warnings) =
+            parse_cli_args([OsString::from("sftp://alice:s3cr3t@:22/")], &dir);
+        assert!(matches!(
+            outcome,
+            CliOutcome::Run {
+                start_dir: None,
+                remote_uri: None
+            }
+        ));
+        assert_eq!(warnings.len(), 1);
+        assert!(!warnings[0].contains("s3cr3t"));
+
+        // Invalid portable URIs with control chars or whitespace are rejected cleanly.
+        for bad in ["mtp://foo\nbar", "gphoto2://bad\0uri", "afc://bad space/"] {
+            let (outcome, warnings) = parse_cli_args([OsString::from(bad)], &dir);
+            assert!(
+                matches!(
+                    outcome,
+                    CliOutcome::Run {
+                        start_dir: None,
+                        remote_uri: None
+                    }
+                ),
+                "Expected invalid portable URI {bad:?} to be rejected"
+            );
+            assert_eq!(warnings.len(), 1);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

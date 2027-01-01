@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Duration;
+
+const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_GIT_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GitFileState {
@@ -109,31 +113,36 @@ impl GitWorker {
     }
 }
 
+fn run_git_output_with_timeout(
+    git_bin: &Path,
+    dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let mut cmd = Command::new(git_bin);
+    cmd.env("LC_ALL", "C").arg("-C").arg(dir).args(args);
+    crate::fs_ops::run_command_output_with_timeout(&mut cmd, timeout, MAX_GIT_STDOUT_BYTES)
+}
+
 /// Runs `git status --porcelain=v1 -b -unormal` synchronously for `dir`.
-/// Returns `None` if `dir` is not inside a git repository or `git` cannot be executed.
+/// Returns `None` if `dir` is on a GVFS FUSE mount, is not inside a git repository,
+/// or `git` cannot be executed within the timeout.
 pub fn query_git_status(dir: &Path) -> Option<GitDirStatus> {
+    query_git_status_with(dir, Path::new("git"), GIT_CMD_TIMEOUT)
+}
+
+fn query_git_status_with(dir: &Path, git_bin: &Path, timeout: Duration) -> Option<GitDirStatus> {
+    if crate::fs_ops::is_gvfs_path(dir) {
+        return None;
+    }
     if !dir.exists() {
         return None;
     }
 
-    let toplevel_out = Command::new("git")
-        .env("LC_ALL", "C")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let toplevel_stdout =
+        run_git_output_with_timeout(git_bin, dir, &["rev-parse", "--show-toplevel"], timeout)?;
 
-    if !toplevel_out.status.success() {
-        return None;
-    }
-
-    let root_str = String::from_utf8_lossy(&toplevel_out.stdout)
-        .trim()
-        .to_owned();
+    let root_str = String::from_utf8_lossy(&toplevel_stdout).trim().to_owned();
     if root_str.is_empty() {
         return None;
     }
@@ -141,33 +150,25 @@ pub fn query_git_status(dir: &Path) -> Option<GitDirStatus> {
     let canon_root = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
     let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
 
-    let status_out = Command::new("git")
-        .env("LC_ALL", "C")
-        .arg("-C")
-        .arg(dir)
-        .args([
+    let status_stdout = run_git_output_with_timeout(
+        git_bin,
+        dir,
+        &[
             "-c",
             "core.quotepath=false",
             "status",
             "--porcelain=v1",
             "-b",
             "-unormal",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        ],
+        timeout,
+    )?;
 
-    if !status_out.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&status_out.stdout);
+    let stdout = String::from_utf8_lossy(&status_stdout);
     let (mut branch, parsed_entries) = parse_porcelain_v1(&stdout);
 
     if branch == "HEAD" || branch.starts_with("HEAD (") {
-        if let Some(short_sha) = short_head_commit(dir) {
+        if let Some(short_sha) = short_head_commit(git_bin, dir, timeout) {
             branch = format!("detached@{short_sha}");
         } else {
             branch = "HEAD (detached)".to_owned();
@@ -205,21 +206,10 @@ pub fn query_git_status(dir: &Path) -> Option<GitDirStatus> {
     })
 }
 
-fn short_head_commit(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .env("LC_ALL", "C")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--short", "HEAD"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+fn short_head_commit(git_bin: &Path, dir: &Path, timeout: Duration) -> Option<String> {
+    let stdout =
+        run_git_output_with_timeout(git_bin, dir, &["rev-parse", "--short", "HEAD"], timeout)?;
+    let sha = String::from_utf8_lossy(&stdout).trim().to_owned();
     if sha.is_empty() { None } else { Some(sha) }
 }
 
@@ -361,7 +351,7 @@ mod tests {
             .arg("-C")
             .arg(dir)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("failed to run git");
         assert!(
@@ -479,5 +469,57 @@ UU conflict.rs
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn query_git_status_skips_gvfs_paths_without_spawning_git() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_temp_dir("gvfs-skip");
+        let sentinel = dir.join("git-was-invoked");
+        let fake_git = dir.join("fake-git.sh");
+        std::fs::write(
+            &fake_git,
+            format!("#!/bin/sh\necho invoked > '{}'\nexit 0\n", sentinel.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            query_git_status_with(
+                Path::new("/run/user/1000/gvfs/sftp:host=slow.example/repo"),
+                &fake_git,
+                Duration::from_secs(2),
+            )
+            .is_none()
+        );
+        assert!(
+            !sentinel.exists(),
+            "git must never be spawned for GVFS FUSE paths"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_git_status_times_out_cleanly_on_hung_git_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_temp_dir("git-timeout");
+        let fake_git = dir.join("hung-git.sh");
+        std::fs::write(&fake_git, "#!/bin/sh\nsleep 30 &\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start = std::time::Instant::now();
+        let res = query_git_status_with(&dir, &fake_git, Duration::from_millis(150));
+        let elapsed = start.elapsed();
+
+        assert!(res.is_none());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung git subprocess should time out cleanly, took {elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

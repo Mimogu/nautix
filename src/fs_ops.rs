@@ -13,6 +13,257 @@ use std::sync::{LazyLock, mpsc};
 use std::time::{Duration, SystemTime};
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+static RENAME_EXCHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` when an error from `set_permissions` or `sync_all` indicates a
+/// non-POSIX/FUSE/MTP/SMB/FAT filesystem limitation rather than a fatal I/O failure.
+pub(crate) fn is_nonfatal_fs_attr_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Unsupported
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM | libc::EINVAL)
+        )
+}
+
+fn is_renameat2_unsupported(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Unsupported
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+        )
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.file_name().is_some() {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn is_gvfs_path_with_runtime_dir(path: &Path, xdg_runtime_dir: Option<&Path>) -> bool {
+    use std::path::Component;
+
+    let normalized = normalize_lexical(path);
+    if !normalized.is_absolute() {
+        return false;
+    }
+
+    if let Some(runtime_dir) = xdg_runtime_dir
+        && !runtime_dir.as_os_str().is_empty()
+        && runtime_dir.is_absolute()
+    {
+        let gvfs_root = normalize_lexical(&runtime_dir.join("gvfs"));
+        if normalized.starts_with(&gvfs_root) {
+            return true;
+        }
+    }
+
+    // Match canonical `/run/user/<uid>/gvfs` (and `/var/run/user/<uid>/gvfs`) regardless
+    // of whether `$XDG_RUNTIME_DIR` is set or points elsewhere.
+    let mut comps = normalized.components();
+    if !matches!(comps.next(), Some(Component::RootDir)) {
+        return false;
+    }
+    let after_run = match comps.next() {
+        Some(Component::Normal(s)) if s == "run" => comps.next(),
+        Some(Component::Normal(s)) if s == "var" => {
+            if !matches!(comps.next(), Some(Component::Normal(r)) if r == "run") {
+                return false;
+            }
+            comps.next()
+        }
+        _ => return false,
+    };
+    if !matches!(after_run, Some(Component::Normal(s)) if s == "user") {
+        return false;
+    }
+    let Some(Component::Normal(uid_os)) = comps.next() else {
+        return false;
+    };
+    let Some(uid_str) = uid_os.to_str() else {
+        return false;
+    };
+    if uid_str.is_empty() || !uid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(comps.next(), Some(Component::Normal(s)) if s == "gvfs")
+}
+
+/// Returns `true` if `path` is the GVFS FUSE mount root or inside a GVFS FUSE mount
+/// (`$XDG_RUNTIME_DIR/gvfs` or `/run/user/<uid>/gvfs`). Purely lexical: performs no I/O.
+pub fn is_gvfs_path(path: &Path) -> bool {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    is_gvfs_path_with_runtime_dir(path, runtime.as_deref())
+}
+
+fn kill_process_group(pid: libc::pid_t) {
+    if pid > 0 {
+        // SAFETY: `pid` is the leader of a new process group (`process_group(0)`)
+        // whose direct child has not been reaped yet, so its PID/PGID cannot be recycled.
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+    }
+}
+
+fn child_exited_unreaped(pid: libc::pid_t) -> io::Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is zero-initialized and `pid` is our direct unreaped child.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == 0 {
+        // POSIX/Linux: with `WNOHANG`, `si_pid` is 0 if the child has not changed state.
+        // SAFETY: reading `si_pid` from a valid `siginfo_t` filled by `waitid`.
+        Ok(unsafe { info.si_pid() } != 0)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+/// Runs an external command in its own process group with a hard wall-clock timeout
+/// and capped stdout capture. Kills the entire process group (`killpg`) on timeout
+/// and never blocks indefinitely on reader thread `.join()` if a grandchild keeps stdout open.
+pub(crate) fn run_command_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::time::Instant;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let pid = child.id() as libc::pid_t;
+    let mut stdout = child.stdout.take()?;
+
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    let _reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let cap = (max_stdout_bytes as u64).saturating_add(1);
+        let _ = stdout.by_ref().take(cap).read_to_end(&mut buf);
+        let _ = out_tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 4u64;
+    let exited = loop {
+        match child_exited_unreaped(pid) {
+            Ok(true) => break true,
+            Ok(false) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break false;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+                sleep_ms = (sleep_ms + 4).min(20);
+            }
+            Err(_) => break false,
+        }
+    };
+
+    if !exited {
+        kill_process_group(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    // Direct child exited, but its PID/PGID is still pinned (`WNOWAIT`).
+    // Wait up to the remaining deadline (with a small grace floor for pipe drain)
+    // so a grandchild holding stdout open cannot hang us indefinitely.
+    let wait_budget = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(25));
+    match out_rx.recv_timeout(wait_budget) {
+        Ok(bytes) => {
+            let status = child.wait().ok()?;
+            if !status.success() || bytes.len() > max_stdout_bytes {
+                return None;
+            }
+            Some(bytes)
+        }
+        Err(_) => {
+            kill_process_group(pid);
+            let _ = child.wait();
+            None
+        }
+    }
+}
+
+/// Runs an external command in its own process group with a hard wall-clock timeout,
+/// discarding stdout/stderr and killing the entire process group on timeout.
+pub(crate) fn run_command_status_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
+    use std::os::unix::process::CommandExt;
+    use std::time::Instant;
+
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+    else {
+        return false;
+    };
+    let pid = child.id() as libc::pid_t;
+    let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 4u64;
+    loop {
+        match child_exited_unreaped(pid) {
+            Ok(true) => return child.wait().is_ok_and(|s| s.success()),
+            Ok(false) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+                sleep_ms = (sleep_ms + 4).min(20);
+            }
+            Err(_) => {
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
 
 static CHILD_REAPER: LazyLock<mpsc::Sender<std::process::Child>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::channel::<std::process::Child>();
@@ -461,11 +712,33 @@ pub fn sort_entries_with_options(
     order: SortOrder,
     opts: SortOptions,
 ) {
+    sort_entries_full(entries, col, order, opts, false);
+}
+
+/// Sorts entries by `col`/`order`/`opts`, applying `sort_hidden_last` *after*
+/// `dirs_first` so hidden directories stay inside the directories bucket and
+/// hidden files stay inside the files bucket (Dolphin semantics:
+/// `[normal dirs, hidden dirs, normal files, hidden files]`).
+pub fn sort_entries_full(
+    entries: &mut [FileEntry],
+    col: SortColumn,
+    order: SortOrder,
+    opts: SortOptions,
+    sort_hidden_last: bool,
+) {
     entries.sort_by(|a, b| {
         if opts.dirs_first {
             match (a.is_dir, b.is_dir) {
                 (true, false) => return Ordering::Less,
                 (false, true) => return Ordering::Greater,
+                _ => {}
+            }
+        }
+
+        if sort_hidden_last {
+            match (a.name.starts_with('.'), b.name.starts_with('.')) {
+                (false, true) => return Ordering::Less,
+                (true, false) => return Ordering::Greater,
                 _ => {}
             }
         }
@@ -667,7 +940,11 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
             let child_dst = dst.join(entry.file_name());
             copy_recursive(&entry.path(), &child_dst)?;
         }
-        fs::set_permissions(dst, meta.permissions())?;
+        if let Err(err) = fs::set_permissions(dst, meta.permissions())
+            && !is_nonfatal_fs_attr_error(&err)
+        {
+            return Err(err);
+        }
         Ok(())
     } else if meta.is_file() {
         fs::copy(src, dst)?;
@@ -710,19 +987,110 @@ pub fn fd_matches_expected(fd: std::os::raw::c_int, expected: &fs::Metadata) -> 
     }
 }
 
-/// Atomically swaps two existing paths (`renameat2(RENAME_EXCHANGE)`).
-/// After the swap `a` holds the former contents of `b` and `b` holds the former
-/// contents of `a`. Both paths must exist and both must be on the same filesystem.
-pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
-    let a_c = CString::new(a.as_os_str().as_bytes())?;
-    let b_c = CString::new(b.as_os_str().as_bytes())?;
+fn renameat2_raw(src: &Path, dst: &Path, flags: libc::c_uint) -> io::Result<()> {
+    let src_c = CString::new(src.as_os_str().as_bytes())?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())?;
     // SAFETY: both NUL-terminated paths remain alive for the duration of renameat2.
     let rc = unsafe {
         libc::renameat2(
-            libc::AT_FDCWD, a_c.as_ptr(), libc::AT_FDCWD, b_c.as_ptr(), libc::RENAME_EXCHANGE,
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::AT_FDCWD,
+            dst_c.as_ptr(),
+            flags,
         )
     };
-    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn unique_exchange_backup_path(b: &Path) -> io::Result<PathBuf> {
+    let parent = b
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for _ in 0..32 {
+        let seq = RENAME_EXCHANGE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let candidate = parent.join(format!(".rust-fm-xchg-{}-{seq}.tmp", std::process::id()));
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Could not allocate unique temporary name for swap",
+    ))
+}
+
+fn rename_exchange_with(
+    a: &Path,
+    b: &Path,
+    atomic_exchange: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    step_rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match atomic_exchange(a, b) {
+        Ok(()) => Ok(()),
+        Err(err) if is_renameat2_unsupported(&err) => {
+            if a == b {
+                fs::symlink_metadata(a)?;
+                return Ok(());
+            }
+            let a_meta = fs::symlink_metadata(a)?;
+            let b_meta = fs::symlink_metadata(b)?;
+            if a_meta.dev() != b_meta.dev() {
+                return Err(io::Error::from_raw_os_error(libc::EXDEV));
+            }
+            if (a_meta.is_dir() && is_same_or_descendant(a, b))
+                || (b_meta.is_dir() && is_same_or_descendant(b, a))
+            {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+
+            // Non-atomic 3-step swap fallback for FUSE/MTP/SMB/VFAT filesystems that
+            // lack `renameat2(RENAME_EXCHANGE)`. Uses no-replace renames and rolls back
+            // on intermediate failure so neither endpoint is silently lost.
+            let backup = unique_exchange_backup_path(b)?;
+            step_rename(b, &backup)?;
+            if let Err(step2_err) = step_rename(a, b) {
+                let _ = step_rename(&backup, b);
+                return Err(step2_err);
+            }
+            if let Err(step3_err) = step_rename(&backup, a) {
+                if step_rename(b, a).is_ok() {
+                    let _ = step_rename(&backup, b);
+                    return Err(step3_err);
+                }
+                return Err(io::Error::other(format!(
+                    "Swap failed moving backup to {}; original preserved at {}: {step3_err}",
+                    a.display(),
+                    backup.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Atomically swaps two existing paths (`renameat2(RENAME_EXCHANGE)`).
+/// After the swap `a` holds the former contents of `b` and `b` holds the former
+/// contents of `a`. Both paths must exist and both must be on the same filesystem.
+///
+/// On filesystems that do not support `RENAME_EXCHANGE` (such as `gvfsd-fuse`/MTP/SMB/VFAT,
+/// returning `EINVAL`/`ENOSYS`/`EOPNOTSUPP`), falls back to a safe 3-step swap via a unique
+/// sibling temp path with rollback on intermediate failure so no data is lost.
+pub fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
+    rename_exchange_with(
+        a,
+        b,
+        |x, y| renameat2_raw(x, y, libc::RENAME_EXCHANGE),
+        rename_no_replace,
+    )
 }
 
 /// Closes an fd safely, ignoring errors.
@@ -730,17 +1098,37 @@ pub fn close_fd(fd: std::os::raw::c_int) {
     let _ = unsafe { libc::close(fd) };
 }
 
-/// Fail closed on filesystems without atomic no-replace support.
+fn rename_no_replace_with(
+    src: &Path,
+    dst: &Path,
+    atomic_rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match atomic_rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if is_renameat2_unsupported(&err) => {
+            // Ensure source exists before checking destination so missing source reports ENOENT.
+            fs::symlink_metadata(src)?;
+            // Fail closed if destination already exists (file, symlink, or directory — never
+            // silently overwrite an existing file or non-empty directory).
+            match fs::symlink_metadata(dst) {
+                Ok(_) => return Err(io::Error::from_raw_os_error(libc::EEXIST)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            fs::rename(src, dst)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Renames `src` to `dst` without replacing an existing destination.
+///
+/// Uses atomic `renameat2(RENAME_NOREPLACE)` first; on filesystems that return
+/// `EINVAL`/`ENOSYS`/`EOPNOTSUPP` (e.g. `gvfsd-fuse`/MTP/SMB/VFAT), verifies via
+/// `symlink_metadata` that `dst` does not exist (returning `AlreadyExists` if it does)
+/// before calling `std::fs::rename`.
 pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
-    let src_c = CString::new(src.as_os_str().as_bytes())?;
-    let dst_c = CString::new(dst.as_os_str().as_bytes())?;
-    // SAFETY: both NUL-terminated paths remain alive for the duration of renameat2.
-    let rc = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD, src_c.as_ptr(), libc::AT_FDCWD, dst_c.as_ptr(), libc::RENAME_NOREPLACE,
-        )
-    };
-    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    rename_no_replace_with(src, dst, |s, d| renameat2_raw(s, d, libc::RENAME_NOREPLACE))
 }
 
 pub fn move_item(src: &Path, dst: &Path) -> io::Result<()> {
@@ -966,12 +1354,19 @@ pub struct FolderStats {
 }
 
 /// Compute recursive file/folder count and total bytes (bounded to avoid huge walks blocking UI).
+/// Skips GVFS/FUSE mount paths to avoid 150k-entry recursive stalls over MTP/SFTP/SMB.
 pub fn folder_stats(root: &Path, max_entries: usize) -> FolderStats {
+    if is_gvfs_path(root) {
+        return FolderStats::default();
+    }
     let mut stats = FolderStats::default();
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
 
     while let Some(dir) = stack.pop() {
+        if is_gvfs_path(&dir) {
+            continue;
+        }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
             visited += 1;
@@ -979,6 +1374,9 @@ pub fn folder_stats(root: &Path, max_entries: usize) -> FolderStats {
                 return stats;
             }
             let p = entry.path();
+            if is_gvfs_path(&p) {
+                continue;
+            }
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
@@ -1728,10 +2126,12 @@ pub struct FmPrefs {
     pub auto_select_created: bool,
     pub show_toast_notifications: bool,
     pub show_selection_checkboxes: bool,
+    pub smooth_scrolling: bool,
     // Views & Sorting
     pub dirs_first: bool,
     pub natural_sort: bool,
     pub case_sensitive_sort: bool,
+    pub sort_hidden_last: bool,
     pub group_by: String,
     pub size_format: String,
     pub date_format: String,
@@ -1809,9 +2209,11 @@ impl Default for FmPrefs {
             auto_select_created: true,
             show_toast_notifications: true,
             show_selection_checkboxes: true,
+            smooth_scrolling: true,
             dirs_first: true,
             natural_sort: true,
             case_sensitive_sort: false,
+            sort_hidden_last: false,
             group_by: "none".to_owned(),
             size_format: "binary".to_owned(),
             date_format: "iso".to_owned(),
@@ -2064,9 +2466,11 @@ impl FmPrefs {
                 "show_selection_checkboxes" => {
                     prefs.show_selection_checkboxes = raw_val == "true"
                 }
+                "smooth_scrolling" => prefs.smooth_scrolling = raw_val == "true",
                 "dirs_first" => prefs.dirs_first = raw_val == "true",
                 "natural_sort" => prefs.natural_sort = raw_val == "true",
                 "case_sensitive_sort" => prefs.case_sensitive_sort = raw_val == "true",
+                "sort_hidden_last" => prefs.sort_hidden_last = raw_val == "true",
                 "group_by" => {
                     if matches!(raw_val, "none" | "type" | "date" | "size") {
                         prefs.group_by = raw_val.to_owned();
@@ -2130,7 +2534,7 @@ impl FmPrefs {
         let zoom_pct = ((self.zoom_percent.clamp(50, 200) + 5) / 10) * 10;
         let synced_thumb = (112.0 * zoom_pct as f32 / 100.0).round().clamp(56.0, 224.0);
         let mut out = format!(
-            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\nview_mode={}\ngrid_mode={}\nzoom_percent={}\nthumb_size={:.0}\nsession_active_tab={}\nsplit_view={}\nsort_col={}\nsort_order={}\nsize_col_w={:.0}\nmod_col_w={:.0}\nperms_col_w={:.0}\nsidebar_width={:.0}\npreview_width={:.0}\ndisk_usage_mode={}\nshow_places_sidebar={}\nshow_tags_sidebar={}\nshow_smart_searches_sidebar={}\nshow_recent_sidebar={}\nshow_drives_sidebar={}\nshow_network_sidebar={}\nshow_trash_sidebar={}\nmax_recent_folders={}\nfont_scale={:.2}\nui_font={}\nmono_font={}\ncompact_toolbar={}\nrow_density={}\ngrid_label_lines={}\nshow_git_badges={}\nshow_drive_bars={}\nshow_video_badges={}\nsingle_click_open={}\nconfirm_trash={}\nconfirm_permanent_delete={}\nrestore_session_tabs={}\nremember_folder_views={}\nstartup_mode={}\nstartup_custom_dir={}\nenable_type_ahead={}\ninline_rename_enabled={}\ndestructive_dialog_focus_confirm={}\ndouble_click_empty_goes_up={}\nspring_loaded_folders={}\nauto_select_created={}\nshow_toast_notifications={}\nshow_selection_checkboxes={}\ndirs_first={}\nnatural_sort={}\ncase_sensitive_sort={}\ngroup_by={}\nsize_format={}\ndate_format={}\nshow_col_type={}\nshow_col_size={}\nshow_col_modified={}\nshow_col_perms={}\nthumbs_enabled={}\nthumbs_images={}\nthumbs_videos={}\nthumbs_audio={}\nthumbs_pdfs={}\nthumbs_svgs={}\nfolder_previews={}\nmax_thumb_image_mb={}\nmax_text_preview_kb={}\ncustom_terminal={}\n",
+            "theme={}\nshow_hidden={}\nshow_preview={}\nshow_sidebar={}\nview_mode={}\ngrid_mode={}\nzoom_percent={}\nthumb_size={:.0}\nsession_active_tab={}\nsplit_view={}\nsort_col={}\nsort_order={}\nsize_col_w={:.0}\nmod_col_w={:.0}\nperms_col_w={:.0}\nsidebar_width={:.0}\npreview_width={:.0}\ndisk_usage_mode={}\nshow_places_sidebar={}\nshow_tags_sidebar={}\nshow_smart_searches_sidebar={}\nshow_recent_sidebar={}\nshow_drives_sidebar={}\nshow_network_sidebar={}\nshow_trash_sidebar={}\nmax_recent_folders={}\nfont_scale={:.2}\nui_font={}\nmono_font={}\ncompact_toolbar={}\nrow_density={}\ngrid_label_lines={}\nshow_git_badges={}\nshow_drive_bars={}\nshow_video_badges={}\nsingle_click_open={}\nconfirm_trash={}\nconfirm_permanent_delete={}\nrestore_session_tabs={}\nremember_folder_views={}\nstartup_mode={}\nstartup_custom_dir={}\nenable_type_ahead={}\ninline_rename_enabled={}\ndestructive_dialog_focus_confirm={}\ndouble_click_empty_goes_up={}\nspring_loaded_folders={}\nauto_select_created={}\nshow_toast_notifications={}\nshow_selection_checkboxes={}\nsmooth_scrolling={}\ndirs_first={}\nnatural_sort={}\ncase_sensitive_sort={}\nsort_hidden_last={}\ngroup_by={}\nsize_format={}\ndate_format={}\nshow_col_type={}\nshow_col_size={}\nshow_col_modified={}\nshow_col_perms={}\nthumbs_enabled={}\nthumbs_images={}\nthumbs_videos={}\nthumbs_audio={}\nthumbs_pdfs={}\nthumbs_svgs={}\nfolder_previews={}\nmax_thumb_image_mb={}\nmax_text_preview_kb={}\ncustom_terminal={}\n",
             escape_prefs_value(&self.theme),
             self.show_hidden,
             self.show_preview,
@@ -2181,9 +2585,11 @@ impl FmPrefs {
             self.auto_select_created,
             self.show_toast_notifications,
             self.show_selection_checkboxes,
+            self.smooth_scrolling,
             self.dirs_first,
             self.natural_sort,
             self.case_sensitive_sort,
+            self.sort_hidden_last,
             escape_prefs_value(&self.group_by),
             escape_prefs_value(&self.size_format),
             escape_prefs_value(&self.date_format),
@@ -2332,6 +2738,9 @@ impl FolderSizeWorker {
                             pending = Some(newer);
                             break;
                         }
+                        if is_gvfs_path(&dir) {
+                            continue;
+                        }
                         let stats = folder_stats(&dir, 150_000);
                         if res_tx
                             .send(FolderSizeResult {
@@ -2356,7 +2765,10 @@ impl FolderSizeWorker {
     }
 
     pub fn request(&self, generation: u64, dirs: Vec<PathBuf>) {
-        let _ = self.tx.send((generation, dirs));
+        let local_dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| !is_gvfs_path(d)).collect();
+        if !local_dirs.is_empty() {
+            let _ = self.tx.send((generation, local_dirs));
+        }
     }
 
     pub fn drain(&self) -> Vec<FolderSizeResult> {
@@ -2465,28 +2877,31 @@ pub fn write_os_file_clipboard(paths: Vec<PathBuf>) {
     });
 }
 
-/// Reads local file paths from the Linux OS clipboard (`text/uri-list`) if available.
-pub fn read_os_file_clipboard() -> Vec<PathBuf> {
-    use std::process::{Command, Stdio};
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(750);
+const MAX_CLIPBOARD_URI_BYTES: usize = 2 * 1024 * 1024;
 
-    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let out = if is_wayland {
-        Command::new("wl-paste")
-            .args(["--no-newline", "--type", "text/uri-list"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-    } else {
-        Command::new("xclip")
-            .args(["-o", "-selection", "clipboard", "-t", "text/uri-list"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+fn read_os_file_clipboard_from_cmd(cmd: &mut Command, timeout: Duration) -> Vec<PathBuf> {
+    let Some(stdout) = run_command_output_with_timeout(cmd, timeout, MAX_CLIPBOARD_URI_BYTES) else {
+        return Vec::new();
     };
-    match out {
-        Ok(o) if o.status.success() => parse_uri_list_paths(&String::from_utf8_lossy(&o.stdout)),
-        _ => Vec::new(),
-    }
+    parse_uri_list_paths(&String::from_utf8_lossy(&stdout))
+}
+
+/// Reads local file paths from the Linux OS clipboard (`text/uri-list`) if available.
+/// Bounded by a short timeout with process-group cleanup so a hung clipboard owner
+/// cannot freeze the UI thread.
+pub fn read_os_file_clipboard() -> Vec<PathBuf> {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let mut cmd = if is_wayland {
+        let mut c = Command::new("wl-paste");
+        c.args(["--no-newline", "--type", "text/uri-list"]);
+        c
+    } else {
+        let mut c = Command::new("xclip");
+        c.args(["-o", "-selection", "clipboard", "-t", "text/uri-list"]);
+        c
+    };
+    read_os_file_clipboard_from_cmd(&mut cmd, CLIPBOARD_READ_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -3253,5 +3668,364 @@ rootfs / rootfs rw 0 0\n\
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_gvfs_path_handles_xdg_runtime_canonical_and_false_positives() {
+        let rt = Path::new("/tmp/isolated-rt");
+
+        // Positive cases: $XDG_RUNTIME_DIR/gvfs and /run/user/<uid>/gvfs
+        assert!(is_gvfs_path_with_runtime_dir(
+            Path::new("/tmp/isolated-rt/gvfs"),
+            Some(rt)
+        ));
+        assert!(is_gvfs_path_with_runtime_dir(
+            Path::new("/tmp/isolated-rt/gvfs/sftp:host=box.local/var/www"),
+            Some(rt)
+        ));
+        assert!(is_gvfs_path_with_runtime_dir(
+            Path::new("/run/user/1000/gvfs"),
+            None
+        ));
+        assert!(is_gvfs_path_with_runtime_dir(
+            Path::new("/run/user/1000/gvfs/mtp:host=SAMSUNG_Android/Internal storage"),
+            Some(rt)
+        ));
+        assert!(is_gvfs_path_with_runtime_dir(
+            Path::new("/var/run/user/1000/gvfs/smb-share:server=nas,share=docs"),
+            None
+        ));
+
+        // Negative cases: normal paths, filename substrings, traversal out of gvfs, non-numeric uid
+        assert!(!is_gvfs_path_with_runtime_dir(
+            Path::new("/home/user/Documents"),
+            Some(rt)
+        ));
+        assert!(!is_gvfs_path_with_runtime_dir(
+            Path::new("/home/user/gvfs/notes.txt"),
+            Some(rt)
+        ));
+        assert!(!is_gvfs_path_with_runtime_dir(
+            Path::new("/home/user/my-gvfs-file.txt"),
+            Some(rt)
+        ));
+        assert!(!is_gvfs_path_with_runtime_dir(
+            Path::new("/tmp/isolated-rt/gvfs2/file.txt"),
+            Some(rt)
+        ));
+        assert!(!is_gvfs_path_with_runtime_dir(
+            Path::new("/run/user/1000/gvfs_backup/file.txt"),
+            None
+        ));
+        assert!(!is_gvfs_path_with_runtime_dir(
+            Path::new("/run/user/alice/gvfs/file.txt"),
+            None
+        ));
+        assert!(!is_gvfs_path_with_runtime_dir(
+            Path::new("/run/user/1000/gvfs/../bus"),
+            None
+        ));
+        assert!(!is_gvfs_path_with_runtime_dir(
+            Path::new("run/user/1000/gvfs/mtp:host=x"),
+            None
+        ));
+
+        // Live wrapper honors canonical /run/user/<uid>/gvfs
+        assert!(is_gvfs_path(Path::new("/run/user/1000/gvfs/mtp:host=phone")));
+        assert!(!is_gvfs_path(Path::new("/tmp/just-a-gvfs-named-file")));
+    }
+
+    #[test]
+    fn rename_no_replace_fallback_refuses_overwrite_and_succeeds_when_clear() {
+        let dir = make_temp_dir("rename-noreplace-fallback");
+
+        for errno in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+            let src = dir.join(format!("src-{errno}.txt"));
+            let dst = dir.join(format!("dst-{errno}.txt"));
+            fs::write(&src, b"payload").unwrap();
+
+            // Clear destination -> fallback succeeds.
+            rename_no_replace_with(&src, &dst, |_, _| {
+                Err(io::Error::from_raw_os_error(errno))
+            })
+            .expect("fallback rename should succeed when dst is absent");
+            assert!(!src.exists());
+            assert_eq!(fs::read(&dst).unwrap(), b"payload");
+
+            // Existing regular file -> must return AlreadyExists and leave both untouched.
+            let src2 = dir.join(format!("src2-{errno}.txt"));
+            fs::write(&src2, b"incoming").unwrap();
+            let err = rename_no_replace_with(&src2, &dst, |_, _| {
+                Err(io::Error::from_raw_os_error(errno))
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&src2).unwrap(), b"incoming");
+            assert_eq!(fs::read(&dst).unwrap(), b"payload");
+
+            // Existing non-empty directory -> must return AlreadyExists and preserve its contents.
+            let dst_dir = dir.join(format!("nonempty-{errno}"));
+            fs::create_dir(&dst_dir).unwrap();
+            fs::write(dst_dir.join("keep.txt"), b"precious").unwrap();
+            let src_dir = dir.join(format!("srcdir-{errno}"));
+            fs::create_dir(&src_dir).unwrap();
+            fs::write(src_dir.join("other.txt"), b"other").unwrap();
+            let dir_err = rename_no_replace_with(&src_dir, &dst_dir, |_, _| {
+                Err(io::Error::from_raw_os_error(errno))
+            })
+            .unwrap_err();
+            assert_eq!(dir_err.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(dst_dir.join("keep.txt")).unwrap(), b"precious");
+            assert_eq!(fs::read(src_dir.join("other.txt")).unwrap(), b"other");
+
+            // Existing broken symlink -> symlink_metadata catches it and refuses overwrite.
+            let broken_link = dir.join(format!("broken-{errno}"));
+            std::os::unix::fs::symlink(dir.join("does-not-exist"), &broken_link).unwrap();
+            let link_err = rename_no_replace_with(&src2, &broken_link, |_, _| {
+                Err(io::Error::from_raw_os_error(errno))
+            })
+            .unwrap_err();
+            assert_eq!(link_err.kind(), io::ErrorKind::AlreadyExists);
+            assert!(fs::symlink_metadata(&broken_link).is_ok());
+        }
+
+        // Non-unsupported errors (e.g. EXDEV) must propagate directly without fallback.
+        let src_exdev = dir.join("exdev-src.txt");
+        let dst_exdev = dir.join("exdev-dst.txt");
+        fs::write(&src_exdev, b"stay").unwrap();
+        let exdev_err = rename_no_replace_with(&src_exdev, &dst_exdev, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::EXDEV))
+        })
+        .unwrap_err();
+        assert_eq!(exdev_err.raw_os_error(), Some(libc::EXDEV));
+        assert!(src_exdev.exists());
+        assert!(!dst_exdev.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_exchange_fallback_swaps_and_rolls_back_without_data_loss() {
+        let dir = make_temp_dir("rename-exchange-fallback");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"beta").unwrap();
+
+        // Simulate filesystem without RENAME_EXCHANGE (e.g. gvfsd-fuse/MTP/VFAT).
+        rename_exchange_with(
+            &a,
+            &b,
+            |_, _| Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+            rename_no_replace,
+        )
+        .expect("3-step fallback swap should succeed");
+        assert_eq!(fs::read(&a).unwrap(), b"beta");
+        assert_eq!(fs::read(&b).unwrap(), b"alpha");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        // Simulate failure on step 2 (moving a -> b): b must roll back from backup with zero data loss.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = rename_exchange_with(
+            &a,
+            &b,
+            |_, _| Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            |src, dst| {
+                let n = calls.fetch_add(1, AtomicOrdering::SeqCst);
+                if n == 1 {
+                    Err(io::Error::from_raw_os_error(libc::EIO))
+                } else {
+                    rename_no_replace(src, dst)
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert_eq!(fs::read(&a).unwrap(), b"beta");
+        assert_eq!(fs::read(&b).unwrap(), b"alpha");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_stats_and_worker_skip_gvfs_paths() {
+        // Synthetic canonical GVFS path returns zeroed FolderStats immediately.
+        assert_eq!(
+            folder_stats(Path::new("/run/user/1000/gvfs/mtp:host=phone/DCIM"), 10_000),
+            FolderStats::default()
+        );
+
+        let local_dir = make_temp_dir("du-local");
+        fs::write(local_dir.join("a.bin"), vec![1u8; 128]).unwrap();
+
+        // If XDG_RUNTIME_DIR is a writable isolated temp dir, create a real file under
+        // $XDG_RUNTIME_DIR/gvfs/... and verify both folder_stats and FolderSizeWorker skip it.
+        let mut gvfs_cleanup: Option<PathBuf> = None;
+        let gvfs_dir = if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        {
+            let candidate = rt
+                .join("gvfs")
+                .join(format!("rust-fm-du-gvfs-{}", std::process::id()));
+            if fs::create_dir_all(&candidate).is_ok()
+                && fs::write(candidate.join("big.bin"), vec![2u8; 4096]).is_ok()
+            {
+                gvfs_cleanup = Some(candidate.clone());
+                candidate
+            } else {
+                PathBuf::from("/run/user/1000/gvfs/mtp:host=synthetic")
+            }
+        } else {
+            PathBuf::from("/run/user/1000/gvfs/mtp:host=synthetic")
+        };
+
+        assert!(is_gvfs_path(&gvfs_dir));
+        assert_eq!(folder_stats(&gvfs_dir, 10_000), FolderStats::default());
+
+        let worker = FolderSizeWorker::spawn(egui::Context::default());
+        worker.request(1, vec![gvfs_dir.clone(), local_dir.clone()]);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut results = Vec::new();
+        while std::time::Instant::now() < deadline && results.is_empty() {
+            results.extend(worker.drain());
+            if results.is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].path, local_dir);
+        assert_eq!(results[0].bytes, 128);
+
+        if let Some(p) = gvfs_cleanup {
+            let _ = fs::remove_dir_all(p);
+        }
+        let _ = fs::remove_dir_all(&local_dir);
+    }
+
+    #[test]
+    fn read_os_file_clipboard_times_out_and_parses_fast_output() {
+        let dir = make_temp_dir("clipboard-timeout");
+        let existing = dir.join("clip item.txt");
+        fs::write(&existing, b"hi").unwrap();
+        let uri_list = encode_uri_list(std::slice::from_ref(&existing));
+
+        // Fast command returns parsed path cleanly.
+        let mut fast_cmd = Command::new("sh");
+        fast_cmd.args(["-c", "printf '%s' \"$1\"", "sh", &uri_list]);
+        let parsed = read_os_file_clipboard_from_cmd(&mut fast_cmd, Duration::from_secs(2));
+        assert_eq!(parsed, vec![existing.clone()]);
+
+        // Hung command with grandchild holding stdout open must return empty within deadline.
+        let start = std::time::Instant::now();
+        let mut hung_cmd = Command::new("sh");
+        hung_cmd.args(["-c", "sleep 30 & exec sleep 30"]);
+        let timed_out = read_os_file_clipboard_from_cmd(&mut hung_cmd, Duration::from_millis(150));
+        let elapsed = start.elapsed();
+        assert!(timed_out.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung clipboard command should abort promptly, took {elapsed:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_smooth_scrolling_and_sort_hidden_last_roundtrip_and_defaults() {
+        let dir = make_temp_dir("prefs-dolphin-flags");
+        let prefs_file = dir.join("prefs.ini");
+
+        // Defaults match expected Dolphin-aligned settings.
+        let defaults = FmPrefs::default();
+        assert!(defaults.smooth_scrolling);
+        assert!(!defaults.sort_hidden_last);
+
+        // Legacy prefs.ini without the new keys keeps defaults.
+        fs::write(&prefs_file, "theme=obsidian\ndirs_first=true\n").unwrap();
+        let legacy = FmPrefs::load_from(&prefs_file);
+        assert!(legacy.smooth_scrolling);
+        assert!(!legacy.sort_hidden_last);
+
+        // Non-default values persist and reload cleanly.
+        let custom = FmPrefs {
+            smooth_scrolling: false,
+            sort_hidden_last: true,
+            ..FmPrefs::default()
+        };
+        custom.save_to(&prefs_file).unwrap();
+        let raw = fs::read_to_string(&prefs_file).unwrap();
+        assert!(raw.contains("smooth_scrolling=false\n"));
+        assert!(raw.contains("sort_hidden_last=true\n"));
+        let reloaded = FmPrefs::load_from(&prefs_file);
+        assert!(!reloaded.smooth_scrolling);
+        assert!(reloaded.sort_hidden_last);
+        assert_eq!(reloaded, custom);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sort_entries_full_keeps_hidden_dirs_before_normal_files_when_dirs_first() {
+        let mk = |name: &str, is_dir: bool| FileEntry {
+            path: PathBuf::from(format!("/tmp/{name}")),
+            name: name.to_owned(),
+            is_dir,
+            is_symlink: false,
+            size: 0,
+            modified: None,
+            mode: if is_dir { 0o755 } else { 0o644 },
+        };
+
+        let mut entries = vec![
+            mk(".env", false),
+            mk("README.md", false),
+            mk(".git", true),
+            mk("src", true),
+            mk("Cargo.toml", false),
+            mk(".github", true),
+            mk("assets", true),
+        ];
+
+        // Dolphin semantics: [normal dirs, hidden dirs, normal files, hidden files]
+        let opts = SortOptions {
+            dirs_first: true,
+            natural_sort: true,
+            case_sensitive: false,
+        };
+        sort_entries_full(&mut entries, SortColumn::Name, SortOrder::Asc, opts, true);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["assets", "src", ".git", ".github", "Cargo.toml", "README.md", ".env"]
+        );
+
+        // Descending preserves buckets: [normal dirs (desc), hidden dirs (desc), normal files (desc), hidden files (desc)]
+        sort_entries_full(&mut entries, SortColumn::Name, SortOrder::Desc, opts, true);
+        let desc_names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            desc_names,
+            vec!["src", "assets", ".github", ".git", "README.md", "Cargo.toml", ".env"]
+        );
+
+        // With dirs_first = false and sort_hidden_last = true, all normal entries precede hidden entries.
+        let flat_opts = SortOptions {
+            dirs_first: false,
+            ..opts
+        };
+        sort_entries_full(
+            &mut entries,
+            SortColumn::Name,
+            SortOrder::Asc,
+            flat_opts,
+            true,
+        );
+        let flat_names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            flat_names,
+            vec!["assets", "Cargo.toml", "README.md", "src", ".env", ".git", ".github"]
+        );
     }
 }
