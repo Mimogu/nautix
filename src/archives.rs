@@ -1410,7 +1410,7 @@ fn validate_with_backend(
     }
 }
 
-fn validate_7z_slt_listing(output: &str) -> Result<(), String> {
+pub(crate) fn validate_7z_slt_listing(output: &str) -> Result<(), String> {
     let mut in_entries = false;
     let mut block_has_fields = false;
     let mut cur_path: Option<String> = None;
@@ -1582,7 +1582,7 @@ fn validate_7z_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(), St
     validate_7z_slt_listing(&stdout)
 }
 
-fn validate_unrar_lt_listing(output: &str) -> Result<(), String> {
+pub(crate) fn validate_unrar_lt_listing(output: &str) -> Result<(), String> {
     check_unrar_lt_stdout(output)?;
     let mut cur_name: Option<String> = None;
     let mut cur_type: Option<String> = None;
@@ -1762,7 +1762,7 @@ fn validate_unrar_members(archive_path: &Path, caps: &ArchiveCaps) -> Result<(),
     validate_unrar_lt_listing(&stdout)
 }
 
-fn validate_lsar_listing(output: &str) -> Result<(), String> {
+pub(crate) fn validate_lsar_listing(output: &str) -> Result<(), String> {
     for line in output.lines() {
         if !is_lsar_index_line(line) {
             continue;
@@ -1817,7 +1817,7 @@ fn has_ascii_control(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7F)
 }
 
-fn validate_member_path(member: &str) -> Result<Vec<&str>, String> {
+pub(crate) fn validate_member_path(member: &str) -> Result<Vec<&str>, String> {
     if member.is_empty() || has_ascii_control(member) {
         return Err("Archive contains empty or control-character member path".to_owned());
     }
@@ -1840,7 +1840,7 @@ fn validate_member_path(member: &str) -> Result<Vec<&str>, String> {
     Ok(parts)
 }
 
-fn validate_symlink_target(member: &str, target: &str) -> Result<(), String> {
+pub(crate) fn validate_symlink_target(member: &str, target: &str) -> Result<(), String> {
     let member_parts = validate_member_path(member)?;
     if target.is_empty() || has_ascii_control(target) {
         return Err(format!("Rejected invalid symlink target for {member}"));
@@ -2039,7 +2039,7 @@ where
     Ok(())
 }
 
-fn validate_tar_listing(output: &str) -> Result<(), String> {
+pub(crate) fn validate_tar_listing(output: &str) -> Result<(), String> {
     let mut parsed: Vec<(&str, &str)> = Vec::new();
     for line in output.lines() {
         let trimmed = line.trim_end();
@@ -2070,7 +2070,7 @@ fn validate_tar_listing(output: &str) -> Result<(), String> {
     validate_tar_like_entries(parsed.into_iter())
 }
 
-fn validate_bsdtar_listing(output: &str) -> Result<(), String> {
+pub(crate) fn validate_bsdtar_listing(output: &str) -> Result<(), String> {
     let mut parsed: Vec<(&str, &str)> = Vec::new();
     for line in output.lines() {
         let trimmed = line.trim_end();
@@ -3355,20 +3355,40 @@ Archive: sneaky.rar
 
     #[test]
     fn rejects_windows_drives_ads_zipinfo_bypass_multihop_chains_and_ambiguous_links() {
-        // Windows drive prefixes & NTFS ADS rejected on all platforms.
+        // Windows drive prefixes & NTFS ADS rejected on all platforms with specific diagnostic.
         for bad in [
             r"C:\Windows\System32\evil.dll",
             "C:/evil.txt",
             "c:relative.txt",
-            "dir/file.txt:Zone.Identifier",
-            "stream:hidden",
         ] {
+            let err = validate_member_path(bad).unwrap_err();
+            assert!(
+                err.contains("absolute/drive"),
+                "expected drive-prefix rejection for {bad}, got: {err}"
+            );
+            let sym_err = validate_symlink_target("ok/link", bad).unwrap_err();
+            assert!(
+                sym_err.contains("absolute/drive"),
+                "expected drive-prefix symlink rejection for {bad}, got: {sym_err}"
+            );
+        }
+        for bad in ["dir/file.txt:Zone.Identifier", "stream:hidden"] {
             assert!(validate_member_path(bad).is_err(), "must reject {bad}");
             assert!(
                 validate_symlink_target("ok/link", bad).is_err(),
                 "must reject symlink target {bad}"
             );
         }
+
+        // Empty and `.` segments are stripped cleanly from member paths and cannot mask escapes.
+        assert_eq!(
+            validate_member_path("./a//./b/").unwrap(),
+            vec!["a", "b"]
+        );
+        assert!(validate_symlink_target("link", "a/b/../ok.txt").is_ok());
+        assert!(validate_symlink_target("sub/link", "././../../escape").is_err());
+        assert!(validate_symlink_target("sub/link", "a//../../../escape").is_err());
+        assert!(validate_symlink_target("link", "a/../../esc.txt").is_err());
 
         // zipinfo summary bypass & <8 fields fail-closed.
         let spoof_zip = "\
@@ -3526,5 +3546,97 @@ Zip file size: 123 bytes, number of entries: 2
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symlink_chain_boundaries_and_dot_empty_filtering() {
+        let mk_chain = |len: usize| {
+            let mut entries = Vec::with_capacity(len + 1);
+            let mut map = HashMap::new();
+            for i in 0..len {
+                let member = format!("d/s{i}");
+                let target = format!("s{}", i + 1);
+                let parts = vec!["d".to_owned(), format!("s{i}")];
+                map.insert(format!("d/s{i}"), target.clone());
+                entries.push((member, parts, target));
+            }
+            let last_member = format!("d/s{len}");
+            let last_parts = vec!["d".to_owned(), format!("s{len}")];
+            let last_target = "real_file".to_owned();
+            map.insert(format!("d/s{len}"), last_target.clone());
+            entries.push((last_member, last_parts, last_target));
+            (entries, map)
+        };
+
+        // `mk_chain(16)`: s0 targets s1 -> ... -> s16 -> real_file triggers exactly 16 lookups (MAX_SYMLINK_HOPS = 16).
+        let (ok_entries, ok_map) = mk_chain(16);
+        assert!(
+            validate_symlink_chains(&ok_entries, &ok_map).is_ok(),
+            "exactly 16 symlink hops must succeed"
+        );
+        // 17 hops must fail (exceeds MAX_SYMLINK_HOPS = 16).
+        let (too_many_entries, too_many_map) = mk_chain(17);
+        assert!(
+            validate_symlink_chains(&too_many_entries, &too_many_map).is_err(),
+            "17 symlink hops must fail"
+        );
+
+        // Exact 128 resolve steps must succeed; 129 resolve steps must fail.
+        let ok_target = (0..128).map(|i| format!("a{i}")).collect::<Vec<_>>().join("/");
+        let ok_step_entry = vec![(
+            "d/long".to_owned(),
+            vec!["d".to_owned(), "long".to_owned()],
+            ok_target.clone(),
+        )];
+        assert!(
+            validate_symlink_chains(&ok_step_entry, &HashMap::new()).is_ok(),
+            "exactly 128 resolve steps must succeed"
+        );
+        let over_target = format!("{ok_target}/extra");
+        let over_step_entry = vec![(
+            "d/long".to_owned(),
+            vec!["d".to_owned(), "long".to_owned()],
+            over_target,
+        )];
+        assert!(
+            validate_symlink_chains(&over_step_entry, &HashMap::new()).is_err(),
+            "129 resolve steps must fail"
+        );
+
+        // Dot and empty segments in BOTH initial target and expanded symlink target must be filtered
+        // so they cannot inflate path depth and mask a `..` escape.
+        for bad_target in ["./../../outside", "sub//../../../outside"] {
+            let direct = vec![(
+                "d/a".to_owned(),
+                vec!["d".to_owned(), "a".to_owned()],
+                bad_target.to_owned(),
+            )];
+            assert!(
+                validate_symlink_chains(&direct, &HashMap::new()).is_err(),
+                "direct target {bad_target:?} must fail"
+            );
+
+            let mut map = HashMap::new();
+            map.insert("d/a".to_owned(), bad_target.to_owned());
+            let chained = vec![(
+                "d/b".to_owned(),
+                vec!["d".to_owned(), "b".to_owned()],
+                "a".to_owned(),
+            )];
+            assert!(
+                validate_symlink_chains(&chained, &map).is_err(),
+                "chained target {bad_target:?} must fail"
+            );
+        }
+
+        // Colon/ADS inside expanded chain target must also be rejected.
+        let mut ads_map = HashMap::new();
+        ads_map.insert("d/a".to_owned(), "foo:stream".to_owned());
+        let ads_chain = vec![(
+            "d/b".to_owned(),
+            vec!["d".to_owned(), "b".to_owned()],
+            "a".to_owned(),
+        )];
+        assert!(validate_symlink_chains(&ads_chain, &ads_map).is_err());
     }
 }

@@ -33,6 +33,8 @@ mod thumbs;
 mod transfer;
 mod trash_ops;
 mod watcher;
+#[cfg(test)]
+mod qa_suite;
 
 use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
@@ -622,5 +624,73 @@ mod tests {
         assert!(!should_fallback_to_glow(eframe::Renderer::Wgpu, true));
         assert!(!should_fallback_to_glow(eframe::Renderer::Glow, false));
         assert!(!should_fallback_to_glow(eframe::Renderer::Glow, true));
+    }
+
+    #[test]
+    fn cli_flags_unknown_options_missing_paths_and_edge_uris() {
+        let dir = unique_temp_dir("cli-edges");
+        assert!(platform_root_dir().is_absolute());
+
+        let (h, w) = parse_cli_args([OsString::from("-h")], &dir);
+        assert!(matches!(h, CliOutcome::Help) && w.is_empty());
+        let (h2, w2) = parse_cli_args([OsString::from("--help")], &dir);
+        assert!(matches!(h2, CliOutcome::Help) && w2.is_empty());
+        let (v, wv) = parse_cli_args([OsString::from("-V")], &dir);
+        assert!(matches!(v, CliOutcome::Version) && wv.is_empty());
+        let (v2, wv2) = parse_cli_args([OsString::from("--version")], &dir);
+        assert!(matches!(v2, CliOutcome::Version) && wv2.is_empty());
+
+        let (unk, wu) = parse_cli_args(
+            [OsString::from("--unknown-flag"), OsString::from("definitely-missing-entry")],
+            &dir,
+        );
+        assert!(matches!(
+            unk,
+            CliOutcome::Run {
+                start_dir: None,
+                remote_uri: None
+            }
+        ));
+        assert_eq!(wu.len(), 2);
+        assert!(wu[0].contains("ignoring unknown option"));
+        assert!(wu[1].contains("does not exist"));
+
+        // Portable URI validator edges.
+        assert!(validate_portable_uri("").is_err());
+        assert!(validate_portable_uri("mtp-no-scheme").is_err());
+        assert!(validate_portable_uri("mtp://").is_err());
+        assert!(validate_portable_uri("mtp://bad\nuri").is_err());
+        assert_eq!(
+            validate_portable_uri("  mtp://Device_1/  ").unwrap(),
+            "mtp://Device_1/"
+        );
+
+        // Unix & Windows file URI decoding edges.
+        #[cfg(unix)]
+        {
+            assert_eq!(decode_file_uri_bytes(b"file://not-slash"), None);
+            assert_eq!(
+                decode_file_uri_bytes(b"file:///tmp/100%ZZok%20dir"),
+                Some(PathBuf::from("/tmp/100%ZZok dir"))
+            );
+            assert_eq!(
+                decode_file_uri_bytes(b"file:///tmp/raw%FFbyte"),
+                Some(PathBuf::from(OsString::from_vec(b"/tmp/raw\xffbyte".to_vec())))
+            );
+            assert_eq!(resolve_cli_path(OsStr::new("file://badhost/x"), &dir), None);
+        }
+        assert_eq!(decode_windows_file_uri_bytes(b"file:///"), None);
+        assert_eq!(decode_windows_file_uri_bytes(b"file:///bad%FF"), None);
+        assert_eq!(
+            decode_windows_file_uri_bytes(b"FILE://LOCALHOST/C:/Temp/%ZZ"),
+            Some(r"C:\Temp\%ZZ".to_owned())
+        );
+
+        // Single `-` is treated as positional (not an unknown flag).
+        let (_, w_dash) = parse_cli_args([OsString::from("-")], &dir);
+        assert_eq!(w_dash.len(), 1);
+        assert!(w_dash[0].contains("does not exist"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

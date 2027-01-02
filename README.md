@@ -11,7 +11,7 @@
     <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/Platform-Linux%20(X11%20%26%20Wayland)%20%7C%20Windows-blue?style=flat-square" alt="Linux X11 & Wayland and Windows" />
     <img src="https://img.shields.io/badge/GUI-egui%20%2F%20eframe-6366f1?style=flat-square" alt="egui / eframe" />
-    <img src="https://img.shields.io/badge/Tests-503%20passing-10b981?style=flat-square" alt="503 tests passing" />
+    <img src="https://img.shields.io/badge/Tests-536%20passing-10b981?style=flat-square" alt="536 tests passing" />
   </p>
 
   <p>

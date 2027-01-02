@@ -180,7 +180,7 @@ fn compute_sha256_with_cancel(path: &Path, cancel: &AtomicBool) -> Result<String
     Ok(sha256.finalize_hex())
 }
 
-fn format_manifest_rel_path(name: &str, windows_separators: bool) -> String {
+pub(crate) fn format_manifest_rel_path(name: &str, windows_separators: bool) -> String {
     if windows_separators {
         name.replace('\\', "/")
     } else {
@@ -465,7 +465,7 @@ pub fn verify_sha256sum_file_with_cancel(
 /// - `\<64-hex>  <escaped-filename>` or `\<64-hex> *<escaped-filename>` (GNU escaped mode)
 ///
 /// Preserves leading/trailing spaces and literal leading `*` in filenames.
-fn parse_sha256_line(line: &str) -> Result<(String, String), String> {
+pub(crate) fn parse_sha256_line(line: &str) -> Result<(String, String), String> {
     let (escaped, rest) = if let Some(after_bs) = line.strip_prefix('\\') {
         (true, after_bs)
     } else {

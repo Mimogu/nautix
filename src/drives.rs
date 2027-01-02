@@ -4935,6 +4935,121 @@ Volume(1): SAMSUNG Android
         };
         assert!(!portable.refresh_space_from_statvfs());
     }
+
+    #[test]
+    fn drives_helper_parsers_filters_sorting_and_error_translation_edges() {
+        assert_eq!(format_vendor_model("", ""), None);
+        assert_eq!(format_vendor_model("", "SSD 990"), Some("SSD 990".to_owned()));
+        assert_eq!(format_vendor_model("Samsung", ""), Some("Samsung".to_owned()));
+        assert_eq!(format_vendor_model("ATA", "CT1000MX"), Some("CT1000MX".to_owned()));
+        assert_eq!(
+            format_vendor_model("Samsung", "Samsung T7"),
+            Some("Samsung T7".to_owned())
+        );
+        assert_eq!(
+            format_vendor_model("SanDisk", "Extreme Pro"),
+            Some("SanDisk Extreme Pro".to_owned())
+        );
+
+        assert_eq!(base_block_device_name("/dev/nvme0n1p2"), Some("nvme0n1".to_owned()));
+        assert_eq!(base_block_device_name("/dev/sda1"), Some("sda".to_owned()));
+        assert_eq!(base_block_device_name("/dev/mmcblk0p1"), Some("mmcblk0".to_owned()));
+        assert_eq!(base_block_device_name(""), None);
+
+        assert!(should_skip_device("/dev/zram0", 1024));
+        assert!(should_skip_device("/dev/loop0", 0));
+        assert!(!should_skip_device("/dev/loop0", 4096));
+        assert!(should_skip_partition("/dev/sda2", 100, "swap", None));
+        assert!(should_skip_partition("/dev/sda1", 100, "vfat", Some(Path::new("/boot/efi"))));
+        assert!(should_skip_partition("/dev/sda1", 100, "ext4", Some(Path::new("/var/lib"))));
+        assert!(!should_skip_partition("/dev/sda1", 100, "ext4", Some(Path::new("/var/mnt/data"))));
+        assert!(!should_skip_partition("/dev/sda1", 100, "ext4", Some(Path::new("/mnt/usb"))));
+
+        assert_eq!(
+            select_preferred_mount_point("/dev/sda1", 10, "btrfs", vec![]),
+            None
+        );
+        assert_eq!(
+            select_preferred_mount_point(
+                "/dev/sda1",
+                10,
+                "btrfs",
+                vec![PathBuf::from("/var/log"), PathBuf::from("/")]
+            ),
+            Some(PathBuf::from("/"))
+        );
+        assert_eq!(
+            select_preferred_mount_point(
+                "/dev/sda1",
+                10,
+                "btrfs",
+                vec![PathBuf::from("/boot"), PathBuf::from("/mnt/data")]
+            ),
+            Some(PathBuf::from("/mnt/data"))
+        );
+        assert_eq!(
+            select_preferred_mount_point(
+                "/dev/sda1",
+                10,
+                "ext4",
+                vec![PathBuf::from("/boot")]
+            ),
+            Some(PathBuf::from("/boot"))
+        );
+
+        let mut list = vec![
+            DriveEntry { label: "Internal".into(), ..DriveEntry::default() },
+            DriveEntry { label: "USB Mounted".into(), removable: true, mount_point: Some(PathBuf::from("/mnt/u")), ..DriveEntry::default() },
+            DriveEntry { label: "USB Unmounted".into(), removable: true, ..DriveEntry::default() },
+            DriveEntry { label: "Root".into(), is_root: true, mount_point: Some(PathBuf::from("/")), ..DriveEntry::default() },
+        ];
+        sort_drives(&mut list);
+        let labels: Vec<&str> = list.iter().map(|d| d.label.as_str()).collect();
+        assert_eq!(labels, vec!["Root", "USB Mounted", "USB Unmounted", "Internal"]);
+
+        assert_eq!(
+            uri_scheme_and_authority("MTP://Google_Pixel/dir?a=1#frag"),
+            Some(("mtp".to_owned(), "Google_Pixel".to_owned()))
+        );
+        assert_eq!(uri_scheme_and_authority("no-scheme"), None);
+        assert_eq!(split_authority_host_port("[usb:001,016]:80"), ("[usb:001,016]".to_owned(), Some("80".to_owned())));
+        assert_eq!(split_authority_host_port("[usb:001,016]"), ("[usb:001,016]".to_owned(), None));
+        assert_eq!(split_authority_host_port("host:22"), ("host".to_owned(), Some("22".to_owned())));
+        assert_eq!(
+            parse_gvfs_mount_params("host=[usb:001,016],user=alice,extra,k=v"),
+            vec![
+                ("host".to_owned(), "[usb:001,016]".to_owned()),
+                ("user".to_owned(), "alice,extra".to_owned()),
+                ("k".to_owned(), "v".to_owned()),
+            ]
+        );
+        assert_eq!(strip_synthetic_usb_fragment("mtp://Phone/#usb=001,004"), "mtp://Phone/");
+        assert_eq!(strip_synthetic_usb_fragment("mtp://Phone/#keep"), "mtp://Phone/#keep");
+        assert_eq!(fallback_label_for_uri("mtp://My_Phone/#usb=001,004"), "My Phone");
+
+        assert!(translate_drive_error("AlreadyMounted", "mount").contains("already mounted"));
+        assert!(translate_drive_error("DeviceBusy", "unmount").contains("busy"));
+        assert!(translate_drive_error("NotAuthorized", "mount").contains("Not authorized"));
+        assert!(translate_drive_error("NotMounted", "unmount").contains("not currently mounted"));
+        assert_eq!(translate_drive_error("", "eject"), "eject failed.");
+        assert_eq!(translate_drive_error("boom", "eject"), "eject failed: boom");
+
+        assert!(translate_portable_mount_error_with_context("P", "mtp://x/", "", &[], Some("no gvfs"), None).contains("no gvfs"));
+        assert!(translate_portable_mount_error_with_context("P", "afc://x/", "", &[], None, Some("gvfs-afc")).contains("gvfs-afc"));
+        assert!(translate_portable_mount_error_with_context("P", "gphoto2://x/", "location is not mountable", &[], None, None).contains("gvfs-gphoto2"));
+        assert!(translate_portable_mount_error_with_context("P", "mtp://x/", "operation timed out", &[], None, None).contains("Timed out"));
+        assert!(translate_portable_mount_error_with_context("P", "afc://x/", "device locked", &[], None, None).contains("Trust This Computer"));
+        assert!(translate_portable_mount_error_with_context("P", "gphoto2://x/", "cannot open", &[], None, None).contains("PTP / Camera"));
+        assert!(translate_portable_mount_error_with_context("P", "mtp://x/", "libmtp", &[], None, None).contains("File Transfer"));
+        assert!(translate_portable_mount_error_with_context("P", "mtp://x/", "", &[], None, None).contains("Could not mount P"));
+        assert!(translate_portable_mount_error_with_context("P", "mtp://x/", "weird err", &[], None, None).contains("weird err"));
+
+        assert_eq!(
+            parse_udisksctl_mount_output("Mounted /dev/sdb1 at /run/media/u/My USB.\n"),
+            Some(PathBuf::from("/run/media/u/My USB"))
+        );
+        assert_eq!(parse_udisksctl_mount_output("nothing here"), None);
+    }
 }
 } // mod unix_impl
 

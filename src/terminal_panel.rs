@@ -1169,7 +1169,7 @@ fn is_fish_shell_program(program: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("fish"))
 }
 
-fn build_sync_cd_command_for_shell(dir: &Path, is_fish: bool) -> Option<Vec<u8>> {
+pub(crate) fn build_sync_cd_command_for_shell(dir: &Path, is_fish: bool) -> Option<Vec<u8>> {
     #[cfg(unix)]
     let raw_bytes: std::borrow::Cow<'_, [u8]> =
         std::borrow::Cow::Borrowed(dir.as_os_str().as_bytes());
@@ -2534,5 +2534,67 @@ mod tests {
             TerminalPanel::format_paste_bytes("echo 1\r\necho 2\n\x1b[31mhi\rbye", false);
         assert!(flat_sanitized);
         assert_eq!(flat, b"echo 1 echo 2 [31mhi bye");
+
+        // Cover trailing CR at EOF, empty inputs, and single end-marker edge cases.
+        let (trailing_cr, trailing_sanitized) = TerminalPanel::format_paste_bytes("abc\r", false);
+        assert!(trailing_sanitized);
+        assert_eq!(trailing_cr, b"abc ");
+        let (only_lf, lf_sanitized) = TerminalPanel::format_paste_bytes("\n", false);
+        assert!(lf_sanitized);
+        assert_eq!(only_lf, b" ");
+        let (only_esc, esc_sanitized) = TerminalPanel::format_paste_bytes("\x1b", false);
+        assert!(esc_sanitized);
+        assert_eq!(only_esc, b"");
+        let (empty_plain, empty_plain_s) = TerminalPanel::format_paste_bytes("", false);
+        assert!(!empty_plain_s);
+        assert_eq!(empty_plain, b"");
+        let (empty_b, empty_bs) = TerminalPanel::format_paste_bytes("", true);
+        assert!(!empty_bs);
+        assert_eq!(empty_b, b"\x1b[200~\x1b[201~");
+    }
+
+    #[test]
+    fn vt100_blank_with_bg_preserves_color_across_erase_edit_and_scroll() {
+        let mut scr = TerminalScreen::new(10, 4);
+        scr.process_bytes(b"ABCDEFGHIJ\r\n0123456789\r\nabcdefghij\r\n!@#$%^&*()");
+        // Set 256-color red background (index 196)
+        scr.process_bytes(b"\x1b[48;5;196m");
+
+        // Erase in Line (EL 2) at row 1
+        scr.process_bytes(b"\x1b[2;3H\x1b[2K");
+        assert!(
+            scr.visible_rows()[1]
+                .iter()
+                .all(|c| c.ch == ' ' && c.attrs.bg == TermColor::Indexed(196)),
+            "EL 2 must preserve active background color"
+        );
+
+        // Erase in Display (ED 2)
+        scr.process_bytes(b"\x1b[2J");
+        assert!(
+            scr.visible_rows()
+                .iter()
+                .flat_map(|r| r.iter())
+                .all(|c| c.ch == ' ' && c.attrs.bg == TermColor::Indexed(196)),
+            "ED 2 must preserve active background color"
+        );
+
+        // Insert/Delete/Erase chars and Scroll Up/Down preserve active background color
+        scr.process_bytes(b"\x1b[1;1HXY\x1b[1;1H\x1b[1@\x1b[1P\x1b[1X\x1b[1S\x1b[1T");
+        assert_eq!(scr.visible_rows()[0][0].attrs.bg, TermColor::Indexed(196));
+        assert_eq!(scr.visible_rows()[3][0].attrs.bg, TermColor::Indexed(196));
+        assert_eq!(scr.visible_rows()[0][9].attrs.bg, TermColor::Indexed(196));
+
+        // Cover DECSTBM, IL, DL, ED 0/1/3, EL 0/1, resize, alt-screen enter/exit, DCS, and charset ESC.
+        scr.process_bytes(b"\x1b[2;3r\x1b[2;1H\x1b[1L\x1b[1M\x1b[r");
+        scr.process_bytes(b"\x1b[2;2H\x1b[0K\x1b[1K\x1b[0J\x1b[1J\x1b[3J");
+        scr.process_bytes(b"\x1b(B\x1bPq#0;2;0;0;0\x1b\\");
+        scr.process_bytes(b"\x1b[?1049hALT\x1b[?1049l");
+        scr.resize(6, 3);
+        assert_eq!(scr.cols, 6);
+        assert_eq!(scr.rows, 3);
+        scr.resize(12, 5);
+        assert_eq!(scr.cols, 12);
+        assert_eq!(scr.rows, 5);
     }
 }

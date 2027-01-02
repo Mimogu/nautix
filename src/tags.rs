@@ -592,7 +592,7 @@ fn escape_key_token(s: &str) -> String {
     }
 }
 
-fn escape_path_key(path: &Path) -> String {
+pub(crate) fn escape_path_key(path: &Path) -> String {
     #[cfg(unix)]
     {
         let raw = path.as_os_str().as_bytes();
@@ -615,7 +615,7 @@ fn escape_path_key(path: &Path) -> String {
     }
 }
 
-fn unescape_path_key(s: &str) -> PathBuf {
+pub(crate) fn unescape_path_key(s: &str) -> PathBuf {
     #[cfg(unix)]
     {
         let mut out: Vec<u8> = Vec::with_capacity(s.len());

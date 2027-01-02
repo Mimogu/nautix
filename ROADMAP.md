@@ -2,7 +2,7 @@
 
 **01 Jan 2027 · Nautix rebrand, zero-data-loss config migration, dynamic Linux `SystemCapabilities` UI, non-destructive folder `Merge`, toggleable `per_folder_zoom`, and full visual/layout/typography polish verified (headless), pending live Wayland sign-off.** [Behavior matrix](docs/FEATURE_MATRIX.md) · [Controls inventory](docs/CONTROLS.md) · [Safety & verification log](docs/SAFETY.md)
 
-**Verification status (01 Jan 2027, v0.1.3):** Isolated test suite (`503 passed, 0 failed, 0 ignored` in disposable `HOME`/`TMPDIR`/`XDG_*`/`XDG_RUNTIME_DIR` with `WAYLAND_DISPLAY` unset), `cargo clippy --offline --locked --all-targets -- -D warnings` (`0 warnings`), strict dead-code/unused checks (`0 warnings`, `0` `#[allow(dead_code)]`), and pure-X11 `Xvfb` (`glow` fallback, `Adaptive` theme, CJK/Arabic/Korean/Emoji) all pass. Live Wayland desktop integration checks remain open.
+**Verification status (02 Jan 2027, `main`):** OSV audit clean (**0 security CVEs** across 497 crates.io deps; `zbus` `5.19.3`/`6.12.0`, `zvariant` `5.15.3`). Isolated test suite (`536 passed, 0 failed, 0 ignored` in disposable `HOME`/`TMPDIR`/`XDG_*`/`XDG_RUNTIME_DIR` with `WAYLAND_DISPLAY` unset), `cargo clippy --offline --locked --all-targets -- -D warnings` (`0 warnings`), strict dead-code/unused checks (`0 warnings`, `0` `#[allow(dead_code)]`), adversarial QA/fuzz/property suite (`src/qa_suite.rs`, 23 tests), `cargo-mutants` security batches (**81/81** Batch 1 killed; all real non-equivalent Batch 2a/2b Linux gaps patched & re-verified), and LLVM coverage (**81.30% → 82.62%** lines, **79.51% → 82.54%** functions) all pass. Live Wayland desktop integration checks remain open.
 
 ## Work in order
 

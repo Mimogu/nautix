@@ -383,7 +383,7 @@ pub fn list_trash_items_in(trash_root: &Path) -> Vec<TrashItem> {
     items
 }
 
-fn parse_trashinfo_with_base(
+pub(crate) fn parse_trashinfo_with_base(
     info_path: &Path,
     relative_base: Option<&Path>,
 ) -> Option<(PathBuf, String)> {
@@ -495,7 +495,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_encode_path(path: &Path) -> String {
+pub(crate) fn percent_encode_path(path: &Path) -> String {
     #[cfg(unix)]
     let raw_bytes: std::borrow::Cow<'_, [u8]> =
         std::borrow::Cow::Borrowed(path.as_os_str().as_bytes());
@@ -1681,6 +1681,56 @@ mod tests {
         assert_eq!(max_restored, max_file);
         assert_eq!(fs::read(&max_restored).unwrap(), b"max-len-v2");
         let _ = restore_trash_entry(&max_id1).unwrap();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch2b_mutant_killers_trash_validation_encoding_and_canonical_parent() {
+        let base = temp_dir("b2b-killers");
+        let uid = unsafe { libc::geteuid() };
+
+        // 1. is_valid_owned_trash_dir rejects symlinked root, regular file, and symlinked `files/`.
+        let real_trash = base.join("real_trash");
+        fs::create_dir_all(real_trash.join("files")).unwrap();
+        assert!(is_valid_owned_trash_dir(&real_trash, uid).is_some());
+
+        let sym_root = base.join("sym_trash");
+        std::os::unix::fs::symlink(&real_trash, &sym_root).unwrap();
+        assert!(is_valid_owned_trash_dir(&sym_root, uid).is_none());
+
+        let reg_file = base.join("not_dir");
+        fs::write(&reg_file, b"x").unwrap();
+        assert!(is_valid_owned_trash_dir(&reg_file, uid).is_none());
+
+        let bad_files_trash = base.join("bad_files_trash");
+        fs::create_dir_all(&bad_files_trash).unwrap();
+        let other_dir = base.join("other_dir");
+        fs::create_dir_all(&other_dir).unwrap();
+        std::os::unix::fs::symlink(&other_dir, bad_files_trash.join("files")).unwrap();
+        assert!(is_valid_owned_trash_dir(&bad_files_trash, uid).is_none());
+
+        // 2. parse_trashinfo_with_base rejects empty Path and NUL-byte Path.
+        let empty_info = base.join("empty.trashinfo");
+        fs::write(&empty_info, b"[Trash Info]\nPath=\nDeletionDate=2026-01-01T00:00:00\n").unwrap();
+        assert!(parse_trashinfo_with_base(&empty_info, None).is_none());
+
+        let nul_info = base.join("nul.trashinfo");
+        fs::write(&nul_info, b"[Trash Info]\nPath=a%00b\nDeletionDate=2026-01-01T00:00:00\n").unwrap();
+        assert!(parse_trashinfo_with_base(&nul_info, None).is_none());
+
+        // 3. percent_encode_path preserves unreserved ASCII and encodes spaces/specials.
+        assert_eq!(
+            percent_encode_path(Path::new("/a-b_c.d~e/f g%h")),
+            "/a-b_c.d~e/f%20g%25h"
+        );
+
+        // 4. canonical_original_path resolves bare relative filename against current_dir.
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            canonical_original_path(Path::new("bare.txt")).unwrap(),
+            fs::canonicalize(&cwd).unwrap_or(cwd).join("bare.txt")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

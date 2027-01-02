@@ -480,7 +480,7 @@ fn application_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn scan_desktop_dirs(search_dirs: &[PathBuf]) -> Vec<DesktopApp> {
+pub(crate) fn scan_desktop_dirs(search_dirs: &[PathBuf]) -> Vec<DesktopApp> {
     let mut seen_ids = HashSet::new();
     let mut apps = Vec::new();
 
@@ -566,7 +566,7 @@ fn collect_desktop_files(
     }
 }
 
-fn read_desktop_file_capped(path: &Path) -> Option<String> {
+pub(crate) fn read_desktop_file_capped(path: &Path) -> Option<String> {
     use std::io::Read;
 
     let meta = fs::metadata(path).ok()?;
@@ -651,7 +651,7 @@ enum ParsedDesktopEntry {
 }
 
 #[cfg(test)]
-fn parse_desktop_entry(content: &str, desktop_id: &str, desktop_path: &Path) -> Option<DesktopApp> {
+pub(crate) fn parse_desktop_entry(content: &str, desktop_id: &str, desktop_path: &Path) -> Option<DesktopApp> {
     match parse_desktop_entry_status(content, desktop_id, desktop_path) {
         ParsedDesktopEntry::App(app) => Some(app),
         ParsedDesktopEntry::ExplicitlyHidden | ParsedDesktopEntry::Invalid => None,
@@ -2265,10 +2265,22 @@ Exec=sh -c true
         );
         assert_eq!(info.recommended, vec!["good.desktop"]);
 
-        // set_default_app rejects control chars, `;`, and `=`.
-        assert!(set_default_app("text/plain;bad", "a.desktop").is_err());
-        assert!(set_default_app("text/plain", "a.desktop=evil").is_err());
-        assert!(set_default_app("text/plain\n", "a.desktop").is_err());
+        // is_valid_mime_or_id_arg accepts normal values and rejects empty, leading `-`, controls, `;`, `=`.
+        assert!(is_valid_mime_or_id_arg("text/plain"));
+        assert!(is_valid_mime_or_id_arg("org.gnome.TextEditor.desktop"));
+        assert!(!is_valid_mime_or_id_arg(""));
+        assert!(!is_valid_mime_or_id_arg("-mime"));
+        assert!(!is_valid_mime_or_id_arg("text/plain;bad"));
+        assert!(!is_valid_mime_or_id_arg("a.desktop=evil"));
+        assert!(!is_valid_mime_or_id_arg("text/plain\n"));
+        assert!(!is_valid_mime_or_id_arg("app\x07.desktop"));
+
+        // set_default_app rejects control chars, `;`, `=`, empty, and leading `-` with specific messages.
+        assert!(set_default_app("text/plain;bad", "a.desktop").unwrap_err().contains("invalid"));
+        assert!(set_default_app("text/plain", "a.desktop=evil").unwrap_err().contains("invalid"));
+        assert!(set_default_app("text/plain", "-bad.desktop").unwrap_err().contains("invalid"));
+        assert!(set_default_app("", "a.desktop").unwrap_err().contains("invalid"));
+        assert!(set_default_app("text/plain\n", "a.desktop").unwrap_err().contains("control"));
 
         // Fast-fail window check.
         let ok_status = Command::new("sh").args(["-c", "exit 0"]).status().unwrap();

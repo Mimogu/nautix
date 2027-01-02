@@ -274,7 +274,7 @@ struct AdaptiveFingerprint {
 }
 
 #[cfg(any(not(windows), test))]
-const MAX_THEME_CONFIG_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_THEME_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_FONT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 fn file_meta_sig(path: &Path) -> (Option<SystemTime>, Option<u64>) {
@@ -300,7 +300,7 @@ fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
 }
 
 #[cfg(any(not(windows), test))]
-fn read_bounded_string(path: &Path, max_bytes: u64) -> Option<String> {
+pub(crate) fn read_bounded_string(path: &Path, max_bytes: u64) -> Option<String> {
     let bytes = read_bounded_bytes(path, max_bytes)?;
     String::from_utf8(bytes).ok()
 }
@@ -673,7 +673,7 @@ pub fn palette_from_seed_rgb(seed: egui::Color32, is_light: bool) -> Palette {
 }
 
 #[cfg(any(not(windows), test))]
-fn parse_hex_color(raw: &str) -> Option<egui::Color32> {
+pub(crate) fn parse_hex_color(raw: &str) -> Option<egui::Color32> {
     let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == ';');
     let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
     if !hex.is_ascii() {
@@ -1264,7 +1264,7 @@ fn parse_fehbg_tokens(raw: &str) -> Vec<String> {
 }
 
 #[cfg(any(not(windows), test))]
-fn parse_fehbg_wallpaper_path(raw: &str, home: &Path) -> Option<PathBuf> {
+pub(crate) fn parse_fehbg_wallpaper_path(raw: &str, home: &Path) -> Option<PathBuf> {
     for tok in parse_fehbg_tokens(raw) {
         if (tok.starts_with('/') || tok.starts_with("~/")) && !tok.starts_with("--") {
             return Some(expand_home_path(&tok, home));
@@ -1274,7 +1274,7 @@ fn parse_fehbg_wallpaper_path(raw: &str, home: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(any(not(windows), test))]
-fn parse_hyprpaper_wallpaper_path(raw: &str, home: &Path) -> Option<PathBuf> {
+pub(crate) fn parse_hyprpaper_wallpaper_path(raw: &str, home: &Path) -> Option<PathBuf> {
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("wallpaper")
@@ -1319,7 +1319,7 @@ fn percent_decode_path_bytes(raw: &str) -> PathBuf {
 }
 
 #[cfg(any(not(windows), test))]
-fn parse_plasma_wallpaper_path(raw: &str) -> Option<PathBuf> {
+pub(crate) fn parse_plasma_wallpaper_path(raw: &str) -> Option<PathBuf> {
     for line in raw.lines() {
         if let Some(rest) = line.trim().strip_prefix("Image=") {
             let trimmed = rest.trim();

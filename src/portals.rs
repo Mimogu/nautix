@@ -628,4 +628,73 @@ mod tests {
         assert!(verify_regular_opened_file("dir", &fs::File::open(&dir).unwrap()).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn merge_statuses_worker_roundtrip_and_edge_cases() {
+        assert!(merge_portal_statuses(vec![]).is_none());
+        let single = merge_portal_statuses(vec![PortalStatus {
+            message: "only one".to_owned(),
+        }])
+        .unwrap();
+        assert_eq!(single.message, "only one");
+        assert!(merge_portal_statuses(vec![
+            PortalStatus {
+                message: String::new(),
+            },
+            PortalStatus {
+                message: String::new(),
+            },
+        ])
+        .is_none());
+        let dedup = merge_portal_statuses(vec![
+            PortalStatus {
+                message: "dup".to_owned(),
+            },
+            PortalStatus {
+                message: "dup".to_owned(),
+            },
+            PortalStatus {
+                message: "other".to_owned(),
+            },
+        ])
+        .unwrap();
+        assert_eq!(dedup.message, "dup | other");
+
+        // Fallback cancellation & ask cancellation paths.
+        assert_eq!(
+            open_file_with_strategy(
+                "doc.pdf",
+                false,
+                || Err("no direct".to_owned()),
+                || PortalOpenOutcome::Cancelled
+            ),
+            "Open cancelled"
+        );
+        assert_eq!(
+            open_file_with_strategy("doc.pdf", true, || Ok(()), || PortalOpenOutcome::Cancelled),
+            "Open With cancelled"
+        );
+
+        // Directory and NUL-byte paths fail cleanly without touching D-Bus.
+        let dir = unique_temp_dir("dir-open");
+        assert!(open_file_via_portal(&dir, false).contains("not a regular file"));
+        assert!(open_path_nofollow(Path::new("bad\0path")).is_err());
+        assert!(open_for_portal_trash(&dir.join("missing")).is_err());
+
+        // PortalWorker end-to-end round-trip on missing file (no D-Bus traffic).
+        let worker = PortalWorker::spawn(egui::Context::default());
+        worker.open_file(dir.join("does-not-exist"), false);
+        let mut got = None;
+        for _ in 0..100 {
+            if let Some(st) = worker.poll() {
+                got = Some(st);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            got.expect("worker should report missing file").message.contains("does not exist")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

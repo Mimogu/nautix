@@ -139,7 +139,7 @@ pub fn save_actions_to(path: &Path, actions: &[CustomAction]) -> Result<(), Stri
         .map_err(|e| format!("Failed to write actions file {}: {e}", path.display()))
 }
 
-fn parse_actions_ini(content: &str) -> Vec<CustomAction> {
+pub(crate) fn parse_actions_ini(content: &str) -> Vec<CustomAction> {
     let mut actions = Vec::new();
     let mut current: Option<CustomAction> = None;
 
@@ -1970,5 +1970,71 @@ command=echo second
         let (win_script, indexed, uf, un, ud) = format_windows_action_script("copy %f %d", 2);
         assert_eq!(win_script, "copy \"%_NAUTIX_F%\" \"%_NAUTIX_D%\"");
         assert!(uf && !un && ud && indexed.is_empty());
+
+        let (win_multi, idx_multi, uf2, un2, ud2) =
+            format_windows_action_script("tool \"%F\" '%n' %N %%literal", 2);
+        assert_eq!(
+            win_multi,
+            "tool \"%_NAUTIX_F_0%\" \"%_NAUTIX_F_1%\" \"%_NAUTIX_N%\" \"%_NAUTIX_N_0%\" \"%_NAUTIX_N_1%\" %literal"
+        );
+        assert!(!uf2 && un2 && !ud2);
+        assert_eq!(idx_multi.len(), 4);
+
+        let (win_empty, idx_empty, uf3, un3, ud3) =
+            format_windows_action_script("tool %f %F %n %N %d", 0);
+        assert!(!uf3 && !un3 && ud3 && idx_empty.is_empty());
+        assert!(win_empty.contains("\"%_NAUTIX_D%\""));
+
+        assert!(is_shell_builtin("cd"));
+        assert!(is_shell_builtin("export"));
+        assert!(!is_shell_builtin("ffmpeg"));
+        assert!(is_env_assignment("FOO=bar"));
+        assert!(is_env_assignment("_A1=x"));
+        assert!(!is_env_assignment("1BAD=x"));
+        assert!(!is_env_assignment("NOEQUALS"));
+        assert!(!is_env_assignment("=empty"));
+    }
+
+    #[test]
+    fn sanitize_section_id_and_ini_escape_and_extract_primary_bin_edges() {
+        assert_eq!(sanitize_section_id("my-action_1", 0), "my-action_1");
+        assert_eq!(sanitize_section_id("[a]b\nc\r", 2), "abc");
+        assert_eq!(sanitize_section_id("", 3), "action-4");
+        assert_eq!(sanitize_section_id("   ", 4), "action-5");
+
+        for sample in ["plain", "a\\b", "line1\nline2", "cr\rhere", "mix\\\r\n!"] {
+            assert_eq!(unescape_ini_value(&escape_ini_value(sample)), sample);
+        }
+        assert_eq!(escape_ini_value("a\nb\rc\\d"), r"a\nb\rc\\d");
+        assert_eq!(unescape_ini_value("a\\"), "a\\");
+        assert_eq!(unescape_ini_value("a\\t"), "a\\t");
+
+        assert_eq!(shell_quote_inner("plain"), "plain");
+        assert_eq!(shell_quote_inner("a'b'c"), "a'\\''b'\\''c");
+
+        assert_eq!(
+            extract_primary_bin("FOO=1 env -i /usr/bin/jq '.'").as_deref(),
+            Some("/usr/bin/jq")
+        );
+        assert_eq!(
+            extract_primary_bin("env -i FOO=1 -- jq '.'").as_deref(),
+            Some("jq")
+        );
+        assert_eq!(extract_primary_bin("env -i"), None);
+        assert_eq!(extract_primary_bin("env --"), None);
+        assert_eq!(
+            extract_primary_bin("2>/dev/null >/tmp/out command jq '.'").as_deref(),
+            Some("jq")
+        );
+        assert_eq!(extract_primary_bin(">out jq").as_deref(), Some("jq"));
+        assert_eq!(extract_primary_bin("<in jq").as_deref(), Some("jq"));
+        assert_eq!(extract_primary_bin("1>out jq").as_deref(), Some("jq"));
+        assert_eq!(extract_primary_bin("&>out jq").as_deref(), Some("jq"));
+        assert_eq!(extract_primary_bin("2>err jq").as_deref(), Some("jq"));
+        assert_eq!(extract_primary_bin("foo>/dev/null jq").as_deref(), Some("jq"));
+        assert_eq!(extract_primary_bin("%f"), None);
+        assert_eq!(extract_primary_bin("$TOOL arg"), None);
+        assert_eq!(extract_primary_bin("echo hi").as_deref(), None);
+        assert_eq!(extract_primary_bin("   "), None);
     }
 }

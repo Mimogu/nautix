@@ -32808,9 +32808,9 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| app.render_app_ui(ui));
-        let pos = find_text_center_in_shapes(&out.shapes, label)
-            .unwrap_or_else(|| panic!("Button/label `{label}` not found in rendered UI"));
+        let pos = find_text_center_in_shapes(&out.shapes, label);
         out.textures_delta.clear();
+        let pos = pos.unwrap_or_else(|| panic!("Button/label `{label}` not found in rendered UI"));
         click_pos(ctx, app, pos, w, h);
     }
 

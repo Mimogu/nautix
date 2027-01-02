@@ -847,7 +847,7 @@ fn find_embedded_at_host(slice: &str) -> Option<usize> {
     best
 }
 
-fn redact_embedded_uris(text: &str) -> String {
+pub(crate) fn redact_embedded_uris(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = text;
     while let Some(idx) = cursor.find("://") {
@@ -1121,7 +1121,7 @@ pub fn strip_uri_password(uri: &str) -> (String, Option<String>) {
 
 /// Strips any inline `:password` from `uri` so passwords are NEVER passed in `gio` argv,
 /// returning `(clean_uri, extracted_domain, extracted_user, extracted_password)`.
-fn split_uri_credentials(
+pub(crate) fn split_uri_credentials(
     uri: &str,
 ) -> (String, Option<String>, Option<String>, Option<String>) {
     let Some(scheme_end) = uri.find("://") else {
@@ -5164,5 +5164,17 @@ exit 1
             detect_gio_prompt(&pending),
             Some(DetectedGioPrompt::Password { .. })
         ));
+    }
+
+    #[test]
+    fn redact_handles_empty_user_with_slash_password_without_underflow() {
+        assert_eq!(
+            redact_uri_credentials("sftp://:p/ass@host.local/dir"),
+            "sftp://***@host.local/dir"
+        );
+        assert_eq!(
+            redact_uri_credentials("sftp://alice:p/ass@host.local/dir"),
+            "sftp://alice:***@host.local/dir"
+        );
     }
 }

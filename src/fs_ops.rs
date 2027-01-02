@@ -209,7 +209,7 @@ pub fn validate_entry_name(name: &str) -> Result<(), &'static str> {
 }
 
 #[cfg(any(windows, test))]
-fn validate_entry_name_windows(name: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_entry_name_windows(name: &str) -> Result<(), &'static str> {
     if name.is_empty() || name.trim().is_empty() {
         return Err("Name cannot be empty");
     }
@@ -4558,7 +4558,7 @@ impl Default for FmPrefs {
     }
 }
 
-fn escape_prefs_value(s: &str) -> String {
+pub(crate) fn escape_prefs_value(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -4571,7 +4571,7 @@ fn escape_prefs_value(s: &str) -> String {
     out
 }
 
-fn unescape_prefs_value(s: &str) -> String {
+pub(crate) fn unescape_prefs_value(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {
@@ -8257,6 +8257,74 @@ rootfs / rootfs rw 0 0\n\
         let (all, not_trunc) = search_recursive_with_truncated(&dir, "needle", false, 10);
         assert_eq!(all.len(), 5);
         assert!(!not_trunc, "completing below caps must set truncated=false");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch2a_mutant_killers_migration_windows_names_atomic_write_and_rename() {
+        let dir = make_temp_dir("b2a-killers");
+
+        // 1. validate_entry_name_windows edges (whitespace, dot/dotdot messages, UTF-16 255/256).
+        assert!(validate_entry_name_windows("").unwrap_err().contains("cannot be empty"));
+        assert!(validate_entry_name_windows("   ").unwrap_err().contains("cannot be empty"));
+        assert!(validate_entry_name_windows(".").unwrap_err().contains("'.' or '..'"));
+        assert!(validate_entry_name_windows("..").unwrap_err().contains("'.' or '..'"));
+        assert!(validate_entry_name_windows(&"a".repeat(255)).is_ok());
+        assert!(validate_entry_name_windows(&"a".repeat(256)).is_err());
+
+        // 2. migrate_legacy_config_dirs: ENOTDIR error, new_dir is regular file (skipped=true),
+        //    and exact MAX_MIGRATED_CONFIG_BYTES boundary using sparse files (0 disk blocks).
+        let legacy = dir.join("legacy");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("prefs.ini"), b"[prefs]\n").unwrap();
+
+        let blocker_file = dir.join("not_a_dir");
+        fs::write(&blocker_file, b"file").unwrap();
+        assert!(
+            migrate_legacy_config_dirs(&legacy, &blocker_file.join("child")).is_err(),
+            "ENOTDIR on new_dir must propagate as error, not NotFound"
+        );
+        let skipped_rep = migrate_legacy_config_dirs(&legacy, &blocker_file).unwrap();
+        assert!(skipped_rep.skipped);
+
+        let over_legacy = dir.join("over_legacy");
+        fs::create_dir_all(&over_legacy).unwrap();
+        let exact_f = fs::File::create(over_legacy.join("exact.ini")).unwrap();
+        exact_f.set_len(MAX_MIGRATED_CONFIG_BYTES).unwrap();
+        let over_f = fs::File::create(over_legacy.join("over.ini")).unwrap();
+        over_f.set_len(MAX_MIGRATED_CONFIG_BYTES + 1).unwrap();
+        drop((exact_f, over_f));
+
+        let dst_mig = dir.join("migrated");
+        let rep = migrate_legacy_config_dirs(&over_legacy, &dst_mig).unwrap();
+        assert!(!rep.skipped);
+        assert!(rep.migrated.contains(&"exact.ini".to_owned()));
+        assert!(rep.failed.iter().any(|(n, _)| n == "over.ini"));
+
+        // 3. atomic_write_file creates missing nested parent dir and propagates EACCES (not AlreadyExists).
+        let nested_cfg = dir.join("deep/sub/settings.ini");
+        atomic_write_file(&nested_cfg, b"ok=1\n").unwrap();
+        assert_eq!(fs::read(&nested_cfg).unwrap(), b"ok=1\n");
+
+        if unsafe { libc::geteuid() } != 0 {
+            let ro_dir = dir.join("ro_dir");
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let err = atomic_write_file(&ro_dir.join("blocked.ini"), b"nope").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 4. rename_no_replace_with fallback propagates ENOTDIR instead of swallowing as NotFound.
+        let src_f = dir.join("src_rn.txt");
+        fs::write(&src_f, b"data").unwrap();
+        let res = rename_no_replace_with(&src_f, &blocker_file.join("dst.txt"), |_, _| {
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+        });
+        assert!(res.is_err());
+        assert_ne!(res.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(src_f.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

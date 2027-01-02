@@ -3580,4 +3580,43 @@ mod tests {
         assert_eq!(fs::read(dst_dir.join("file.txt")).unwrap(), b"payload");
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn can_merge_metadata_and_same_version_edge_guards() {
+        let base = temp_dir("merge-samever");
+        let d1 = base.join("d1");
+        let d2 = base.join("d2");
+        let child = d1.join("child");
+        let f1 = base.join("f1.txt");
+        let f2 = base.join("f2.txt");
+        let sym1 = base.join("sym_d1");
+        let sym2 = base.join("sym_d2");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        fs::write(&f1, b"abc").unwrap();
+        fs::write(&f2, b"abc").unwrap();
+        std::os::unix::fs::symlink(&d1, &sym1).unwrap();
+        std::os::unix::fs::symlink(&d2, &sym2).unwrap();
+
+        let md1 = fs::symlink_metadata(&d1).unwrap();
+        let md2 = fs::symlink_metadata(&d2).unwrap();
+        let mchild = fs::symlink_metadata(&child).unwrap();
+        let mf1 = fs::symlink_metadata(&f1).unwrap();
+        let mf2 = fs::symlink_metadata(&f2).unwrap();
+        let ms1 = fs::symlink_metadata(&sym1).unwrap();
+        let ms2 = fs::symlink_metadata(&sym2).unwrap();
+
+        assert!(can_merge_metadata(&d1, &md1, &d2, &md2));
+        assert!(!can_merge_metadata(&d1, &md1, &d1, &md1));
+        assert!(!can_merge_metadata(&d1, &md1, &child, &mchild));
+        assert!(!can_merge_metadata(&sym1, &ms1, &d2, &md2));
+        assert!(!can_merge_metadata(&d1, &md1, &sym2, &ms2));
+        assert!(!can_merge_metadata(&f1, &mf1, &d2, &md2));
+        assert!(!can_merge_metadata(&d1, &md1, &f2, &mf2));
+
+        assert!(same_version(&mf1, &mf1));
+        assert!(!same_version(&mf1, &mf2));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
