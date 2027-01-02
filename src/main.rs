@@ -45,21 +45,51 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 
+#[cfg(windows)]
+fn attach_parent_console_for_cli() {
+    // GUI-subsystem (`windows_subsystem = "windows"`) binaries have no console by default.
+    // Attach to the parent terminal only when stdout isn't already redirected to a file/pipe,
+    // so `--help`/`--version` works in cmd.exe/PowerShell without disturbing redirection.
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const FILE_TYPE_UNKNOWN: u32 = 0;
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetFileType(h_file: isize) -> u32;
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h == 0 || h == -1 || GetFileType(h) == FILE_TYPE_UNKNOWN {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+fn write_stdout_line(line: &str) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
 fn print_usage() {
-    println!("Usage: nautix [OPTIONS] [--] [DIRECTORY|URI]");
-    println!();
-    println!(
-        "Nautix — lightweight native Linux & Windows GUI file manager written in Rust with egui/eframe."
+    #[cfg(windows)]
+    attach_parent_console_for_cli();
+    write_stdout_line("Usage: nautix [OPTIONS] [--] [DIRECTORY|URI]");
+    write_stdout_line("");
+    write_stdout_line(
+        "Nautix — lightweight native Linux & Windows GUI file manager written in Rust with egui/eframe.",
     );
-    println!();
-    println!("Arguments:");
-    println!(
-        "  DIRECTORY|URI    Start directory, file, or remote/device URI (sftp://, smb://, mtp://, ...) (default: home directory)"
+    write_stdout_line("");
+    write_stdout_line("Arguments:");
+    write_stdout_line(
+        "  DIRECTORY|URI    Start directory, file, or remote/device URI (sftp://, smb://, mtp://, ...) (default: home directory)",
     );
-    println!();
-    println!("Options:");
-    println!("  -h, --help       Print this help and exit");
-    println!("  -V, --version    Print version and exit");
+    write_stdout_line("");
+    write_stdout_line("Options:");
+    write_stdout_line("  -h, --help       Print this help and exit");
+    write_stdout_line("  -V, --version    Print version and exit");
 }
 
 fn platform_root_dir() -> PathBuf {
@@ -335,7 +365,8 @@ fn main() -> eframe::Result {
     let cwd = std::env::current_dir().unwrap_or_else(|_| platform_root_dir());
     let (outcome, warnings) = parse_cli_args(std::env::args_os().skip(1), &cwd);
     for w in warnings {
-        eprintln!("{w}");
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{w}");
     }
 
     let (explicit_start_dir, startup_remote_uri) = match outcome {
@@ -344,7 +375,9 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         CliOutcome::Version => {
-            println!("Nautix {}", env!("CARGO_PKG_VERSION"));
+            #[cfg(windows)]
+            attach_parent_console_for_cli();
+            write_stdout_line(&format!("Nautix {}", env!("CARGO_PKG_VERSION")));
             return Ok(());
         }
         CliOutcome::Run {

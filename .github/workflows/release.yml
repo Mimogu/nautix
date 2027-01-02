@@ -119,7 +119,17 @@ jobs:
             $full = Join-Path $testDir $rel
             if (-not (Test-Path $full)) { throw "Missing installed file: $full" }
           }
-          $verOut = (& (Join-Path $testDir "nautix.exe") --version).Trim()
+          $verOutFile = Join-Path $env:TEMP "nautix-release-version-out.txt"
+          if (Test-Path $verOutFile) { Remove-Item -Force $verOutFile }
+          $verProc = Start-Process -Wait -PassThru -NoNewWindow `
+            -FilePath (Join-Path $testDir "nautix.exe") `
+            -ArgumentList "--version" `
+            -RedirectStandardOutput $verOutFile
+          if ($verProc.ExitCode -ne 0) {
+            throw "Installed nautix.exe --version exited with code $($verProc.ExitCode)"
+          }
+          $verOut = (Get-Content -Raw $verOutFile).Trim()
+          Remove-Item -Force $verOutFile -ErrorAction SilentlyContinue
           Write-Host "Installed binary --version: $verOut"
           if ($verOut -ne "Nautix $ver") {
             throw "Unexpected --version output: '$verOut' (expected 'Nautix $ver')"
