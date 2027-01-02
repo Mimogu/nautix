@@ -2,15 +2,16 @@
 
 Test only in a fresh disposable directory and isolated user profile. Names below are relative to that directory. Keep the existing data set for inspection after a failure. These are release criteria, not promises about the current binary.
 
-## Adversarial QA, property testing, mutation testing & LLVM coverage · 02 January 2027 (`main`)
+## Adversarial QA, property testing, mutation testing, optimization & v0.1.4 release · 02 January 2027
 
-Environment: Linux, isolated temporary `HOME`, `TMPDIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, and `XDG_RUNTIME_DIR` (isolated outside `dbus-run-session`, `WAYLAND_DISPLAY`/`GNOME_KEYRING_CONTROL`/`DBUS_SESSION_BUS_ADDRESS` unset), `CARGO_HOME=/home/mimogu/.cargo`, `cargo-mutants v27.1.0`, `rustc 1.101.0` (`-C instrument-coverage`, `llvm-profdata`, `llvm-cov`).
+Environment: Linux, isolated temporary `HOME`, `TMPDIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, and `XDG_RUNTIME_DIR` (isolated outside `dbus-run-session`, `WAYLAND_DISPLAY`/`GNOME_KEYRING_CONTROL`/`DBUS_SESSION_BUS_ADDRESS` unset), `CARGO_HOME=/home/mimogu/.cargo`, `cargo-mutants v27.1.0`, `rustc 1.101.0` (`-C instrument-coverage`, `llvm-profdata`, `llvm-cov`), plus full-LTO release build (`lto = true`, `codegen-units = 1`, `opt-level = 3`, `strip = true`).
 
 Commands and results:
 - **OSV dependency audit** (`api.osv.dev/v1/querybatch`, 497 crates.io packages in `Cargo.lock`): **0 security CVEs** (`zbus` `5.19.3` & `6.12.0`, `zvariant` `5.15.3`); 5 remaining entries are informational `unmaintained` advisories (`chrono`, `ttf-parser`, `zbus_names`, `zvariant`, `zvariant_derive`).
-- `rg -n 'allow\(dead_code\)' src/`: **0 matches**.
+- `rg -n 'allow\(dead_code\)' src/`: **0 matches**; `desktop-file-validate assets/nautix.desktop`: **PASS**.
 - `cargo clippy --offline --locked --all-targets -- -D warnings`: **0 warnings, 0 errors**.
-- `RUSTFLAGS="-D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code" cargo check --offline --locked --all-targets`: **0 warnings, 0 errors**.
+- `cargo clippy --offline --locked --bin nautix -- -D warnings -W clippy::perf -W clippy::redundant_clone -W clippy::needless_collect`: **0 warnings, 0 errors** (eliminated all 8 production `redundant_clone` allocations in `src/app.rs` and added `env -u`/`-C`/`-S` flag-value skipping in `src/custom_actions.rs::extract_primary_bin`).
+- `RUSTFLAGS="-D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code" cargo check --offline --locked --all-targets` & `--bin nautix` (with `-W unused_crate_dependencies`): **0 warnings, 0 errors, 0 unused crates**.
 - Isolated test suite (`dbus-run-session -- cargo test --offline --locked -- --test-threads=4`): **536 passed, 0 failed, 0 ignored** (up from 503; +33 new tests including `src/qa_suite.rs` with 23 adversarial/property/fuzz/CWE/concurrency tests).
 - **LLVM source-based coverage** (`cov_baseline` → `cov_final`):
   - Overall: **81.30% → 82.62%** lines (**+1.32%**), **81.18% → 83.22%** regions (**+2.04%**), **79.51% → 82.54%** functions (**+3.03%**).
@@ -23,7 +24,6 @@ Commands and results:
 
 Remaining observations / risks:
 - `app::tests::all_phase_b_modals_and_backends_headless_interactive` flaked once under heavy parallel CPU load (`Button/label 'Cancel' not found` in `OpenWith`); `click_button_by_label` now clears `textures_delta` before panicking so any future failure unwinds cleanly without SIGABRT. Passed in the subsequent targeted run and full 536-test suite.
-- `custom_actions::extract_primary_bin` treats `env -u BAR cmd` flag values conservatively (not yet a flag-arity table).
 - Live Wayland compositor, cross-app clipboard/DnD, HiDPI, screen-reader focus, removable-volume Trash, and live phone/server mount checks remain open.
 
 ## Full-app security, cross-platform & Issue #3 hardening · 01 January 2027 (v0.1.3)

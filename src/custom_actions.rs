@@ -1388,6 +1388,13 @@ fn extract_primary_bin(simple_cmd: &str) -> Option<String> {
                     idx += 1;
                     break;
                 }
+                if matches!(
+                    next,
+                    "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+                ) {
+                    idx = (idx + 2).min(words.len());
+                    continue;
+                }
                 if next.starts_with('-') || is_env_assignment(next) {
                     idx += 1;
                     continue;
@@ -2020,6 +2027,11 @@ command=echo second
             extract_primary_bin("env -i FOO=1 -- jq '.'").as_deref(),
             Some("jq")
         );
+        assert_eq!(
+            extract_primary_bin("env -u BAR -C /tmp jq '.'").as_deref(),
+            Some("jq")
+        );
+        assert_eq!(extract_primary_bin("env -u"), None);
         assert_eq!(extract_primary_bin("env -i"), None);
         assert_eq!(extract_primary_bin("env --"), None);
         assert_eq!(

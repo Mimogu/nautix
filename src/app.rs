@@ -1759,7 +1759,7 @@ impl NautixApp {
             if valid_saved.is_empty() {
                 let id = next_tab_id;
                 next_tab_id += 1;
-                (vec![TabState::new(id, fallback_dir.clone())], 0)
+                (vec![TabState::new(id, fallback_dir)], 0)
             } else {
                 let restored: Vec<TabState> = valid_saved
                     .into_iter()
@@ -1774,14 +1774,14 @@ impl NautixApp {
             }
         } else if prefs.startup_mode == "custom" {
             let custom = expand_tilde(&prefs.startup_custom_dir);
-            let start = if custom.is_dir() { custom } else { fallback_dir.clone() };
+            let start = if custom.is_dir() { custom } else { fallback_dir };
             let id = next_tab_id;
             next_tab_id += 1;
             (vec![TabState::new(id, start)], 0)
         } else {
             let id = next_tab_id;
             next_tab_id += 1;
-            (vec![TabState::new(id, fallback_dir.clone())], 0)
+            (vec![TabState::new(id, fallback_dir)], 0)
         };
 
         let split_view = prefs.split_view;
@@ -2826,7 +2826,7 @@ impl NautixApp {
                     self.folder_views.insert(dir.clone(), props.clone());
                     // Bounded walk of local non-symlink subdirectories
                     if !fs_ops::is_gvfs_path(&dir) {
-                        let mut stack = vec![dir.clone()];
+                        let mut stack = vec![dir];
                         let mut visited = 0usize;
                         while let Some(cur) = stack.pop() {
                             if visited >= 500 {
@@ -10764,7 +10764,7 @@ impl NautixApp {
                                     for (i, (label, seg_path, parent_for_siblings)) in crumb_segments.into_iter().enumerate() {
                                         accum = seg_path;
                                         if i > 0 {
-                                            let sib_parent = parent_for_siblings.clone();
+                                            let sib_parent = parent_for_siblings;
                                             let cur_accum = accum.clone();
                                             let (chev_rect, chev_resp) = ui.allocate_exact_size(
                                                 egui::vec2(16.0, item_h),
@@ -12002,7 +12002,7 @@ impl NautixApp {
                         nav_target = Some(row.path.clone());
                     }
                     if resp.middle_clicked() {
-                        open_tab_target = Some(row.path.clone());
+                        open_tab_target = Some(row.path);
                     }
                 }
                 }
@@ -12465,7 +12465,7 @@ impl NautixApp {
                             open_tab_target = Some(par.clone());
                         }
                         let rf_path = rf.path.clone();
-                        let par_clone = parent.clone();
+                        let par_clone = parent;
                         resp.context_menu(|ui| {
                             ui.set_min_width(216.0);
                             ui.set_max_width(250.0);
@@ -16627,7 +16627,7 @@ impl NautixApp {
                         if sel.contains(&e.path) && !sel.is_empty() {
                             sel
                         } else {
-                            vec![e.path.clone()]
+                            vec![e.path]
                         }
                     };
                     match open_with::launch_with_desktop_app(&app, &targets) {

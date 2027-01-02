@@ -3,7 +3,7 @@
 ;   ISCC.exe /DMyAppVersion=0.1.0 packaging\windows\nautix.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.3"
+  #define MyAppVersion "0.1.4"
 #endif
 #ifndef MyAppVersionNumeric
   #define MyAppVersionNumeric MyAppVersion
