@@ -362,9 +362,36 @@ fn main() -> eframe::Result {
         if let Some(icon) = load_app_icon() {
             viewport = viewport.with_icon(icon);
         }
+        let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        wgpu_setup.power_preference = eframe::egui_wgpu::wgpu::PowerPreference::from_env()
+            .unwrap_or(eframe::egui_wgpu::wgpu::PowerPreference::LowPower);
+        wgpu_setup.device_descriptor = Arc::new(|adapter| {
+            let base_limits = if adapter.get_info().backend == eframe::egui_wgpu::wgpu::Backend::Gl
+            {
+                eframe::egui_wgpu::wgpu::Limits::downlevel_webgl2_defaults()
+            } else {
+                eframe::egui_wgpu::wgpu::Limits::default()
+            };
+            eframe::egui_wgpu::wgpu::DeviceDescriptor {
+                label: Some("nautix wgpu device"),
+                required_limits: eframe::egui_wgpu::wgpu::Limits {
+                    max_texture_dimension_2d: 8192,
+                    ..base_limits
+                },
+                memory_hints: eframe::egui_wgpu::wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            }
+        });
         eframe::NativeOptions {
             viewport,
             renderer,
+            depth_buffer: 0,
+            stencil_buffer: 0,
+            multisampling: 0,
+            wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+                wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+                ..Default::default()
+            },
             clipboard_shortcuts: cfg!(not(windows)),
             ..Default::default()
         }

@@ -41,7 +41,9 @@ pub struct PortalStatus {
 /// Runs XDG Desktop Portal calls (`org.freedesktop.portal.OpenURI`, etc.)
 /// on a background thread so D-Bus round-trips never block the UI thread.
 pub struct PortalWorker {
-    tx: Sender<PortalCommand>,
+    repaint_ctx: egui::Context,
+    res_tx: Sender<PortalStatus>,
+    tx: std::sync::OnceLock<Sender<PortalCommand>>,
     rx: Receiver<PortalStatus>,
 }
 
@@ -55,67 +57,76 @@ impl Drop for ActiveSlotGuard {
 
 impl PortalWorker {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<PortalCommand>();
         let (res_tx, res_rx) = mpsc::channel::<PortalStatus>();
-        let active_opens = Arc::new(AtomicUsize::new(0));
-        let active_ask_opens = Arc::new(AtomicUsize::new(0));
-
-        let _ = thread::Builder::new()
-            .name("nautix-portals".to_owned())
-            .spawn(move || {
-                while let Ok(cmd) = cmd_rx.recv() {
-                    let is_ask = matches!(&cmd, PortalCommand::OpenFile { ask: true, .. });
-                    let (counter, cap) = if is_ask {
-                        (&active_ask_opens, MAX_CONCURRENT_ASK_OPENS)
-                    } else {
-                        (&active_opens, MAX_CONCURRENT_PORTAL_OPENS)
-                    };
-                    // Enforce separate concurrency caps so stalled interactive "Open With"
-                    // choosers can never starve normal file opens or leak unbounded threads/fds.
-                    let prev = counter.fetch_add(1, Ordering::AcqRel);
-                    if prev >= cap {
-                        counter.fetch_sub(1, Ordering::AcqRel);
-                        let _ = res_tx.send(PortalStatus {
-                            message: "Too many pending open requests; please wait a moment"
-                                .to_owned(),
-                        });
-                        repaint_ctx.request_repaint();
-                        continue;
-                    }
-
-                    let guard = ActiveSlotGuard(Arc::clone(counter));
-                    let open_tx = res_tx.clone();
-                    let open_ctx = repaint_ctx.clone();
-                    if thread::Builder::new()
-                        .name("nautix-open".to_owned())
-                        .spawn(move || {
-                            let _slot = guard;
-                            let message = match cmd {
-                                PortalCommand::OpenFile { path, ask } => {
-                                    open_file_via_portal(&path, ask)
-                                }
-                            };
-                            let _ = open_tx.send(PortalStatus { message });
-                            open_ctx.request_repaint();
-                        })
-                        .is_err()
-                    {
-                        let _ = res_tx.send(PortalStatus {
-                            message: "Failed to start open worker thread".to_owned(),
-                        });
-                        repaint_ctx.request_repaint();
-                    }
-                }
-            });
-
         Self {
-            tx: cmd_tx,
+            repaint_ctx,
+            res_tx,
+            tx: std::sync::OnceLock::new(),
             rx: res_rx,
         }
     }
 
+    fn ensure_tx(&self) -> &Sender<PortalCommand> {
+        self.tx.get_or_init(|| {
+            let (cmd_tx, cmd_rx) = mpsc::channel::<PortalCommand>();
+            let res_tx = self.res_tx.clone();
+            let repaint_ctx = self.repaint_ctx.clone();
+            let active_opens = Arc::new(AtomicUsize::new(0));
+            let active_ask_opens = Arc::new(AtomicUsize::new(0));
+
+            let _ = thread::Builder::new()
+                .name("nautix-portals".to_owned())
+                .spawn(move || {
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        let is_ask = matches!(&cmd, PortalCommand::OpenFile { ask: true, .. });
+                        let (counter, cap) = if is_ask {
+                            (&active_ask_opens, MAX_CONCURRENT_ASK_OPENS)
+                        } else {
+                            (&active_opens, MAX_CONCURRENT_PORTAL_OPENS)
+                        };
+                        // Enforce separate concurrency caps so stalled interactive "Open With"
+                        // choosers can never starve normal file opens or leak unbounded threads/fds.
+                        let prev = counter.fetch_add(1, Ordering::AcqRel);
+                        if prev >= cap {
+                            counter.fetch_sub(1, Ordering::AcqRel);
+                            let _ = res_tx.send(PortalStatus {
+                                message: "Too many pending open requests; please wait a moment"
+                                    .to_owned(),
+                            });
+                            repaint_ctx.request_repaint();
+                            continue;
+                        }
+
+                        let guard = ActiveSlotGuard(Arc::clone(counter));
+                        let open_tx = res_tx.clone();
+                        let open_ctx = repaint_ctx.clone();
+                        if thread::Builder::new()
+                            .name("nautix-open".to_owned())
+                            .spawn(move || {
+                                let _slot = guard;
+                                let message = match cmd {
+                                    PortalCommand::OpenFile { path, ask } => {
+                                        open_file_via_portal(&path, ask)
+                                    }
+                                };
+                                let _ = open_tx.send(PortalStatus { message });
+                                open_ctx.request_repaint();
+                            })
+                            .is_err()
+                        {
+                            let _ = res_tx.send(PortalStatus {
+                                message: "Failed to start open worker thread".to_owned(),
+                            });
+                            repaint_ctx.request_repaint();
+                        }
+                    }
+                });
+            cmd_tx
+        })
+    }
+
     pub fn open_file(&self, path: PathBuf, ask: bool) {
-        let _ = self.tx.send(PortalCommand::OpenFile { path, ask });
+        let _ = self.ensure_tx().send(PortalCommand::OpenFile { path, ask });
     }
 
     /// Drain all queued portal statuses without dropping earlier errors.

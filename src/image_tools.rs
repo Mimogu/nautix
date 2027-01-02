@@ -92,64 +92,42 @@ struct ImageJob {
     cancel: Arc<AtomicBool>,
 }
 
+struct LazyImageState {
+    req_tx: Sender<ImageJob>,
+    handle: thread::JoinHandle<()>,
+}
+
 pub struct ImageToolsWorker {
-    req_tx: Option<Sender<ImageJob>>,
+    repaint_ctx: egui::Context,
+    res_tx: Sender<(u64, BatchImageReport)>,
     res_rx: Receiver<(u64, BatchImageReport)>,
     latest_gen: Arc<AtomicU64>,
     active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    handle: Option<thread::JoinHandle<()>>,
+    state: Mutex<Option<LazyImageState>>,
 }
 
 impl Drop for ImageToolsWorker {
     fn drop(&mut self) {
         self.cancel();
-        self.req_tx.take();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(st) = guard.take()
+        {
+            drop(st.req_tx);
+            let _ = st.handle.join();
         }
     }
 }
 
 impl ImageToolsWorker {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<ImageJob>();
         let (res_tx, res_rx) = mpsc::channel::<(u64, BatchImageReport)>();
-        let latest_gen = Arc::new(AtomicU64::new(0));
-        let worker_gen = Arc::clone(&latest_gen);
-        let active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
-
-        let handle = thread::Builder::new()
-            .name("nautix-image-tools".to_owned())
-            .spawn(move || {
-                while let Ok(mut job) = req_rx.recv() {
-                    // Coalesce bursty runs and process only the latest batch request.
-                    while let Ok(newer) = req_rx.try_recv() {
-                        job = newer;
-                    }
-                    if worker_gen.load(Ordering::SeqCst) != job.generation
-                        || job.cancel.load(Ordering::Relaxed)
-                    {
-                        continue;
-                    }
-                    let report =
-                        process_images_with_cancel(&job.paths, &job.cfg, &job.cancel);
-                    if worker_gen.load(Ordering::SeqCst) != job.generation {
-                        continue;
-                    }
-                    if res_tx.send((job.generation, report)).is_err() {
-                        break;
-                    }
-                    repaint_ctx.request_repaint();
-                }
-            })
-            .ok();
-
         Self {
-            req_tx: handle.as_ref().map(|_| req_tx),
+            repaint_ctx,
+            res_tx,
             res_rx,
-            latest_gen,
-            active_cancel,
-            handle,
+            latest_gen: Arc::new(AtomicU64::new(0)),
+            active_cancel: Arc::new(Mutex::new(None)),
+            state: Mutex::new(None),
         }
     }
 
@@ -160,8 +138,44 @@ impl ImageToolsWorker {
         if let Ok(mut guard) = self.active_cancel.lock() {
             *guard = Some(Arc::clone(&cancel));
         }
-        if let Some(tx) = &self.req_tx {
-            let _ = tx.send(ImageJob {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.is_none() {
+            let (req_tx, req_rx) = mpsc::channel::<ImageJob>();
+            let res_tx = self.res_tx.clone();
+            let worker_gen = Arc::clone(&self.latest_gen);
+            let repaint_ctx = self.repaint_ctx.clone();
+            if let Ok(handle) = thread::Builder::new()
+                .name("nautix-image-tools".to_owned())
+                .spawn(move || {
+                    while let Ok(mut job) = req_rx.recv() {
+                        // Coalesce bursty runs and process only the latest batch request.
+                        while let Ok(newer) = req_rx.try_recv() {
+                            job = newer;
+                        }
+                        if worker_gen.load(Ordering::SeqCst) != job.generation
+                            || job.cancel.load(Ordering::Relaxed)
+                        {
+                            continue;
+                        }
+                        let report =
+                            process_images_with_cancel(&job.paths, &job.cfg, &job.cancel);
+                        if worker_gen.load(Ordering::SeqCst) != job.generation {
+                            continue;
+                        }
+                        if res_tx.send((job.generation, report)).is_err() {
+                            break;
+                        }
+                        repaint_ctx.request_repaint();
+                    }
+                })
+            {
+                *state = Some(LazyImageState { req_tx, handle });
+            }
+        }
+        if let Some(st) = state.as_ref() {
+            let _ = st.req_tx.send(ImageJob {
                 generation,
                 paths,
                 cfg,

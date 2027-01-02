@@ -5230,112 +5230,125 @@ pub struct FolderSizeResult {
 /// Uses `Arc<AtomicU64>` generation cancellation checked inside `walk_folder_stats` so
 /// navigation aborts mid-walk immediately, and streams interim + final updates.
 pub struct FolderSizeWorker {
-    tx: std::sync::mpsc::Sender<(u64, u64, Vec<PathBuf>)>,
+    repaint_ctx: egui::Context,
+    res_tx: std::sync::mpsc::Sender<FolderSizeResult>,
+    tx: std::sync::OnceLock<std::sync::mpsc::Sender<(u64, u64, Vec<PathBuf>)>>,
     rx: std::sync::mpsc::Receiver<FolderSizeResult>,
     cancel_token: Arc<AtomicU64>,
 }
 
 impl FolderSizeWorker {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
-        let (req_tx, req_rx) = std::sync::mpsc::channel::<(u64, u64, Vec<PathBuf>)>();
         let (res_tx, res_rx) = std::sync::mpsc::channel::<FolderSizeResult>();
         let cancel_token = Arc::new(AtomicU64::new(0));
-        let worker_token = Arc::clone(&cancel_token);
-
-        std::thread::Builder::new()
-            .name("nautix-du".to_owned())
-            .spawn(move || {
-                let mut pending: Option<(u64, u64, Vec<PathBuf>)> = None;
-                loop {
-                    let mut latest = match pending.take() {
-                        Some(p) => p,
-                        None => match req_rx.recv() {
-                            Ok(p) => p,
-                            Err(_) => return,
-                        },
-                    };
-                    while let Ok(newer) = req_rx.try_recv() {
-                        latest = newer;
-                    }
-                    let (generation, my_token, dirs) = latest;
-                    for dir in dirs {
-                        if worker_token.load(AtomicOrdering::Relaxed) != my_token {
-                            break;
-                        }
-                        if let Ok(newer) = req_rx.try_recv() {
-                            pending = Some(newer);
-                            break;
-                        }
-                        if is_gvfs_path(&dir) {
-                            continue;
-                        }
-                        let mut disconnected = false;
-                        let opts = WalkFolderOptions {
-                            same_filesystem: true,
-                            max_entries: None,
-                            progress_interval: Duration::from_millis(150),
-                        };
-                        let stats = walk_folder_stats_with_cancel(
-                            &dir,
-                            || worker_token.load(AtomicOrdering::Relaxed) != my_token,
-                            opts,
-                            |progress| {
-                                if progress.finished
-                                    || worker_token.load(AtomicOrdering::Relaxed) != my_token
-                                {
-                                    return;
-                                }
-                                let update = FolderSizeResult {
-                                    generation,
-                                    path: dir.clone(),
-                                    apparent_bytes: progress.stats.apparent_bytes,
-                                    size_on_disk: progress.stats.size_on_disk,
-                                    files: progress.stats.files,
-                                    dirs: progress.stats.dirs,
-                                    unreadable: progress.stats.unreadable,
-                                    skipped_mounts: progress.stats.skipped_mounts,
-                                    in_progress: true,
-                                };
-                                if res_tx.send(update).is_err() {
-                                    disconnected = true;
-                                } else {
-                                    repaint_ctx.request_repaint();
-                                }
-                            },
-                        );
-                        if disconnected {
-                            return;
-                        }
-                        if worker_token.load(AtomicOrdering::Relaxed) != my_token || stats.partial {
-                            break;
-                        }
-                        if res_tx
-                            .send(FolderSizeResult {
-                                generation,
-                                path: dir,
-                                apparent_bytes: stats.apparent_bytes,
-                                size_on_disk: stats.size_on_disk,
-                                files: stats.files,
-                                dirs: stats.dirs,
-                                unreadable: stats.unreadable,
-                                skipped_mounts: stats.skipped_mounts,
-                                in_progress: false,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                        repaint_ctx.request_repaint();
-                    }
-                }
-            })
-            .expect("failed to spawn folder size worker");
-
         Self {
-            tx: req_tx,
+            repaint_ctx,
+            res_tx,
+            tx: std::sync::OnceLock::new(),
             rx: res_rx,
             cancel_token,
         }
+    }
+
+    fn ensure_tx(&self) -> &std::sync::mpsc::Sender<(u64, u64, Vec<PathBuf>)> {
+        self.tx.get_or_init(|| {
+            let (req_tx, req_rx) = std::sync::mpsc::channel::<(u64, u64, Vec<PathBuf>)>();
+            let res_tx = self.res_tx.clone();
+            let repaint_ctx = self.repaint_ctx.clone();
+            let worker_token = Arc::clone(&self.cancel_token);
+
+            std::thread::Builder::new()
+                .name("nautix-du".to_owned())
+                .spawn(move || {
+                    let mut pending: Option<(u64, u64, Vec<PathBuf>)> = None;
+                    loop {
+                        let mut latest = match pending.take() {
+                            Some(p) => p,
+                            None => match req_rx.recv() {
+                                Ok(p) => p,
+                                Err(_) => return,
+                            },
+                        };
+                        while let Ok(newer) = req_rx.try_recv() {
+                            latest = newer;
+                        }
+                        let (generation, my_token, dirs) = latest;
+                        for dir in dirs {
+                            if worker_token.load(AtomicOrdering::Relaxed) != my_token {
+                                break;
+                            }
+                            if let Ok(newer) = req_rx.try_recv() {
+                                pending = Some(newer);
+                                break;
+                            }
+                            if is_gvfs_path(&dir) {
+                                continue;
+                            }
+                            let mut disconnected = false;
+                            let opts = WalkFolderOptions {
+                                same_filesystem: true,
+                                max_entries: None,
+                                progress_interval: Duration::from_millis(150),
+                            };
+                            let stats = walk_folder_stats_with_cancel(
+                                &dir,
+                                || worker_token.load(AtomicOrdering::Relaxed) != my_token,
+                                opts,
+                                |progress| {
+                                    if progress.finished
+                                        || worker_token.load(AtomicOrdering::Relaxed) != my_token
+                                    {
+                                        return;
+                                    }
+                                    let update = FolderSizeResult {
+                                        generation,
+                                        path: dir.clone(),
+                                        apparent_bytes: progress.stats.apparent_bytes,
+                                        size_on_disk: progress.stats.size_on_disk,
+                                        files: progress.stats.files,
+                                        dirs: progress.stats.dirs,
+                                        unreadable: progress.stats.unreadable,
+                                        skipped_mounts: progress.stats.skipped_mounts,
+                                        in_progress: true,
+                                    };
+                                    if res_tx.send(update).is_err() {
+                                        disconnected = true;
+                                    } else {
+                                        repaint_ctx.request_repaint();
+                                    }
+                                },
+                            );
+                            if disconnected {
+                                return;
+                            }
+                            if worker_token.load(AtomicOrdering::Relaxed) != my_token
+                                || stats.partial
+                            {
+                                break;
+                            }
+                            if res_tx
+                                .send(FolderSizeResult {
+                                    generation,
+                                    path: dir,
+                                    apparent_bytes: stats.apparent_bytes,
+                                    size_on_disk: stats.size_on_disk,
+                                    files: stats.files,
+                                    dirs: stats.dirs,
+                                    unreadable: stats.unreadable,
+                                    skipped_mounts: stats.skipped_mounts,
+                                    in_progress: false,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            repaint_ctx.request_repaint();
+                        }
+                    }
+                })
+                .expect("failed to spawn folder size worker");
+            req_tx
+        })
     }
 
     /// Cancels any currently running folder walk immediately (within <=1,024 entries).
@@ -5347,7 +5360,7 @@ impl FolderSizeWorker {
         let token = self.cancel_token.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         let local_dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| !is_gvfs_path(d)).collect();
         if !local_dirs.is_empty() {
-            let _ = self.tx.send((generation, token, local_dirs));
+            let _ = self.ensure_tx().send((generation, token, local_dirs));
         }
     }
 

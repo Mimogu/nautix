@@ -208,7 +208,7 @@ struct ActiveJobState {
     cancel: Option<Arc<AtomicBool>>,
 }
 
-pub struct CmdRunner {
+struct CmdRunnerInner {
     cmd_tx: Option<Sender<CmdJob>>,
     ev_rx: Option<Receiver<(u64, CmdEvent)>>,
     active_job: Arc<Mutex<ActiveJobState>>,
@@ -219,7 +219,7 @@ pub struct CmdRunner {
     handle: Option<thread::JoinHandle<()>>,
 }
 
-impl Drop for CmdRunner {
+impl Drop for CmdRunnerInner {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.cancel();
@@ -232,9 +232,52 @@ impl Drop for CmdRunner {
     }
 }
 
+/// Lazily spawns the `nautix-cmd-drawer` worker thread on first command execution so
+/// idle sessions pay zero thread overhead when the Command Drawer is unused.
+pub struct CmdRunner {
+    repaint_ctx: egui::Context,
+    inner: std::sync::OnceLock<CmdRunnerInner>,
+}
+
 impl CmdRunner {
-    #[cfg(unix)]
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
+        Self {
+            repaint_ctx,
+            inner: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn run(&self, dir: PathBuf, command: String) {
+        if command.trim().is_empty() {
+            return;
+        }
+        let inner = self
+            .inner
+            .get_or_init(|| CmdRunnerInner::spawn(self.repaint_ctx.clone()));
+        inner.run(dir, command);
+    }
+
+    pub fn cancel(&self) {
+        if let Some(inner) = self.inner.get() {
+            inner.cancel();
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.inner.get().is_some_and(CmdRunnerInner::is_running)
+    }
+
+    pub fn drain(&self) -> Vec<CmdEvent> {
+        self.inner
+            .get()
+            .map(CmdRunnerInner::drain)
+            .unwrap_or_default()
+    }
+}
+
+impl CmdRunnerInner {
+    #[cfg(unix)]
+    fn spawn(repaint_ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<CmdJob>();
         let (ev_tx, ev_rx) = mpsc::sync_channel::<(u64, CmdEvent)>(EVENT_CHANNEL_CAP);
         let active_job = Arc::new(Mutex::new(ActiveJobState::default()));
@@ -549,7 +592,7 @@ impl CmdRunner {
     }
 
     #[cfg(not(unix))]
-    pub fn spawn(repaint_ctx: egui::Context) -> Self {
+    fn spawn(repaint_ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<CmdJob>();
         let (ev_tx, ev_rx) = mpsc::sync_channel::<(u64, CmdEvent)>(EVENT_CHANNEL_CAP);
         let active_job = Arc::new(Mutex::new(ActiveJobState::default()));
@@ -802,7 +845,7 @@ impl CmdRunner {
         }
     }
 
-    pub fn run(&self, dir: PathBuf, command: String) {
+    fn run(&self, dir: PathBuf, command: String) {
         if command.trim().is_empty() {
             return;
         }
@@ -841,7 +884,7 @@ impl CmdRunner {
         });
     }
 
-    pub fn cancel(&self) {
+    fn cancel(&self) {
         if let Ok(guard) = self.active_job.lock() {
             if let Some(cancel) = &guard.cancel {
                 cancel.store(true, Ordering::SeqCst);
@@ -856,11 +899,11 @@ impl CmdRunner {
         }
     }
 
-    pub fn is_running(&self) -> bool {
+    fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
 
-    pub fn drain(&self) -> Vec<CmdEvent> {
+    fn drain(&self) -> Vec<CmdEvent> {
         let current = self.latest_job_id.load(Ordering::SeqCst);
         let mut out = Vec::new();
         if let Ok(mut err) = self.startup_error.lock()

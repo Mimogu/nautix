@@ -54,6 +54,9 @@ pub struct DirLoaderWorker {
     local_queue: Arc<(Mutex<DirLaneQueue>, Condvar)>,
     gvfs_queue: Arc<(Mutex<DirLaneQueue>, Condvar)>,
     latest_gen: Arc<Mutex<HashMap<(u8, u64), u64>>>,
+    tx: Sender<DirLoadResult>,
+    repaint_ctx: egui::Context,
+    gvfs_started: std::sync::atomic::AtomicBool,
     rx: Receiver<DirLoadResult>,
 }
 
@@ -88,19 +91,31 @@ impl DirLoaderWorker {
                 dir_loader_loop(local_q, local_gen, local_tx, local_ctx);
             });
 
-        let gvfs_q = Arc::clone(&gvfs_queue);
-        let gvfs_gen = Arc::clone(&latest_gen);
-        let _ = thread::Builder::new()
-            .name("nautix-dir-loader-gvfs".to_string())
-            .spawn(move || {
-                dir_loader_loop(gvfs_q, gvfs_gen, tx, repaint_ctx);
-            });
-
         Self {
             local_queue,
             gvfs_queue,
             latest_gen,
+            tx,
+            repaint_ctx,
+            gvfs_started: std::sync::atomic::AtomicBool::new(false),
             rx,
+        }
+    }
+
+    fn ensure_gvfs_worker(&self) {
+        if !self
+            .gvfs_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let gvfs_q = Arc::clone(&self.gvfs_queue);
+            let gvfs_gen = Arc::clone(&self.latest_gen);
+            let tx = self.tx.clone();
+            let repaint_ctx = self.repaint_ctx.clone();
+            let _ = thread::Builder::new()
+                .name("nautix-dir-loader-gvfs".to_string())
+                .spawn(move || {
+                    dir_loader_loop(gvfs_q, gvfs_gen, tx, repaint_ctx);
+                });
         }
     }
 
@@ -122,6 +137,9 @@ impl DirLoaderWorker {
         }
 
         let is_gvfs = fs_ops::is_gvfs_path(&req.dir);
+        if is_gvfs {
+            self.ensure_gvfs_worker();
+        }
         let (target_lane, other_lane) = if is_gvfs {
             (&self.gvfs_queue, &self.local_queue)
         } else {
@@ -612,6 +630,9 @@ struct SearchQueueState {
 /// and file-content search with generation tracking.
 pub struct SearchWorker {
     queue: Arc<(Mutex<SearchQueueState>, Condvar)>,
+    tx: Sender<SearchResult>,
+    repaint_ctx: egui::Context,
+    started: std::sync::atomic::AtomicBool,
     rx: Receiver<SearchResult>,
 }
 
@@ -626,15 +647,26 @@ impl SearchWorker {
             Condvar::new(),
         ));
         let (tx, rx): (Sender<SearchResult>, Receiver<SearchResult>) = mpsc::channel();
-        let worker_queue = Arc::clone(&queue);
+        Self {
+            queue,
+            tx,
+            repaint_ctx,
+            started: std::sync::atomic::AtomicBool::new(false),
+            rx,
+        }
+    }
 
-        let _ = thread::Builder::new()
-            .name("nautix-search".to_string())
-            .spawn(move || {
-                search_worker_loop(worker_queue, tx, repaint_ctx);
-            });
-
-        Self { queue, rx }
+    fn ensure_started(&self) {
+        if !self.started.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let worker_queue = Arc::clone(&self.queue);
+            let tx = self.tx.clone();
+            let repaint_ctx = self.repaint_ctx.clone();
+            let _ = thread::Builder::new()
+                .name("nautix-search".to_string())
+                .spawn(move || {
+                    search_worker_loop(worker_queue, tx, repaint_ctx);
+                });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -650,6 +682,7 @@ impl SearchWorker {
         metadata_store: Option<MetadataStore>,
         tag_store: Option<TagStore>,
     ) {
+        self.ensure_started();
         let (lock, cvar) = &*self.queue;
         let Ok(mut state) = lock.lock() else {
             return;

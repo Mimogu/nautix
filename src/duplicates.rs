@@ -41,62 +41,42 @@ struct ScanJob {
     cancel: Arc<AtomicBool>,
 }
 
+struct LazyDupState {
+    req_tx: Sender<ScanJob>,
+    handle: thread::JoinHandle<()>,
+}
+
 pub struct DuplicateWorker {
-    req_tx: Option<Sender<ScanJob>>,
+    repaint_ctx: egui::Context,
+    res_tx: Sender<(u64, DuplicateScanResult)>,
     res_rx: Receiver<(u64, DuplicateScanResult)>,
     latest_gen: Arc<AtomicU64>,
     active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    handle: Option<thread::JoinHandle<()>>,
+    state: Mutex<Option<LazyDupState>>,
 }
 
 impl Drop for DuplicateWorker {
     fn drop(&mut self) {
         self.cancel();
-        self.req_tx.take();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(st) = guard.take()
+        {
+            drop(st.req_tx);
+            let _ = st.handle.join();
         }
     }
 }
 
 impl DuplicateWorker {
     pub fn spawn(repaint_ctx: egui::Context) -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<ScanJob>();
         let (res_tx, res_rx) = mpsc::channel::<(u64, DuplicateScanResult)>();
-        let latest_gen = Arc::new(AtomicU64::new(0));
-        let worker_gen = Arc::clone(&latest_gen);
-        let active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
-
-        let handle = thread::Builder::new()
-            .name("nautix-duplicates".to_owned())
-            .spawn(move || {
-                while let Ok(mut job) = req_rx.recv() {
-                    while let Ok(newer) = req_rx.try_recv() {
-                        job = newer;
-                    }
-                    if worker_gen.load(Ordering::SeqCst) != job.generation {
-                        continue;
-                    }
-                    let result =
-                        scan_duplicates_sync(&job.root, job.include_hidden, &job.cancel);
-                    // Discard stale results if a newer scan superseded this generation.
-                    if worker_gen.load(Ordering::SeqCst) != job.generation {
-                        continue;
-                    }
-                    if res_tx.send((job.generation, result)).is_err() {
-                        break;
-                    }
-                    repaint_ctx.request_repaint();
-                }
-            })
-            .ok();
-
         Self {
-            req_tx: handle.as_ref().map(|_| req_tx),
+            repaint_ctx,
+            res_tx,
             res_rx,
-            latest_gen,
-            active_cancel,
-            handle,
+            latest_gen: Arc::new(AtomicU64::new(0)),
+            active_cancel: Arc::new(Mutex::new(None)),
+            state: Mutex::new(None),
         }
     }
 
@@ -107,8 +87,42 @@ impl DuplicateWorker {
         if let Ok(mut guard) = self.active_cancel.lock() {
             *guard = Some(Arc::clone(&cancel));
         }
-        if let Some(tx) = &self.req_tx {
-            let _ = tx.send(ScanJob {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.is_none() {
+            let (req_tx, req_rx) = mpsc::channel::<ScanJob>();
+            let res_tx = self.res_tx.clone();
+            let worker_gen = Arc::clone(&self.latest_gen);
+            let repaint_ctx = self.repaint_ctx.clone();
+            if let Ok(handle) = thread::Builder::new()
+                .name("nautix-duplicates".to_owned())
+                .spawn(move || {
+                    while let Ok(mut job) = req_rx.recv() {
+                        while let Ok(newer) = req_rx.try_recv() {
+                            job = newer;
+                        }
+                        if worker_gen.load(Ordering::SeqCst) != job.generation {
+                            continue;
+                        }
+                        let result =
+                            scan_duplicates_sync(&job.root, job.include_hidden, &job.cancel);
+                        // Discard stale results if a newer scan superseded this generation.
+                        if worker_gen.load(Ordering::SeqCst) != job.generation {
+                            continue;
+                        }
+                        if res_tx.send((job.generation, result)).is_err() {
+                            break;
+                        }
+                        repaint_ctx.request_repaint();
+                    }
+                })
+            {
+                *state = Some(LazyDupState { req_tx, handle });
+            }
+        }
+        if let Some(st) = state.as_ref() {
+            let _ = st.req_tx.send(ScanJob {
                 generation,
                 root,
                 include_hidden,

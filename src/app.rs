@@ -63,7 +63,7 @@ use crate::transfer::{ActiveTransfer, ConflictAction, TransferEvent, TransferOp,
 use crate::trash_ops::{self, TrashEntryId, TrashItem};
 use crate::watcher::FolderWatcher;
 
-const MAX_CACHED_THUMBS: usize = 400;
+const MAX_CACHED_THUMBS: usize = 200;
 const MAX_RECENT_FOLDERS: usize = 15;
 
 struct Toast {
@@ -13556,6 +13556,7 @@ impl NautixApp {
             } else {
                 egui::Stroke::new(1.0, pal.border)
             };
+            let mut header_button_clicked = false;
             let hdr_resp = egui::Frame::new()
                 .fill(header_fill)
                 .stroke(header_stroke)
@@ -13603,30 +13604,55 @@ impl NautixApp {
                         );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if compact_icon_button(ui, UiIcon::Close, pal.danger, &pal)
-                                .on_hover_text("Close this pane (F3 closes active pane)")
-                                .clicked()
-                            {
+                            let close_resp = compact_icon_button(ui, UiIcon::Close, pal.danger, &pal)
+                                .on_hover_text("Close this pane (F3 closes active pane)");
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::unique(("test_split_close_rect", pane as u8)),
+                                    close_resp.rect,
+                                );
+                            });
+                            if close_resp.clicked() {
+                                header_button_clicked = true;
                                 self.close_split_pane(pane);
                             }
-                            if pane == ActivePane::Right
-                                && compact_icon_button(ui, UiIcon::SwapPanes, pal.accent, &pal)
-                                    .on_hover_text("Swap Left and Right panes")
-                                    .clicked()
-                            {
-                                self.swap_split_panes();
+                            if self.split_view && pane == ActivePane::Right {
+                                let swap_resp =
+                                    compact_icon_button(ui, UiIcon::SwapPanes, pal.accent, &pal)
+                                        .on_hover_text("Swap Left and Right panes");
+                                #[cfg(test)]
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(
+                                        egui::Id::unique("test_split_swap_rect"),
+                                        swap_resp.rect,
+                                    );
+                                });
+                                if swap_resp.clicked() {
+                                    header_button_clicked = true;
+                                    self.swap_split_panes();
+                                }
                             }
-                            if is_active
-                                && compact_icon_button(ui, UiIcon::SplitSync, pal.accent, &pal)
-                                    .on_hover_text(format!(
-                                        "Sync other pane to this folder ({})",
-                                        self.shortcut_store.label(ShortcutAction::SyncOtherPane)
-                                    ))
-                                    .clicked()
-                            {
-                                self.sync_other_pane();
+                            if self.split_view && is_active {
+                                let sync_resp =
+                                    compact_icon_button(ui, UiIcon::SplitSync, pal.accent, &pal)
+                                        .on_hover_text(format!(
+                                            "Sync other pane to this folder ({})",
+                                            self.shortcut_store.label(ShortcutAction::SyncOtherPane)
+                                        ));
+                                #[cfg(test)]
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(
+                                        egui::Id::unique(("test_split_sync_rect", pane as u8)),
+                                        sync_resp.rect,
+                                    );
+                                });
+                                if sync_resp.clicked() {
+                                    header_button_clicked = true;
+                                    self.sync_other_pane();
+                                }
                             }
-                            if has_sel {
+                            if self.split_view && has_sel {
                                 let move_tip = format!(
                                     "Move selected items to other pane ({})",
                                     self.shortcut_store.label(ShortcutAction::MoveToOtherPane)
@@ -13645,6 +13671,7 @@ impl NautixApp {
                                         .clicked()
                                 };
                                 if move_clicked {
+                                    header_button_clicked = true;
                                     self.transfer_selected_to_other_pane(false);
                                 }
                                 let copy_clicked = if compact_xfer {
@@ -13657,18 +13684,35 @@ impl NautixApp {
                                         .clicked()
                                 };
                                 if copy_clicked {
+                                    header_button_clicked = true;
                                     self.transfer_selected_to_other_pane(true);
                                 }
                             }
                         });
                     });
                 });
-            let hdr_click = hdr_resp.response.interact(egui::Sense::click());
-            if hdr_click.clicked() {
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::unique(("test_split_hdr_rect", pane as u8)),
+                    hdr_resp.response.rect,
+                );
+            });
+            if !self.split_view {
+                return;
+            }
+            // Do NOT call `hdr_resp.response.interact(Sense::click())`: that registers a full-width
+            // click sensor AFTER child buttons and steals all clicks/hovers from them.
+            if !header_button_clicked
+                && !is_active
+                && !self.has_blocking_dialog()
+                && pane_owns_pointer(ui, hdr_resp.response.rect)
+                && ui.input(|i| i.pointer.primary_clicked())
+            {
                 self.set_active_pane(pane);
             }
             if !self.pane_tab(pane).in_trash {
-                if hdr_click.dnd_hover_payload::<DragPayload>().is_some() {
+                if hdr_resp.response.dnd_hover_payload::<DragPayload>().is_some() {
                     ui.painter().rect_stroke(
                         hdr_resp.response.rect.expand(1.5),
                         6.0,
@@ -13676,7 +13720,7 @@ impl NautixApp {
                         egui::StrokeKind::Outside,
                     );
                 }
-                if let Some(payload) = hdr_click.dnd_release_payload::<DragPayload>() {
+                if let Some(payload) = hdr_resp.response.dnd_release_payload::<DragPayload>() {
                     let dst = self.pane_tab(pane).current_dir.clone();
                     self.handle_internal_drop(ui.ctx(), payload.paths.clone(), dst);
                 }
@@ -31164,16 +31208,18 @@ impl NautixApp {
                         egui::Stroke::new(if div_resp.hovered() || div_resp.dragged() { 2.0 } else { 1.0 }, div_col),
                     );
 
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(right_rect)
-                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
-                        |ui| {
-                            ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
-                            ui.set_width(right_rect.width());
-                            self.render_pane(ui, ActivePane::Right);
-                        },
-                    );
+                    if self.split_view {
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(right_rect)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                            |ui| {
+                                ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+                                ui.set_width(right_rect.width());
+                                self.render_pane(ui, ActivePane::Right);
+                            },
+                        );
+                    }
                     ui.advance_cursor_after_rect(total_rect);
                 } else {
                     self.render_pane(ui, ActivePane::Left);
@@ -41774,6 +41820,92 @@ mod tests {
         app.prefs.remember_folder_views = false;
         app.apply_folder_view_for_active_dir();
         assert_eq!(app.view_mode, ViewMode::List);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_view_header_buttons_are_clickable() {
+        let dir = make_app_test_dir("split-header-btns");
+        let left_dir = dir.join("left_dir");
+        let right_dir = dir.join("right_dir");
+        fs::create_dir_all(&left_dir).unwrap();
+        fs::create_dir_all(&right_dir).unwrap();
+        let left_canon = fs::canonicalize(&left_dir).unwrap();
+        let right_canon = fs::canonicalize(&right_dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, left_canon.clone());
+        let (w, h) = (1280.0, 800.0);
+        app.open_in_split_view(right_canon.clone());
+        assert!(app.split_view);
+        assert_eq!(app.active_pane, ActivePane::Right);
+        assert_eq!(app.pane_tab(ActivePane::Left).current_dir, left_canon);
+        assert_eq!(app.pane_tab(ActivePane::Right).current_dir, right_canon);
+        run_frame(&ctx, &mut app, w, h);
+
+        // 1. SwapPanes button on the right pane header swaps Left <-> Right directories
+        let swap_rect: egui::Rect = ctx
+            .data(|d| d.get_temp(egui::Id::unique("test_split_swap_rect")))
+            .expect("SwapPanes button rect must be recorded");
+        click_pos(&ctx, &mut app, swap_rect.center(), w, h);
+        assert_eq!(
+            app.pane_tab(ActivePane::Left).current_dir,
+            right_canon,
+            "SwapPanes button must swap left and right panes"
+        );
+        assert_eq!(app.pane_tab(ActivePane::Right).current_dir, left_canon);
+
+        // 2. SplitSync button on the active (Right) pane syncs Left to Right's directory
+        let sync_rect: egui::Rect = ctx
+            .data(|d| d.get_temp(egui::Id::unique(("test_split_sync_rect", ActivePane::Right as u8))))
+            .expect("SplitSync button rect must be recorded");
+        click_pos(&ctx, &mut app, sync_rect.center(), w, h);
+        assert_eq!(
+            app.pane_tab(ActivePane::Left).current_dir,
+            left_canon,
+            "SplitSync button must sync other pane to active pane's directory"
+        );
+
+        // 3. Clicking the inactive (Left) pane header title activates Left pane
+        let left_hdr_rect: egui::Rect = ctx
+            .data(|d| d.get_temp(egui::Id::unique(("test_split_hdr_rect", ActivePane::Left as u8))))
+            .expect("Left header rect must be recorded");
+        click_pos(
+            &ctx,
+            &mut app,
+            egui::pos2(left_hdr_rect.left() + 24.0, left_hdr_rect.center().y),
+            w,
+            h,
+        );
+        assert_eq!(
+            app.active_pane,
+            ActivePane::Left,
+            "Clicking inactive pane header must activate that pane"
+        );
+
+        // 4. Close button on the Right pane header closes split view
+        let right_close_rect: egui::Rect = ctx
+            .data(|d| d.get_temp(egui::Id::unique(("test_split_close_rect", ActivePane::Right as u8))))
+            .expect("Right close button rect must be recorded");
+        click_pos(&ctx, &mut app, right_close_rect.center(), w, h);
+        assert!(
+            !app.split_view,
+            "Close button on Right split pane header must close split view"
+        );
+
+        // 5. Re-open split view and click Close on Left pane header -> promotes Right dir
+        app.open_in_split_view(right_canon.clone());
+        run_frame(&ctx, &mut app, w, h);
+        let left_close_rect: egui::Rect = ctx
+            .data(|d| d.get_temp(egui::Id::unique(("test_split_close_rect", ActivePane::Left as u8))))
+            .expect("Left close button rect must be recorded");
+        click_pos(&ctx, &mut app, left_close_rect.center(), w, h);
+        assert!(
+            !app.split_view,
+            "Close button on Left split pane header must close split view"
+        );
+        assert_eq!(app.tab().current_dir, right_canon);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -22,9 +22,9 @@ pub(crate) const MAX_SUBPROCESS_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_SUBPROCESS_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Default entry cap for the worker's in-memory decoded thumbnail LRU cache.
-pub const DEFAULT_MAX_CACHED_THUMBS: usize = 512;
-/// Default RGBA memory budget (64 MiB) for the worker's in-memory decoded thumbnail LRU cache.
-pub const DEFAULT_MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_CACHED_THUMBS: usize = 256;
+/// Default RGBA memory budget (24 MiB) for the worker's in-memory decoded thumbnail LRU cache.
+pub const DEFAULT_MAX_CACHE_BYTES: usize = 24 * 1024 * 1024;
 
 static MAX_THUMB_IMAGE_BYTES: AtomicU64 = AtomicU64::new(MAX_THUMB_FILE_BYTES);
 
@@ -360,7 +360,8 @@ fn thumb_worker_count() -> usize {
     let detected = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    env.unwrap_or(detected).clamp(1, 4)
+    let default_workers = (detected / 2).clamp(1, 2);
+    env.unwrap_or(default_workers).clamp(1, 4)
 }
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const FAIL_APP_DIR: &str = "nautix";
@@ -458,6 +459,9 @@ struct QueueState {
 pub struct ThumbnailWorker {
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     mem_cache: Arc<Mutex<WorkerMemCache>>,
+    res_tx: mpsc::Sender<ThumbResult>,
+    repaint_ctx: egui::Context,
+    started: AtomicBool,
     rx: Receiver<ThumbResult>,
 }
 
@@ -482,7 +486,22 @@ impl ThumbnailWorker {
             Condvar::new(),
         ));
         let (res_tx, res_rx) = mpsc::channel::<ThumbResult>();
+        let mem_cache = Arc::new(Mutex::new(WorkerMemCache::new()));
 
+        Self {
+            queue,
+            mem_cache,
+            res_tx,
+            repaint_ctx,
+            started: AtomicBool::new(false),
+            rx: res_rx,
+        }
+    }
+
+    fn ensure_started(&self) {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let cache_dir = freedesktop_large_cache_dir();
         let fail_dir = freedesktop_fail_cache_dir();
         if let Some(dir) = &cache_dir {
@@ -492,15 +511,13 @@ impl ThumbnailWorker {
             let _ = ensure_dir_0700(dir);
         }
 
-        let mem_cache = Arc::new(Mutex::new(WorkerMemCache::new()));
-
         for worker_idx in 0..thumb_worker_count() {
-            let queue = Arc::clone(&queue);
-            let res_tx = res_tx.clone();
-            let repaint_ctx = repaint_ctx.clone();
+            let queue = Arc::clone(&self.queue);
+            let res_tx = self.res_tx.clone();
+            let repaint_ctx = self.repaint_ctx.clone();
             let cache_dir = cache_dir.clone();
             let fail_dir = fail_dir.clone();
-            let mem_cache = Arc::clone(&mem_cache);
+            let mem_cache = Arc::clone(&self.mem_cache);
 
             let _ = thread::Builder::new()
                 .name(format!("nautix-thumbs-{worker_idx}"))
@@ -613,15 +630,10 @@ impl ThumbnailWorker {
                     }
                 });
         }
-
-        Self {
-            queue,
-            mem_cache,
-            rx: res_rx,
-        }
     }
 
     pub fn request(&self, path: PathBuf, modified: Option<SystemTime>) {
+        self.ensure_started();
         if let Ok(mut state) = self.mem_cache.lock() {
             state.sync_folder_epoch();
         }
@@ -635,6 +647,7 @@ impl ThumbnailWorker {
     /// Enqueues a low-priority prefetch request at the bottom of the LIFO queue so
     /// visible tiles requested via `request()` always take priority.
     pub fn request_prefetch(&self, path: PathBuf, modified: Option<SystemTime>) {
+        self.ensure_started();
         if let Ok(mut state) = self.mem_cache.lock() {
             state.sync_folder_epoch();
         }
