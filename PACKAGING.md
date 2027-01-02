@@ -50,7 +50,7 @@ Nautix dynamically detects installed Linux desktop services and CLI/GUI tools at
 ```bash
 # Maintainer: Mimogu <https://github.com/Mimogu>
 pkgname=nautix
-pkgver=0.1.5
+pkgver=0.1.6
 pkgrel=1
 pkgdesc="Nautix — lightweight native Linux GUI file manager written in Rust with egui/eframe"
 arch=('x86_64' 'aarch64')

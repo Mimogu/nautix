@@ -2,7 +2,7 @@
 
 Test only in a fresh disposable directory and isolated user profile. Names below are relative to that directory. Keep the existing data set for inspection after a failure. These are release criteria, not promises about the current binary.
 
-## Adversarial QA, property testing, mutation testing, optimization & v0.1.5 release · 02 January 2027
+## Adversarial QA, property testing, mutation testing, optimization & v0.1.6 release · 02 January 2027
 
 Environment: Linux, isolated temporary `HOME`, `TMPDIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, and `XDG_RUNTIME_DIR` (isolated outside `dbus-run-session`, `WAYLAND_DISPLAY`/`GNOME_KEYRING_CONTROL`/`DBUS_SESSION_BUS_ADDRESS` unset), `CARGO_HOME=/home/mimogu/.cargo`, `cargo-mutants v27.1.0`, `rustc 1.101.0` (`-C instrument-coverage`, `llvm-profdata`, `llvm-cov`), plus full-LTO release build (`lto = true`, `codegen-units = 1`, `opt-level = 3`, `strip = true`).
 
@@ -23,7 +23,7 @@ Commands and results:
   - **Batch 2 re-verification** (65 targeted mutants across patched lines): **53 caught, 2 unviable, 10 explained residual** (1 `#[cfg(not(unix))]` `transfer.rs:524` branch, 2 `is_valid_owned_trash_dir` symlink equivalents, 2 fail-closed `NotFound` equivalents, 1 `redact_uri_credentials` `* 1` equivalent, 1 `migrate_legacy_config_if_needed` global-`HOME` wrapper, 1 `atomic_write_file` seq-collision guard, 1 `atomic_write_file` FUSE/VFAT `fsetperm` branch, and `validate_entry_name_windows:213` fixed afterward with an explicit `"cannot be empty"` message assertion).
 
 Remaining observations / risks:
-- Fixed the `OpenWith` async-load layout clip bug (`FloatingKind::OpenWith` now reserves stable scroll-area height relative to `available_height` so bottom `Run`/`Cancel` buttons are never clipped when apps arrive asynchronously; `all_phase_b_modals_and_backends_headless_interactive` passes deterministically).
+- Fixed the `OpenWith` async-load layout clip bug (`FloatingKind::OpenWith` now reserves stable scroll-area height relative to `available_height` so bottom `Run`/`Cancel` buttons are never clipped when apps arrive asynchronously; `all_phase_b_modals_and_backends_headless_interactive` passes deterministically) and added dedicated scrollbar clearance margins (`right: 14px` in Sidebar & Preview Inspector, `right: 12px` in Entry Context Menu), visually verified across 12 live `Xvfb` PNG captures (Obsidian, Daylight, Split View + Terminal, Settings Views & Sorting, Sidebar Drives, Context Menu).
 - Live Wayland compositor, cross-app clipboard/DnD, HiDPI, screen-reader focus, removable-volume Trash, and live phone/server mount checks remain open.
 
 ## Full-app security, cross-platform & Issue #3 hardening · 01 January 2027 (v0.1.3)

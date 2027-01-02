@@ -11814,6 +11814,14 @@ impl NautixApp {
             .id_salt("sidebar_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: 14,
+                    top: 0,
+                    bottom: 4,
+                })
+                .show(ui, |ui| {
             // Full-width 2-segment pill switcher: [ Places | Folders ]
             let sc_folders = self
                 .shortcut_store
@@ -13351,6 +13359,7 @@ impl NautixApp {
                 }
             }
             } // end Places mode
+            });
         });
 
         if sidebar_toggled {
@@ -17122,6 +17131,14 @@ impl NautixApp {
                 .id_salt("preview_inspector_multi_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: 14,
+                            top: 0,
+                            bottom: 4,
+                        })
+                        .show(ui, |ui| {
                     theme::m3_card_frame(&pal).show(ui, |ui| {
                         let card_w = ui.available_width().max(120.0);
                         ui.set_width(card_w);
@@ -17183,6 +17200,7 @@ impl NautixApp {
                                 do_props = true;
                             }
                         });
+                    });
                     });
                 });
             if do_copy {
@@ -17253,6 +17271,14 @@ impl NautixApp {
             .id_salt("preview_inspector_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 14,
+                        top: 0,
+                        bottom: 4,
+                    })
+                    .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
 
                 // Card 1: Material 3 Framed Preview Hero Card
@@ -17988,6 +18014,7 @@ impl NautixApp {
                         }
                     });
                 }
+                });
             });
 
         if let Some(p) = req_pdf_page {
@@ -27666,16 +27693,24 @@ fn render_entry_context_menu(
     request_mime_probe: &mut Option<String>,
     ctx_action: &mut Option<ContextAction>,
 ) {
-    ui.set_min_width(246.0);
-    ui.set_max_width(264.0);
+    ui.set_min_width(258.0);
+    ui.set_max_width(276.0);
     let max_menu_h = (ui.ctx().content_rect().height() - 48.0).max(240.0);
     egui::ScrollArea::vertical()
         .id_salt("entry_ctx_menu_scroll")
         .max_height(max_menu_h)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-    ui.set_min_width(246.0);
-    ui.set_max_width(264.0);
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: 12,
+                    top: 0,
+                    bottom: 2,
+                })
+                .show(ui, |ui| {
+    ui.set_min_width(244.0);
+    ui.set_max_width(262.0);
     let sc_rename = shortcuts.label(ShortcutAction::Rename);
     let sc_dup = shortcuts.label(ShortcutAction::Duplicate);
     let sc_trash = shortcuts.label(ShortcutAction::Trash);
@@ -28158,6 +28193,7 @@ fn render_entry_context_menu(
         *ctx_action = Some(ContextAction::Properties(entry.clone()));
         ui.close();
     }
+                });
         });
 }
 
