@@ -134,8 +134,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/Mimogu
 | :--- | :--- | :--- |
 | **Windows (Installer)** | `Nautix-<ver>-windows-x86_64-setup.exe` | Per-user or system-wide Inno Setup installer, shortcuts, optional `PATH` & Explorer context menu; static CRT (zero VC++ Redist needed) |
 | **Windows (Portable)** | `nautix-<ver>-windows-x86_64.exe` | Single standalone executable with embedded icon |
-| **Linux (AppImage)** | `Nautix-<ver>-x86_64.AppImage` | `chmod +x` and run directly on X11 or Wayland |
-| **Linux (Tarball)** | `nautix-<ver>-linux-x86_64.tar.gz` | Standalone binary + `nautix.desktop` + `nautix.svg` |
+| **Linux (Tarball)** | `nautix-<ver>-linux-x86_64.tar.gz` | Standalone binary + `nautix.desktop` + `nautix.svg` + `LICENSE` |
 | **Checksums** | `SHA256SUMS.txt` | Verify with `sha256sum -c --ignore-missing SHA256SUMS.txt` |
 
 ### Build from Source

@@ -19,17 +19,17 @@ env:
 
 jobs:
   build-linux:
-    name: Build Linux AppImage & Tarball
+    name: Build Linux Tarball
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Linux build & AppImage dependencies
+      - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
-            libxi-dev libxrandr-dev libgl1-mesa-dev desktop-file-utils file
+            libxi-dev libxrandr-dev libgl1-mesa-dev desktop-file-utils
       - uses: Swatinem/rust-cache@v2
       - name: Determine version
         id: meta
@@ -43,46 +43,22 @@ jobs:
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - name: Build release binary
         run: cargo build --release --locked
-      - name: Package AppImage & tarball
+      - name: Package Linux tarball
         run: |
           VER="${{ steps.meta.outputs.version }}"
           mkdir -p dist
 
-          # 1. Portable Linux tarball
           STAGE="dist/nautix-${VER}-linux-x86_64"
           mkdir -p "$STAGE"
           cp target/release/nautix "$STAGE/nautix"
-          cp assets/nautix.desktop assets/nautix.svg README.md "$STAGE/"
+          cp assets/nautix.desktop assets/nautix.svg README.md LICENSE "$STAGE/"
+          desktop-file-validate "$STAGE/nautix.desktop"
           tar -C dist -czf "dist/nautix-${VER}-linux-x86_64.tar.gz" "nautix-${VER}-linux-x86_64"
           rm -rf "$STAGE"
-
-          # 2. AppImage (standard AppDir layout)
-          APPDIR="AppDir"
-          rm -rf "$APPDIR"
-          mkdir -p "$APPDIR/usr/bin" \
-                   "$APPDIR/usr/share/applications" \
-                   "$APPDIR/usr/share/icons/hicolor/scalable/apps"
-          install -Dm755 target/release/nautix "$APPDIR/usr/bin/nautix"
-          install -Dm644 assets/nautix.desktop "$APPDIR/usr/share/applications/nautix.desktop"
-          install -Dm644 assets/nautix.desktop "$APPDIR/nautix.desktop"
-          install -Dm644 assets/nautix.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/nautix.svg"
-          install -Dm644 assets/nautix.svg "$APPDIR/nautix.svg"
-          ln -sf nautix.svg "$APPDIR/.DirIcon"
-
-          printf '#!/usr/bin/env bash\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/nautix" "$@"\n' > "$APPDIR/AppRun"
-          chmod +x "$APPDIR/AppRun"
-
-          curl -fsSL -o appimagetool.AppImage \
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
-          chmod +x appimagetool.AppImage
-          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool.AppImage \
-            "$APPDIR" "dist/Nautix-${VER}-x86_64.AppImage"
-          chmod +x "dist/Nautix-${VER}-x86_64.AppImage"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-artifacts
           path: |
-            dist/Nautix-*.AppImage
             dist/nautix-*-linux-x86_64.tar.gz
 
   build-windows:
@@ -175,7 +151,7 @@ jobs:
             ### Downloads
             - **Windows Setup Installer:** `Nautix-*-windows-x86_64-setup.exe` (native installer with icon, shortcuts, optional PATH & Explorer context menu)
             - **Windows Portable Executable:** `nautix-*-windows-x86_64.exe` (native 64-bit Windows build)
-            - **Linux AppImage:** `Nautix-*-x86_64.AppImage` (`chmod +x` and run on Wayland or X11)
-            - **Linux Tarball:** `nautix-*-linux-x86_64.tar.gz` (binary + `.desktop` + `.svg` icon)
+            - **Linux Tarball:** `nautix-*-linux-x86_64.tar.gz` (binary + `.desktop` + `.svg` icon + `LICENSE`)
+            - **Arch Linux (AUR):** `yay -S nautix` / `paru -S nautix`
             - **Checksums:** `SHA256SUMS.txt`
           files: release-files/*
