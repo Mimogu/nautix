@@ -52,9 +52,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release Windows binary
         run: cargo build --release --locked --bin nautix
-      - name: Build Inno Setup installer
+      - name: Build and verify Inno Setup installer
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $cargoToml = Get-Content Cargo.toml -Raw
           if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
             throw "Could not parse package version from Cargo.toml"
@@ -62,7 +63,6 @@ jobs:
           $ver = $Matches[1]
           $verNum = ($ver -split '-')[0]
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target\release\nautix.exe" "dist\nautix-${ver}-windows-x86_64.exe" -Force
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             $cmd = Get-Command iscc -ErrorAction SilentlyContinue
@@ -74,11 +74,79 @@ jobs:
           }
           & $iscc "/DMyAppVersion=$ver" "/DMyAppVersionNumeric=$verNum" "packaging\windows\nautix.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupExe = Resolve-Path "dist\Nautix-${ver}-windows-x86_64-setup.exe"
           Get-ChildItem dist | Format-Table Name, Length
+
+          # End-to-end silent install -> functional verification -> clean uninstall
+          $testDir = Join-Path $env:TEMP "nautix-installer-verify"
+          if (Test-Path $testDir) { Remove-Item -Recurse -Force $testDir }
+          $installProc = Start-Process -Wait -PassThru -FilePath $setupExe `
+            -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$testDir","/TASKS=startmenuicon,addtopath,contextmenu"
+          if ($installProc.ExitCode -ne 0) {
+            throw "Installer exited with code $($installProc.ExitCode)"
+          }
+
+          foreach ($rel in @("nautix.exe", "nautix.ico", "README.md", "LICENSE", "unins000.exe")) {
+            $full = Join-Path $testDir $rel
+            if (-not (Test-Path $full)) { throw "Missing installed file: $full" }
+          }
+
+          $verOut = (& (Join-Path $testDir "nautix.exe") --version).Trim()
+          Write-Host "Installed binary --version: $verOut"
+          if ($verOut -ne "Nautix $ver") {
+            throw "Unexpected --version output: '$verOut' (expected 'Nautix $ver')"
+          }
+
+          # Verify App Paths, Explorer context menus, and User PATH registry entries
+          $appPath = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\nautix.exe").'(default)'
+          if ($appPath -ne (Join-Path $testDir "nautix.exe")) {
+            throw "Unexpected App Paths entry: $appPath"
+          }
+          foreach ($rk in @(
+            "HKCU:\Software\Classes\Directory\shell\Nautix\command",
+            "HKCU:\Software\Classes\Directory\Background\shell\Nautix\command",
+            "HKCU:\Software\Classes\Drive\shell\Nautix\command"
+          )) {
+            if (-not (Test-Path $rk)) { throw "Missing context menu registry key: $rk" }
+          }
+          $userPath = (Get-ItemProperty "HKCU:\Environment" -Name Path).Path
+          if (-not ($userPath -split ';' | Where-Object { $_.Trim().TrimEnd('\') -ieq $testDir })) {
+            throw "Installed directory '$testDir' not found in HKCU:\Environment\Path"
+          }
+
+          # Run silent uninstaller and wait for Inno Setup's spawned temp helper to complete cleanup
+          $uninsProc = Start-Process -Wait -PassThru -FilePath (Join-Path $testDir "unins000.exe") `
+            -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART"
+          if ($uninsProc.ExitCode -ne 0) {
+            throw "Uninstaller exited with code $($uninsProc.ExitCode)"
+          }
+          $deadline = (Get-Date).AddSeconds(20)
+          while ((Get-Date) -lt $deadline) {
+            if (-not (Test-Path (Join-Path $testDir "nautix.exe")) -and -not (Test-Path "HKCU:\Software\Classes\Drive\shell\Nautix")) {
+              break
+            }
+            Start-Sleep -Milliseconds 250
+          }
+          if (Test-Path (Join-Path $testDir "nautix.exe")) {
+            throw "nautix.exe still present after uninstall"
+          }
+          foreach ($rk in @(
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\nautix.exe",
+            "HKCU:\Software\Classes\Directory\shell\Nautix",
+            "HKCU:\Software\Classes\Directory\Background\shell\Nautix",
+            "HKCU:\Software\Classes\Drive\shell\Nautix"
+          )) {
+            if (Test-Path $rk) { throw "Registry key left behind after uninstall: $rk" }
+          }
+          $userPathAfter = (Get-ItemProperty "HKCU:\Environment" -Name Path -ErrorAction SilentlyContinue).Path
+          if ($userPathAfter -and ($userPathAfter -split ';' | Where-Object { $_.Trim().TrimEnd('\') -ieq $testDir })) {
+            throw "Directory '$testDir' left behind in HKCU:\Environment\Path after uninstall"
+          }
+          Write-Host "Windows installer end-to-end verification PASSED!"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-ci-artifacts
           retention-days: 3
           path: |
-            dist/nautix-*-windows-x86_64.exe
             dist/Nautix-*-windows-x86_64-setup.exe

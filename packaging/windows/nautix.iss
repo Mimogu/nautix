@@ -1,9 +1,9 @@
 ; Inno Setup 6 installer script for Nautix (Windows x86_64)
 ; Build with:
-;   ISCC.exe /DMyAppVersion=0.1.0 packaging\windows\nautix.iss
+;   ISCC.exe /DMyAppVersion=0.1.8 packaging\windows\nautix.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.6"
+  #define MyAppVersion "0.1.8"
 #endif
 #ifndef MyAppVersionNumeric
   #define MyAppVersionNumeric MyAppVersion
@@ -25,6 +25,7 @@ AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
 DefaultDirName={autopf}\{#MyAppName}
 DisableDirPage=no
+DisableWelcomePage=no
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -32,7 +33,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\..\dist
 OutputBaseFilename=Nautix-{#MyAppVersion}-windows-x86_64-setup
 SetupIconFile=..\..\assets\nautix.ico
-UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayIcon={app}\{#MyAppExeName},0
 UninstallDisplayName={#MyAppName}
 VersionInfoVersion={#MyAppVersionNumeric}.0
 VersionInfoCompany={#MyAppPublisher}
@@ -42,32 +43,50 @@ VersionInfoProductVersion={#MyAppVersionNumeric}.0
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+WizardSizePercent=110
+WizardImageFile=wizard-sidebar.bmp
+WizardSmallImageFile=wizard-small.bmp
+WizardImageStretch=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ChangesEnvironment=yes
 CloseApplications=yes
+CloseApplicationsFilter=*.exe
 RestartApplications=no
 MinVersion=10.0
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Messages]
+WelcomeLabel1=Welcome to {#MyAppName} Setup
+WelcomeLabel2=This wizard will install {#MyAppName} {#MyAppVersion} on your computer.%n%n{#MyAppName} is a fast, lightweight, keyboard-first native file manager written in Rust — with zero background indexers and zero telemetry.%n%nClick Next to continue, or Cancel to exit Setup.
+FinishedHeadingLabel={#MyAppName} is Ready
+FinishedLabelNoIcons={#MyAppName} {#MyAppVersion} has been installed on your computer.
+FinishedLabel={#MyAppName} {#MyAppVersion} has been installed on your computer. You can launch it from the Start Menu or immediately below.
+
 [Tasks]
 Name: "startmenuicon"; Description: "Create a &Start Menu shortcut"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "addtopath"; Description: "Add Nautix to &PATH (allows running 'nautix' from any terminal)"; GroupDescription: "System integration:"; Flags: unchecked
-Name: "contextmenu"; Description: "Add ""&Open with Nautix"" to Windows Explorer folder context menu"; GroupDescription: "System integration:"; Flags: unchecked
+Name: "contextmenu"; Description: "Add ""&Open with Nautix"" to Windows Explorer folder and drive context menus"; GroupDescription: "System integration:"; Flags: unchecked
 
 [Files]
 Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\nautix.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "Nautix File Manager"; Tasks: startmenuicon
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "Nautix File Manager"; Tasks: desktopicon
 
 [Registry]
+; Register App Paths so Win+R -> "nautix" works cleanly even without adding to PATH
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName}"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
+
+; Windows Explorer context menus (folders, folder background, and drives)
 Root: HKA; Subkey: "Software\Classes\Directory\shell\Nautix"; ValueType: string; ValueName: ""; ValueData: "Open with Nautix"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\shell\Nautix"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\shell\Nautix\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
@@ -75,6 +94,10 @@ Root: HKA; Subkey: "Software\Classes\Directory\shell\Nautix\command"; ValueType:
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Nautix"; ValueType: string; ValueName: ""; ValueData: "Open with Nautix"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Nautix"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Nautix\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%V."""; Tasks: contextmenu
+
+Root: HKA; Subkey: "Software\Classes\Drive\shell\Nautix"; ValueType: string; ValueName: ""; ValueData: "Open with Nautix"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Drive\shell\Nautix"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Drive\shell\Nautix\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%V."""; Tasks: contextmenu
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

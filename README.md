@@ -161,8 +161,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/Mimogu
 
 | Platform | Artifact | Notes |
 | :--- | :--- | :--- |
-| **Windows (Installer)** | `Nautix-<ver>-windows-x86_64-setup.exe` | Per-user or system-wide Inno Setup installer, shortcuts, optional `PATH` & Explorer context menu; static CRT (zero VC++ Redist needed) |
-| **Windows (Portable)** | `nautix-<ver>-windows-x86_64.exe` | Single standalone executable with embedded icon |
+| **Windows (Setup Installer)** | `Nautix-<ver>-windows-x86_64-setup.exe` | Modern branded Inno Setup wizard (per-user or system-wide), Start Menu/Desktop shortcuts, `Win+R` App Paths, optional `PATH` & Explorer folder/drive context menus; static CRT (zero VC++ Redist needed) |
 | **Linux (Tarball)** | `nautix-<ver>-linux-x86_64.tar.gz` | Standalone binary + `nautix.desktop` + `nautix.svg` + `LICENSE` |
 | **Checksums** | `SHA256SUMS.txt` | Verify with `sha256sum -c --ignore-missing SHA256SUMS.txt` |
 
