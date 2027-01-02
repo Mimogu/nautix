@@ -46,11 +46,15 @@ Nautix dynamically detects installed Linux desktop services and CLI/GUI tools at
 
 ## 2. Arch Linux AUR `PKGBUILD` & `.desktop` Spec
 
-### `PKGBUILD` Template (AUR)
+Nautix publishes two AUR packages:
+- **`nautix-bin`** (`x86_64`): Installs the prebuilt GitHub Release binary directly (zero compilation, no Rust/Cargo required; `provides=('nautix')`, `conflicts=('nautix')`).
+- **`nautix`** (`x86_64`, `aarch64`): Builds from the tagged source tarball with `cargo build --frozen --release`.
+
+### `PKGBUILD` Template (AUR — `nautix` from source)
 ```bash
 # Maintainer: Mimogu <https://github.com/Mimogu>
 pkgname=nautix
-pkgver=0.1.6
+pkgver=0.1.7
 pkgrel=1
 pkgdesc="Nautix — lightweight native Linux GUI file manager written in Rust with egui/eframe"
 arch=('x86_64' 'aarch64')

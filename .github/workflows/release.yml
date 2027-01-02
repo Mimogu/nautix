@@ -152,6 +152,6 @@ jobs:
             - **Windows Setup Installer:** `Nautix-*-windows-x86_64-setup.exe` (native installer with icon, shortcuts, optional PATH & Explorer context menu)
             - **Windows Portable Executable:** `nautix-*-windows-x86_64.exe` (native 64-bit Windows build)
             - **Linux Tarball:** `nautix-*-linux-x86_64.tar.gz` (binary + `.desktop` + `.svg` icon + `LICENSE`)
-            - **Arch Linux (AUR):** `yay -S nautix` / `paru -S nautix`
+            - **Arch Linux (AUR):** `yay -S nautix-bin` (prebuilt, instant) or `yay -S nautix` (build from source)
             - **Checksums:** `SHA256SUMS.txt`
           files: release-files/*

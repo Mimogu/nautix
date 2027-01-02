@@ -9,7 +9,8 @@
 
   <p>
     <a href="https://github.com/Mimogu/nautix/releases/latest"><img src="https://img.shields.io/github/v/release/Mimogu/nautix?style=flat-square&color=6366f1&label=Release" alt="Latest Release" /></a>
-    <a href="https://aur.archlinux.org/packages/nautix"><img src="https://img.shields.io/aur/version/nautix?style=flat-square&color=1793d1&logo=archlinux&logoColor=white&label=AUR" alt="AUR version" /></a>
+    <a href="https://aur.archlinux.org/packages/nautix-bin"><img src="https://img.shields.io/aur/version/nautix-bin?style=flat-square&color=1793d1&logo=archlinux&logoColor=white&label=AUR%20(bin)" alt="AUR nautix-bin version" /></a>
+    <a href="https://aur.archlinux.org/packages/nautix"><img src="https://img.shields.io/aur/version/nautix?style=flat-square&color=1793d1&logo=archlinux&logoColor=white&label=AUR%20(src)" alt="AUR nautix version" /></a>
     <a href="https://github.com/Mimogu/nautix/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Mimogu/nautix/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
     <img src="https://img.shields.io/badge/Tests-538%20passing-10b981?style=flat-square" alt="538 tests passing" />
     <img src="https://img.shields.io/badge/Rust-Edition%202024-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024" />
@@ -137,6 +138,16 @@ Nautix is engineered to stay out of the way of your CPU, GPU, and battery:
 ## Installation
 
 ### Arch Linux (AUR)
+
+Install the **prebuilt binary** (instant, no Rust toolchain required, `x86_64`):
+
+```bash
+yay -S nautix-bin
+# or
+paru -S nautix-bin
+```
+
+Or compile **from source** (`x86_64` & `aarch64`):
 
 ```bash
 yay -S nautix
