@@ -11,7 +11,7 @@
     <a href="https://github.com/Mimogu/nautix/releases/latest"><img src="https://img.shields.io/github/v/release/Mimogu/nautix?style=flat-square&color=6366f1&label=Release" alt="Latest Release" /></a>
     <a href="https://aur.archlinux.org/packages/nautix"><img src="https://img.shields.io/aur/version/nautix?style=flat-square&color=1793d1&logo=archlinux&logoColor=white&label=AUR" alt="AUR version" /></a>
     <a href="https://github.com/Mimogu/nautix/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Mimogu/nautix/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
-    <img src="https://img.shields.io/badge/Tests-536%20passing-10b981?style=flat-square" alt="536 tests passing" />
+    <img src="https://img.shields.io/badge/Tests-537%20passing-10b981?style=flat-square" alt="537 tests passing" />
     <img src="https://img.shields.io/badge/Rust-Edition%202024-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/Platform-Linux%20(X11%20%26%20Wayland)%20%7C%20Windows-0ea5e9?style=flat-square" alt="Linux X11 & Wayland and Windows" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748b?style=flat-square" alt="MIT License" /></a>
@@ -250,7 +250,7 @@ Nautix enforces explicit filesystem safety invariants (`SAFE-01` through `SAFE-1
 - **Atomic file exchange & `fsync` durability (`SAFE-01`, `SAFE-02`)**: Staged replacement with `File::sync_all()` and parent-directory `fsync` across config saves (preserving `0600` mode and symlinked dotfiles), `.trashinfo` records, clipboard pastes, and overwrites; no-replace rename history.
 - **Zero silent data loss (`SAFE-03`, `SAFE-04`, `SAFE-06`, `SAFE-10`)**: Non-empty folder overwrite is always refused (use non-destructive recursive **Merge**, **Skip**, or **Auto-Rename**); snapshot-verified Undo warns before trashing modified copies; exact FreeDesktop `TrashEntryId` restores; two-phase bulk-rename rollback.
 - **Hardened security boundaries**: Single-open `O_NOFOLLOW` `0700` archive snapshot validation (blocking multi-hop symlink chains, Windows drive prefixes/ADS, and control characters), `image::Limits` decompression-bomb caps, `-protocol_whitelist file` on FFmpeg/ffprobe, DEC `?2004` bracketed paste, and remote URI credential redaction.
-- **Adversarial QA & continuous verification**: **536** isolated tests passing (including `proptest` property tests, BLNS torture matrices, CWE-22/59/78/367/400 checks, and deterministic mutation fuzzers for VT100, EXIF, PNG/image chunks, archive listings, and drive/URI/desktop parsers), **0** known OSV security CVEs, **82.62%** LLVM line coverage, `cargo-mutants` security verification, `0` clippy `-D warnings`, and `0` `#[allow(dead_code)]`.
+- **Adversarial QA & continuous verification**: **537** isolated tests passing (including `proptest` property tests, BLNS torture matrices, CWE-22/59/78/367/400 checks, and deterministic mutation fuzzers for VT100, EXIF, PNG/image chunks, archive listings, and drive/URI/desktop parsers), **0** known OSV security CVEs, **82.62%** LLVM line coverage, `cargo-mutants` security verification, `0` clippy `-D warnings`, and `0` `#[allow(dead_code)]`.
 
 ---
 

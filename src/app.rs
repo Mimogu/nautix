@@ -2890,13 +2890,46 @@ impl NautixApp {
         self.push_toast(self.status_msg.clone(), false);
     }
 
+    fn clear_folder_view_override_field(&mut self, clear_fn: impl Fn(&mut FolderViewProps)) {
+        let mut changed = false;
+        for props in self.folder_views.values_mut() {
+            let before = props.clone();
+            clear_fn(props);
+            if *props != before {
+                changed = true;
+            }
+        }
+        if changed {
+            self.folder_views.retain(|_, p| !p.is_empty());
+            self.save_folder_views();
+        }
+    }
+
+    fn set_global_default_view_mode(&mut self, mode: ViewMode) {
+        self.view_mode = mode;
+        self.default_view_mode = mode;
+        self.prefs.view_mode = mode.key().to_owned();
+        self.default_view_props.view_mode = Some(mode.key().to_owned());
+        self.tabs[self.active_tab].smooth_scroll.reset();
+        self.tabs[self.active_tab].cached_list_rows = None;
+        if let Some(rt) = &mut self.right_tab {
+            rt.smooth_scroll.reset();
+            rt.cached_list_rows = None;
+        }
+        self.clear_folder_view_override_field(|p| p.view_mode = None);
+        self.save_prefs();
+    }
+
     fn set_view_mode(&mut self, mode: ViewMode) {
         self.view_mode = mode;
         self.default_view_mode = mode;
+        self.prefs.view_mode = mode.key().to_owned();
         self.default_view_props.view_mode = Some(mode.key().to_owned());
         self.tabs[self.active_tab].smooth_scroll.reset();
+        self.tabs[self.active_tab].cached_list_rows = None;
         if let Some(rt) = &mut self.right_tab {
             rt.smooth_scroll.reset();
+            rt.cached_list_rows = None;
         }
         if !self.tab().in_trash && self.prefs.remember_folder_views {
             let dir = self.tab().current_dir.clone();
@@ -2964,6 +2997,24 @@ impl NautixApp {
             self.prefs.group_by = next_gb;
             self.prefs.dirs_first = next_dirs_first;
             self.prefs.sort_hidden_last = next_hidden_last;
+            self.tab_mut().cached_list_rows = None;
+        } else {
+            self.view_mode = self.default_view_mode;
+            self.sort_col = def
+                .sort_col
+                .as_deref()
+                .map(SortColumn::from_key)
+                .unwrap_or(SortColumn::Name);
+            self.sort_order = def
+                .sort_order
+                .as_deref()
+                .map(SortOrder::from_key)
+                .unwrap_or(SortOrder::Asc);
+            self.show_hidden = def.show_hidden.unwrap_or(self.prefs.show_hidden);
+            self.folder_tree.set_show_hidden(self.show_hidden);
+            self.prefs.group_by = def.group_by.unwrap_or_else(|| "none".to_owned());
+            self.prefs.dirs_first = def.dirs_first.unwrap_or(true);
+            self.prefs.sort_hidden_last = def.sort_hidden_last.unwrap_or(false);
             self.tab_mut().cached_list_rows = None;
         }
 
@@ -23458,8 +23509,12 @@ impl NautixApp {
                             ui.separator();
 
                             let f_low = filter.trim().to_lowercase();
+                            let list_h = (ui.available_height() - 104.0).clamp(110.0, 240.0);
+                            let apps_loading =
+                                apps.is_empty() && self.mime_apps_pending.contains(mime);
                             egui::ScrollArea::vertical()
-                                .max_height(240.0)
+                                .min_scrolled_height(list_h)
+                                .max_height(list_h)
                                 .show(ui, |ui| {
                                     egui::Frame::new()
                                         .inner_margin(egui::Margin {
@@ -23469,6 +23524,10 @@ impl NautixApp {
                                             bottom: 4,
                                         })
                                         .show(ui, |ui| {
+                                    ui.set_min_height(list_h);
+                                    if apps_loading {
+                                        ui.weak("Loading applications…");
+                                    }
                                     let mut shown_rec_header = false;
                                     let mut shown_all_header = false;
                                     for app in apps.iter() {
@@ -23986,6 +24045,8 @@ impl NautixApp {
                                                             prefs_dirty = true;
                                                         }
                                                         if m3_setting_switch_row(ui, &mut self.prefs.remember_folder_views, "Remember view mode per folder", None, &pal) {
+                                                            self.apply_folder_view_for_active_dir();
+                                                            reload_needed = true;
                                                             prefs_dirty = true;
                                                         }
                                                         ui.horizontal_wrapped(|ui| {
@@ -24059,6 +24120,20 @@ impl NautixApp {
                                                         ui.add_space(4.0);
                                                         if ui
                                                             .checkbox(
+                                                                &mut self.prefs.remember_folder_views,
+                                                                "Remember view mode per folder",
+                                                            )
+                                                            .on_hover_text(
+                                                                "When off, toolbar view changes apply globally to all folders. Choosing a Default View above always applies to all folders.",
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            self.apply_folder_view_for_active_dir();
+                                                            reload_needed = true;
+                                                            prefs_dirty = true;
+                                                        }
+                                                        if ui
+                                                            .checkbox(
                                                                 &mut self.prefs.per_folder_zoom,
                                                                 "Remember zoom level per folder",
                                                             )
@@ -24083,6 +24158,7 @@ impl NautixApp {
                                                                 if ui.selectable_label(cur_gb == g, g.label()).clicked() {
                                                                     self.prefs.group_by = g.key().to_owned();
                                                                     self.default_view_props.group_by = Some(g.key().to_owned());
+                                                                    self.clear_folder_view_override_field(|p| p.group_by = None);
                                                                     prefs_dirty = true;
                                                                 }
                                                             }
@@ -24094,6 +24170,7 @@ impl NautixApp {
                                                         ui.add_space(4.0);
                                                         if m3_setting_switch_row(ui, &mut self.prefs.dirs_first, "Sort folders before files", None, &pal) {
                                                             self.default_view_props.dirs_first = Some(self.prefs.dirs_first);
+                                                            self.clear_folder_view_override_field(|p| p.dirs_first = None);
                                                             reload_needed = true;
                                                             prefs_dirty = true;
                                                         }
@@ -24113,6 +24190,7 @@ impl NautixApp {
                                                             &pal,
                                                         ) {
                                                             self.default_view_props.sort_hidden_last = Some(self.prefs.sort_hidden_last);
+                                                            self.clear_folder_view_override_field(|p| p.sort_hidden_last = None);
                                                             reload_needed = true;
                                                             prefs_dirty = true;
                                                         }
@@ -24932,7 +25010,7 @@ impl NautixApp {
                         theme::apply_theme_scaled(ctx, self.theme, self.prefs.font_scale);
                     }
                     if let Some(vm) = view_mode_change {
-                        self.set_view_mode(vm);
+                        self.set_global_default_view_mode(vm);
                     }
                     if toggle_du {
                         self.toggle_disk_usage_mode();
@@ -41593,5 +41671,74 @@ mod tests {
         assert_eq!(expand_tilde("~"), home);
         assert_eq!(expand_tilde("~/docs/file.txt"), home.join("docs/file.txt"));
         assert_eq!(expand_tilde(r"~\docs\file.txt"), home.join(r"docs\file.txt"));
+    }
+
+    #[test]
+    fn settings_default_view_applies_to_all_folders_and_clears_per_folder_overrides() {
+        let dir = make_app_test_dir("settings-default-view");
+        let docs = dir.join("Documents");
+        let pics = dir.join("Pictures");
+        let fresh = dir.join("Fresh");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&pics).unwrap();
+        fs::create_dir_all(&fresh).unwrap();
+        let fv_path = dir.join("folder_views.ini");
+        let prefs_path = dir.join("prefs.ini");
+
+        let ctx = egui::Context::default();
+        let mut app = new_headless_app(&ctx, dir.clone());
+        app.folder_views_path = Some(fv_path.clone());
+        app.prefs_path = Some(prefs_path.clone());
+        app.prefs.remember_folder_views = true;
+        app.prefs.per_folder_zoom = true;
+
+        // Toolbar view changes save per-folder overrides WITHOUT clobbering default_view_mode.
+        app.navigate_to(docs.clone(), true);
+        app.set_view_mode(ViewMode::Grid);
+        app.set_zoom_percent(140);
+        app.navigate_to(pics.clone(), true);
+        app.set_view_mode(ViewMode::Compact);
+        assert_eq!(app.view_mode, ViewMode::Compact);
+
+        // Changing Default View in Settings applies globally to ALL folders (current + previously visited + fresh)
+        // while preserving non-view per-folder overrides like zoom_percent.
+        app.open_settings_modal(SettingsTab::ViewsSorting);
+        run_frame(&ctx, &mut app, 1200.0, 780.0);
+        click_button_by_label(&ctx, &mut app, "List", 1200.0, 780.0);
+
+        assert_eq!(app.default_view_mode, ViewMode::List);
+        assert_eq!(app.view_mode, ViewMode::List);
+
+        app.navigate_to(docs.clone(), true);
+        assert_eq!(
+            app.view_mode,
+            ViewMode::List,
+            "previously Grid-overridden folder must now use List after Settings Default View change"
+        );
+        assert_eq!(
+            app.zoom_percent, 140,
+            "per-folder zoom override must remain intact when changing Default View"
+        );
+
+        app.navigate_to(pics.clone(), true);
+        assert_eq!(app.view_mode, ViewMode::List);
+
+        app.navigate_to(fresh.clone(), true);
+        assert_eq!(app.view_mode, ViewMode::List);
+
+        // Disabling `remember_folder_views` immediately restores global default view
+        // when standing in a folder that has a per-folder override.
+        app.navigate_to(docs.clone(), true);
+        app.set_view_mode(ViewMode::Grid);
+        app.navigate_to(pics.clone(), true);
+        app.set_view_mode(ViewMode::List);
+        app.navigate_to(docs.clone(), true);
+        assert_eq!(app.view_mode, ViewMode::Grid);
+        assert_eq!(app.default_view_mode, ViewMode::List);
+        app.prefs.remember_folder_views = false;
+        app.apply_folder_view_for_active_dir();
+        assert_eq!(app.view_mode, ViewMode::List);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
